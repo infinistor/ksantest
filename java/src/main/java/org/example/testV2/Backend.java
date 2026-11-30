@@ -841,6 +841,10 @@ public class Backend extends TestBase {
 		var body = getBody(getResponse);
 		assertEquals(content, body);
 		assertEquals(versionId, getResponse.response().versionId());
+		// 복제본은 REPLICA 로 표시되고 원본의 수정 시각을 그대로 갖는다
+		assertEquals(ReplicationStatus.REPLICA, getResponse.response().replicationStatus());
+		var sourceResponse = client.headObject(h -> h.bucket(sourceBucketName).key(key).versionId(versionId));
+		assertEquals(sourceResponse.lastModified(), getResponse.response().lastModified());
 	}
 
 	/**
@@ -1111,6 +1115,8 @@ public class Backend extends TestBase {
 		var getResponse = client.headObject(g -> g.bucket(bucketName).key(targetKey).versionId(versionId));
 		assertEquals(size, getResponse.contentLength());
 		assertEquals(versionId, getResponse.versionId());
+		// 복제본은 REPLICA 로 표시된다
+		assertEquals(ReplicationStatus.REPLICA, getResponse.replicationStatus());
 
 		checkContentUsingRange(bucketName, targetKey, versionId, uploadData.getBody(), MainData.MB);
 	}
@@ -1739,6 +1745,7 @@ public class Backend extends TestBase {
 
 	/**
 	 * 복제기와 같이 원본 보존을 읽어 대상에 설정한다. 원본에 보존이 없으면 빈 Retention 으로 대상 보존을 제거한다.
+	 * 복제기는 bypass 헤더를 보내지 않는다(Backend 요청은 GOVERNANCE 보존을 bypass 없이 바꿀 수 있다).
 	 */
 	void backendPutObjectRetention(S3Client backendClient, String sourceBucketName, String sourceKey,
 			String targetBucketName, String targetKey, String versionId) {
@@ -1752,7 +1759,7 @@ public class Backend extends TestBase {
 		}
 		var target = retention;
 		var response = backendClient.putObjectRetention(p -> p.bucket(targetBucketName).key(targetKey)
-				.versionId(versionId).retention(target).bypassGovernanceRetention(true));
+				.versionId(versionId).retention(target));
 		assertEquals(200, response.sdkHttpResponse().statusCode());
 	}
 

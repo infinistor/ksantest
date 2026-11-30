@@ -2802,8 +2802,41 @@ public class TestBase {
 
 	// region Backend Utils
 
+	/** 복제기가 대상 요청에 옮기지 않는 응답 헤더: 연결 단위 헤더와 SDK 가 직접 채우는 값 */
+	static final java.util.Set<String> BACKEND_SKIP_HEADERS = java.util.Set.of(
+			"connection", "keep-alive", "transfer-encoding", "content-length", "date", "server");
+
 	/**
-	 * Backend 클라이언트로 다운로드하여 바로 PutObject로 업로드
+	 * 복제기와 같이 원본 응답 헤더를 대상 요청 헤더로 옮긴다.
+	 * 태그(x-amz-tagging)와 수정 시각(x-ksan-lastmodified)이 이 헤더로 함께 넘어간다.
+	 * 원본 복제 상태는 옮기지 않는다(복제본은 REPLICA 로 따로 표시한다).
+	 * 
+	 * @param headers       원본 응답의 HTTP 헤더
+	 * @param requestConfig 대상 요청의 설정
+	 */
+	public static void backendCopyHeaders(java.util.Map<String, java.util.List<String>> headers,
+			AwsRequestOverrideConfiguration.Builder requestConfig) {
+		if (headers == null)
+			return;
+		for (var k : headers.entrySet()) {
+			var header = k.getKey();
+			if (header == null)
+				continue;
+			var lower = header.toLowerCase();
+			if (BACKEND_SKIP_HEADERS.contains(lower) || lower.equals(BackendHeaders.HEADER_REPLICATION_STATUS))
+				continue;
+			var value = k.getValue().isEmpty() ? null : k.getValue().get(0);
+			if (value == null)
+				value = "";
+			// UTF-8 sign 에러를 배제하기 위해 소문자로 변경 (복제기와 동일)
+			if (lower.equals("content-type"))
+				value = value.replace("UTF-8", "utf-8");
+			requestConfig.putHeader(header, value);
+		}
+	}
+
+	/**
+	 * 복제기와 같은 방식으로 복제한다: Backend GetObject 응답 헤더를 통째로 옮겨 Backend PutObject 한 번으로 쓴다.
 	 * 
 	 * @param client           Backend 클라이언트
 	 * @param sourceBucketName 소스 버킷 이름
@@ -2820,39 +2853,21 @@ public class TestBase {
 		var contentLength = response.response().contentLength();
 		var backendBody = RequestBody.fromInputStream(response, contentLength);
 
-		// 메타데이터 복사
-		var userMetadata = new java.util.HashMap<String, String>();
-		java.util.Map<String, java.util.List<String>> headers = null;
-
 		// User 메타데이터 복사
+		var userMetadata = new java.util.HashMap<String, String>();
 		if (response.response().metadata() != null)
 			userMetadata.putAll(response.response().metadata());
 
-		// Header 복사
-		if (response.response().sdkHttpResponse().headers() != null)
-			headers = response.response().sdkHttpResponse().headers();
-
-		// 리퀘스트 생성
-		var putRequestConfig = AwsRequestOverrideConfiguration.builder()
-				.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
-				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId);
-
-		// Header 복사
-		if (headers != null) {
-			for (var k : headers.entrySet()) {
-				var header = k.getKey();
-				var value = k.getValue().get(0);
-				if (value == null)
-					value = "";
-				// UTF-8 sign 에러를 배제하기 위해 대문자로 변경
-				if (k.getKey().equalsIgnoreCase("content-type"))
-					value = value.replace("UTF-8", "utf-8");
-				putRequestConfig.putHeader(header, value);
-			}
-		}
+		// Header 복사 후 버전 ID 와 REPLICA 를 싣는다
+		var putRequestConfig = AwsRequestOverrideConfiguration.builder();
+		backendCopyHeaders(response.response().sdkHttpResponse().headers(), putRequestConfig);
+		putRequestConfig.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
+				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId)
+				.putHeader(BackendHeaders.HEADER_REPLICATION_STATUS,
+						BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA);
 
 		// Backend 클라이언트로 업로드
-		client.putObject(p -> p.bucket(targetBucketName).key(targetKey)
+		client.putObject(p -> p.bucket(targetBucketName).key(targetKey).metadata(userMetadata)
 				.overrideConfiguration(putRequestConfig.build()), backendBody);
 		try {
 			response.close();
@@ -2886,7 +2901,8 @@ public class TestBase {
 	}
 
 	/**
-	 * Backend 클라이언트로 멀티파트 업로드
+	 * 복제기와 같은 방식으로 복제한다: Backend HeadObject 응답 헤더를 통째로 옮겨 멀티파트를 시작하고,
+	 * 완료 요청에 버전 ID 와 REPLICA 를 싣는다.
 	 * 
 	 * @param client           Backend 클라이언트
 	 * @param sourceBucketName 소스 버킷 이름
@@ -2902,26 +2918,9 @@ public class TestBase {
 		// 메타 정보 가져오기
 		var metadata = client.headObject(g -> g.bucket(sourceBucketName).key(sourceKey).versionId(versionId));
 
-		var initRequestConfig = AwsRequestOverrideConfiguration.builder();
-
 		// Header 복사
-		if (metadata.sdkHttpResponse().headers() != null) {
-
-			for (var k : metadata.sdkHttpResponse().headers().entrySet()) {
-				var header = k.getKey();
-				var value = k.getValue().get(0);
-				if (value == null)
-					value = "";
-
-				// UTF-8 sign 에러를 배제하기 위해 대문자로 변경
-				if (k.getKey().equalsIgnoreCase("content-type"))
-					value = value.replace("UTF-8", "utf-8");
-				// content-length는 자동으로 설정되므로 제외
-				if (k.getKey().equalsIgnoreCase("content-length"))
-					continue;
-				initRequestConfig.putHeader(header, value);
-			}
-		}
+		var initRequestConfig = AwsRequestOverrideConfiguration.builder();
+		backendCopyHeaders(metadata.sdkHttpResponse().headers(), initRequestConfig);
 
 		// Multipart 등록
 		var initResponse = client.createMultipartUpload(c -> c
@@ -2967,7 +2966,9 @@ public class TestBase {
 		// 헤더추가
 		var compRequestConfig = AwsRequestOverrideConfiguration.builder()
 				.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
-				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId);
+				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId)
+				.putHeader(BackendHeaders.HEADER_REPLICATION_STATUS,
+						BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA);
 
 		// 업로드 완료 요청
 		client.completeMultipartUpload(

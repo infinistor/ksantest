@@ -645,6 +645,10 @@ class TestBackend(S3TestBase):
         get_response = client.get_object(Bucket=target_bucket_name, Key=key)
         assert self.get_body(get_response) == content
         assert get_response["VersionId"] == version_id
+        # 복제본은 REPLICA 로 표시되고 원본의 수정 시각을 그대로 갖는다
+        assert get_response["ReplicationStatus"] == bh.HEADER_REPLICATION_STATUS_REPLICA
+        source_response = client.head_object(Bucket=source_bucket_name, Key=key, VersionId=version_id)
+        assert get_response["LastModified"] == source_response["LastModified"]
 
     @pytest.mark.tag("Replication")
     def test_put_object_with_tagging_replication(self):
@@ -874,6 +878,8 @@ class TestBackend(S3TestBase):
         get_response = client.head_object(Bucket=bucket_name, Key=target_key, VersionId=version_id)
         assert get_response["ContentLength"] == size
         assert get_response["VersionId"] == version_id
+        # 복제본은 REPLICA 로 표시된다
+        assert get_response["ReplicationStatus"] == bh.HEADER_REPLICATION_STATUS_REPLICA
 
         self.check_content_using_range(bucket_name, target_key, upload_data.get_body(), md.MB, version_id)
 
@@ -1446,7 +1452,8 @@ class TestBackend(S3TestBase):
     def _backend_put_object_retention(
         backend_client, source_bucket: str, source_key: str, target_bucket: str, target_key: str, version_id: str
     ) -> None:
-        """복제기와 같이 원본 보존을 읽어 대상에 설정한다. 원본에 보존이 없으면 빈 Retention 으로 대상 보존을 제거한다."""
+        """복제기와 같이 원본 보존을 읽어 대상에 설정한다. 원본에 보존이 없으면 빈 Retention 으로 대상 보존을 제거한다.
+        복제기는 bypass 헤더를 보내지 않는다(Backend 요청은 GOVERNANCE 보존을 bypass 없이 바꿀 수 있다)."""
         try:
             retention = backend_client.get_object_retention(
                 Bucket=source_bucket, Key=source_key, VersionId=version_id
@@ -1459,7 +1466,6 @@ class TestBackend(S3TestBase):
             Key=target_key,
             VersionId=version_id,
             Retention=retention,
-            BypassGovernanceRetention=True,
         )
         assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
 

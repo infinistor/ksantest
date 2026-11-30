@@ -883,6 +883,10 @@ namespace s3tests.Test
 			var body = GetBody(getResponse);
 			Assert.Equal(content, body);
 			Assert.Equal(versionId, getResponse.VersionId);
+			// 복제본은 REPLICA 로 표시되고 원본의 수정 시각을 그대로 갖는다
+			Assert.Equal(ReplicationStatus.Replica, getResponse.ReplicationStatus);
+			var sourceResponse = client.HeadObject(sourceBucketName, key, versionId: versionId);
+			Assert.Equal(sourceResponse.LastModified, getResponse.LastModified);
 		}
 
 		[SkippableFact]
@@ -1148,6 +1152,8 @@ namespace s3tests.Test
 			var getResponse = client.GetObjectMetadata(bucketName, targetKey, versionId: versionId);
 			Assert.Equal(size, getResponse.ContentLength);
 			Assert.Equal(versionId, getResponse.VersionId);
+			// 복제본은 REPLICA 로 표시된다
+			Assert.Equal(ReplicationStatus.Replica, getResponse.ReplicationStatus);
 
 			CheckContentUsingRange(client, bucketName, targetKey, uploadData.Body, MainData.MB);
 		}
@@ -1812,6 +1818,7 @@ namespace s3tests.Test
 
 		/// <summary>
 		/// 복제기와 같이 원본 보존을 읽어 대상에 설정한다. 원본에 보존이 없으면 빈 Retention 으로 대상 보존을 제거한다.
+		/// 복제기는 bypass 헤더를 보내지 않는다(Backend 요청은 GOVERNANCE 보존을 bypass 없이 바꿀 수 있다).
 		/// </summary>
 		static void BackendPutObjectRetention(S3Client backendClient, string sourceBucketName, string sourceKey,
 			string targetBucketName, string targetKey, string versionId)
@@ -1827,7 +1834,7 @@ namespace s3tests.Test
 				retention = new ObjectLockRetention();
 			}
 			var response = backendClient.PutObjectRetention(targetBucketName, targetKey, retention,
-				versionId: versionId, bypassGovernanceRetention: true);
+				versionId: versionId);
 			Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
 		}
 

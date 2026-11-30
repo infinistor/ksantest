@@ -2086,14 +2086,20 @@ namespace s3tests.Test
 
 		#region Backend Utils
 
-		/// <summary>백엔드 복제시 요청에 다시 실을 수 없는 전송 계층 헤더.</summary>
+		/// <summary>
+		/// 복제기가 대상 요청에 옮기지 않는 응답 헤더: 연결 단위 헤더와 SDK 가 직접 채우는 값.
+		/// last-modified 는 .NET HttpClient 가 요청 헤더로 받지 않는 콘텐츠 헤더라, 옮기면 서명에만 들어가고 전송되지 않아 뺀다.
+		/// </summary>
 		private static readonly HashSet<string> BackendSkipHeaders = new(StringComparer.OrdinalIgnoreCase)
 		{
-			"content-length", "connection", "keep-alive", "transfer-encoding", "date", "server", "host",
-			"etag", "last-modified", "x-amz-version-id", "x-amz-tagging-count",
+			"connection", "keep-alive", "transfer-encoding", "content-length", "date", "server", "last-modified",
 		};
 
-		/// <summary>응답 헤더를 다음 요청에 그대로 전달하기 위해 복사한다. 메타데이터(x-amz-meta-*)는 별도로 복사하므로 제외.</summary>
+		/// <summary>
+		/// 복제기와 같이 원본 응답 헤더를 대상 요청 헤더로 옮긴다.
+		/// 태그(x-amz-tagging)와 수정 시각(x-ksan-lastmodified)이 이 헤더로 함께 넘어간다.
+		/// 원본 복제 상태는 옮기지 않는다(복제본은 REPLICA 로 따로 표시한다). 메타데이터(x-amz-meta-*)는 SDK 인자로 따로 넣으므로 제외.
+		/// </summary>
 		private static List<KeyValuePair<string, string>> CopyBackendHeaders(IEnumerable<KeyValuePair<string, string>> headers)
 		{
 			var headerList = new List<KeyValuePair<string, string>>();
@@ -2102,10 +2108,11 @@ namespace s3tests.Test
 			foreach (var header in headers)
 			{
 				if (BackendSkipHeaders.Contains(header.Key)) continue;
+				if (header.Key.Equals(BackendHeaders.HEADER_REPLICATION_STATUS, StringComparison.OrdinalIgnoreCase)) continue;
 				if (header.Key.StartsWith("x-amz-meta-", StringComparison.OrdinalIgnoreCase)) continue;
 
 				var value = header.Value ?? string.Empty;
-				// UTF-8 서명 에러를 배제하기 위해 소문자로 변경
+				// UTF-8 sign 에러를 배제하기 위해 소문자로 변경 (복제기와 동일)
 				if (header.Key.Equals("content-type", StringComparison.OrdinalIgnoreCase)) value = value.Replace("UTF-8", "utf-8");
 				headerList.Add(new(header.Key, value));
 			}
@@ -2121,7 +2128,7 @@ namespace s3tests.Test
 			return metadataList;
 		}
 
-		/// <summary>Backend 클라이언트로 다운로드하여 바로 PutObject로 업로드</summary>
+		/// <summary>복제기와 같은 방식으로 복제한다: Backend GetObject 응답 헤더를 통째로 옮겨 Backend PutObject 한 번으로 쓴다.</summary>
 		public static void BackendPutObject(S3Client client, string sourceBucketName, string sourceKey,
 			string targetBucketName, string targetKey, string versionId)
 		{
@@ -2130,10 +2137,11 @@ namespace s3tests.Test
 			var responseHeaders = client.GetRawResponseHeaders();
 			var body = GetBody(response);
 
-			// 헤더 복사 후 버전 정보 추가
+			// 헤더 복사 후 버전 정보와 복제본 표시 추가
 			var headerList = CopyBackendHeaders(responseHeaders);
 			headerList.Add(new(BackendHeaders.IFS_VERSION_ID, versionId));
 			headerList.Add(new(BackendHeaders.KSAN_VERSION_ID, versionId));
+			headerList.Add(new(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA));
 
 			// Backend 클라이언트로 업로드
 			client.PutObject(targetBucketName, targetKey, body: body,
@@ -2151,7 +2159,10 @@ namespace s3tests.Test
 				]);
 		}
 
-		/// <summary>Backend 클라이언트로 멀티파트 업로드</summary>
+		/// <summary>
+		/// 복제기와 같은 방식으로 복제한다: Backend HeadObject 응답 헤더를 통째로 옮겨 멀티파트를 시작하고,
+		/// 완료 요청에 버전 ID 와 REPLICA 를 싣는다.
+		/// </summary>
 		public static void BackendMultipartUpload(S3Client client, string sourceBucketName, string sourceKey,
 			string targetBucketName, string targetKey, string versionId)
 		{
@@ -2191,11 +2202,12 @@ namespace s3tests.Test
 				index += end - start + 1;
 			}
 
-			// 업로드 완료 요청(버전 정보 포함)
+			// 업로드 완료 요청(버전 정보와 복제본 표시 포함)
 			client.CompleteMultipartUpload(targetBucketName, targetKey, uploadId, parts,
 				headerList: [
 					new(BackendHeaders.IFS_VERSION_ID, versionId),
 					new(BackendHeaders.KSAN_VERSION_ID, versionId),
+					new(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA),
 				]);
 		}
 

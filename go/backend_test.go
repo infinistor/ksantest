@@ -22,13 +22,14 @@ import (
 )
 
 const (
-	backendVersionHeader      = "x-ifs-version-id"
-	backendKSANVersionHeader  = "x-ksan-version-id"
-	backendDeleteMarkerHeader = "x-ifs-delete-marker-version-id"
-	backendKSANDeleteHeader   = "x-ksan-delete-marker-version-id"
-	backendMB                 = 1024 * 1024
-	backendPartSize           = 5 * backendMB
-	backendObjectSize         = 10 * backendMB
+	backendVersionHeader           = "x-ifs-version-id"
+	backendKSANVersionHeader       = "x-ksan-version-id"
+	backendDeleteMarkerHeader      = "x-ifs-delete-marker-version-id"
+	backendKSANDeleteHeader        = "x-ksan-delete-marker-version-id"
+	backendReplicationStatusHeader = "x-amz-replication-status"
+	backendMB                      = 1024 * 1024
+	backendPartSize                = 5 * backendMB
+	backendObjectSize              = 10 * backendMB
 )
 
 // [Versioning] PutObject가 정상 동작하는지 확인
@@ -450,6 +451,23 @@ func TestPutObjectReplication(t *testing.T) {
 	requireVersionID(t, versionID)
 	backendReplicatePut(t, backend, sourceBucket, key, targetBucket, key, versionID)
 	assertBackendBody(t, s.client, targetBucket, key, []byte("test content"), versionID)
+	// 복제본은 REPLICA 로 표시되고 원본의 수정 시각을 그대로 갖는다
+	ctx := context.Background()
+	target, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.Body.Close()
+	if target.ReplicationStatus != types.ReplicationStatusReplica {
+		t.Fatalf("replication status=%q, want %q", target.ReplicationStatus, types.ReplicationStatusReplica)
+	}
+	source, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(key), VersionId: aws.String(versionID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target.LastModified == nil || source.LastModified == nil || !target.LastModified.Equal(*source.LastModified) {
+		t.Fatalf("last modified=%v, want %v", target.LastModified, source.LastModified)
+	}
 }
 
 // PutObject 태그가 복제되는지 확인
@@ -626,6 +644,8 @@ func TestMultipartUploadReplication(t *testing.T) {
 	versionID := backendMultipart(t, s.client, bucket, sourceKey, body, nil, "")
 	backendReplicateMultipart(t, backend, bucket, sourceKey, bucket, targetKey, versionID)
 	assertBackendHead(t, s.client, bucket, targetKey, versionID, int64(len(body)), nil)
+	// 복제본은 REPLICA 로 표시된다
+	assertReplicationStatus(t, s.client, bucket, targetKey, versionID, types.ReplicationStatusReplica)
 	assertBackendRanges(t, s.client, bucket, targetKey, versionID, body, backendMB)
 }
 
@@ -1181,6 +1201,7 @@ func assertReplicationStatus(t *testing.T, client *s3.Client, bucket, key, versi
 }
 
 // backendReplicateRetention은 복제기와 같이 원본 보존을 읽어 대상에 설정한다. 원본에 보존이 없으면 빈 Retention 으로 대상 보존을 제거한다.
+// 복제기는 bypass 헤더를 보내지 않는다(Backend 요청은 GOVERNANCE 보존을 bypass 없이 바꿀 수 있다).
 func backendReplicateRetention(t *testing.T, backend *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -1193,7 +1214,7 @@ func backendReplicateRetention(t *testing.T, backend *s3.Client, sourceBucket, s
 	}
 	if _, err := backend.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{
 		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), VersionId: aws.String(versionID),
-		Retention: retention, BypassGovernanceRetention: aws.Bool(true),
+		Retention: retention,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1295,6 +1316,43 @@ func deleteMarkerOption(versionID string) func(*s3.Options) {
 	}
 }
 
+// backendSkipHeaders는 복제기가 대상 요청에 옮기지 않는 응답 헤더다: 연결 단위 헤더와 SDK 가 직접 채우는 값.
+var backendSkipHeaders = map[string]bool{
+	"connection": true, "keep-alive": true, "transfer-encoding": true, "content-length": true, "date": true, "server": true,
+}
+
+// backendCopyHeaders는 복제기와 같이 원본 응답 헤더를 대상 요청 헤더로 옮긴다.
+// 태그(x-amz-tagging)와 수정 시각(x-ksan-lastmodified)이 이 헤더로 함께 넘어간다.
+// 원본 복제 상태는 옮기지 않는다(복제본은 REPLICA 로 따로 표시한다).
+func backendCopyHeaders(t *testing.T, metadata middleware.Metadata) map[string]string {
+	t.Helper()
+	raw, ok := awsmiddleware.GetRawResponse(metadata).(*smithyhttp.Response)
+	if !ok || raw == nil {
+		t.Fatal("원본 응답의 HTTP 헤더를 얻지 못했다")
+	}
+	headers := map[string]string{}
+	for name, values := range raw.Header {
+		lower := strings.ToLower(name)
+		if backendSkipHeaders[lower] || lower == backendReplicationStatusHeader || len(values) == 0 {
+			continue
+		}
+		value := strings.Join(values, ",")
+		if lower == "content-type" {
+			// UTF-8 sign 에러를 배제하기 위해 소문자로 변경 (복제기와 동일)
+			value = strings.ReplaceAll(value, "UTF-8", "utf-8")
+		}
+		headers[name] = value
+	}
+	return headers
+}
+
+// headersOption은 요청 한 번에만 헤더를 덧붙인다. SDK 가 붙인 같은 이름의 헤더는 덮어쓴다.
+func headersOption(name string, headers map[string]string) func(*s3.Options) {
+	return func(options *s3.Options) {
+		options.APIOptions = append(options.APIOptions, backendHeaders(name, headers))
+	}
+}
+
 func mustBackendPut(t *testing.T, client *s3.Client, bucket, key string, body []byte, metadata map[string]string, versionID string) *s3.PutObjectOutput {
 	t.Helper()
 	input := &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(body), Metadata: metadata}
@@ -1313,6 +1371,7 @@ func mustBackendPut(t *testing.T, client *s3.Client, bucket, key string, body []
 	return out
 }
 
+// backendReplicatePut은 복제기와 같은 방식으로 복제한다: Backend GetObject 응답 헤더를 통째로 옮겨 Backend PutObject 한 번으로 쓴다.
 func backendReplicatePut(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -1325,14 +1384,14 @@ func backendReplicatePut(t *testing.T, client *s3.Client, sourceBucket, sourceKe
 	if readErr != nil || closeErr != nil {
 		t.Fatalf("read err=%v close err=%v", readErr, closeErr)
 	}
-	tags := getBackendTags(t, client, sourceBucket, sourceKey, versionID)
+	headers := backendCopyHeaders(t, out.ResultMetadata)
+	headers[backendVersionHeader] = versionID
+	headers[backendKSANVersionHeader] = versionID
+	headers[backendReplicationStatusHeader] = string(types.ReplicationStatusReplica)
 	input := &s3.PutObjectInput{
-		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Body: bytes.NewReader(body),
-		Metadata: out.Metadata, Tagging: aws.String(encodeBackendTags(tags)),
-		CacheControl: out.CacheControl, ContentDisposition: out.ContentDisposition, ContentEncoding: out.ContentEncoding,
-		ContentLanguage: out.ContentLanguage, ContentType: out.ContentType, Expires: out.Expires,
+		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Body: bytes.NewReader(body), Metadata: out.Metadata,
 	}
-	if _, err := client.PutObject(ctx, input, versionOption(versionID)); err != nil {
+	if _, err := client.PutObject(ctx, input, headersOption("backend-replicate-put-headers", headers)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1383,6 +1442,8 @@ func backendMultipart(t *testing.T, client *s3.Client, bucket, key string, body 
 	return versionID
 }
 
+// backendReplicateMultipart는 복제기와 같은 방식으로 복제한다: Backend HeadObject 응답 헤더를 통째로 옮겨 멀티파트를 시작하고,
+// 완료 요청에 버전 ID 와 REPLICA 를 싣는다.
 func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) {
 	t.Helper()
 	ctx := context.Background()
@@ -1390,14 +1451,10 @@ func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, so
 	if err != nil {
 		t.Fatal(err)
 	}
-	tags := getBackendTags(t, client, sourceBucket, sourceKey, versionID)
 	create := &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Metadata: head.Metadata,
-		Tagging: aws.String(encodeBackendTags(tags)), CacheControl: head.CacheControl,
-		ContentDisposition: head.ContentDisposition, ContentEncoding: head.ContentEncoding,
-		ContentLanguage: head.ContentLanguage, ContentType: head.ContentType, Expires: head.Expires,
 	}
-	created, err := client.CreateMultipartUpload(ctx, create)
+	created, err := client.CreateMultipartUpload(ctx, create, headersOption("backend-replicate-multipart-headers", backendCopyHeaders(t, head.ResultMetadata)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1436,7 +1493,10 @@ func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, so
 	_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), UploadId: created.UploadId,
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
-	}, versionOption(versionID))
+	}, headersOption("backend-replicate-complete-headers", map[string]string{
+		backendVersionHeader: versionID, backendKSANVersionHeader: versionID,
+		backendReplicationStatusHeader: string(types.ReplicationStatusReplica),
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}

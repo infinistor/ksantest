@@ -1617,8 +1617,47 @@ class S3TestBase:
         )
         return net_utils.put_upload(endpoint, "GET", headers, None)
 
+    # 복제기가 대상 요청에 옮기지 않는 응답 헤더: 연결 단위 헤더와 SDK 가 직접 채우는 값
+    BACKEND_SKIP_HEADERS = frozenset(
+        ["connection", "keep-alive", "transfer-encoding", "content-length", "date", "server"]
+    )
+
+    @classmethod
+    def backend_copy_headers(cls, response: Dict[str, Any]) -> Dict[str, str]:
+        """복제기와 같이 원본 응답 헤더를 대상 요청 헤더로 옮긴다.
+        태그(x-amz-tagging)와 수정 시각(x-ksan-lastmodified)이 이 헤더로 함께 넘어간다.
+        원본 복제 상태는 옮기지 않는다(복제본은 REPLICA 로 따로 표시한다)."""
+        headers: Dict[str, str] = {}
+        for name, value in response["ResponseMetadata"]["HTTPHeaders"].items():
+            lower = name.lower()
+            if lower in cls.BACKEND_SKIP_HEADERS or lower == bh.HEADER_REPLICATION_STATUS:
+                continue
+            if lower == "content-type":
+                # UTF-8 sign 에러를 배제하기 위해 소문자로 변경 (복제기와 동일)
+                value = value.replace("UTF-8", "utf-8")
+            headers[name] = value
+        return headers
+
     @staticmethod
+    def backend_call_with_headers(client: Any, operation: str, headers: Dict[str, str], call: Any) -> Any:
+        """요청 한 번에만 헤더를 덧붙여 호출한다."""
+
+        def _inject(request, **kwargs):
+            for name, value in headers.items():
+                if name in request.headers:
+                    del request.headers[name]
+                request.headers[name] = value
+
+        event = f"before-sign.s3.{operation}"
+        client.meta.events.register(event, _inject)
+        try:
+            return call()
+        finally:
+            client.meta.events.unregister(event, _inject)
+
+    @classmethod
     def backend_put_object(
+        cls,
         client: Any,
         source_bucket_name: str,
         source_key: str,
@@ -1626,42 +1665,26 @@ class S3TestBase:
         target_key: str,
         version_id: str,
     ) -> None:
+        """복제기와 같은 방식으로 복제한다: Backend GetObject 응답 헤더를 통째로 옮겨 Backend PutObject 한 번으로 쓴다."""
         response = client.get_object(Bucket=source_bucket_name, Key=source_key, VersionId=version_id)
         body = response["Body"].read()
-        put_args: Dict[str, Any] = {
-            "Bucket": target_bucket_name,
-            "Key": target_key,
-            "Body": body,
-            "Metadata": response.get("Metadata") or {},
-        }
-        content_type = response.get("ContentType")
-        if content_type:
-            # UTF-8 sign 에러를 배제하기 위해 소문자로 변경 (Java와 동일)
-            put_args["ContentType"] = content_type.replace("UTF-8", "utf-8")
 
-        # GetObject는 태그 값을 주지 않음. PutObject+Tagging+version 헤더 조합은
-        # KSAN에서 GetObjectTagging 500을 유발하므로, put 이후 PutObjectTagging으로 복제.
-        tag_set = client.get_object_tagging(
-            Bucket=source_bucket_name, Key=source_key, VersionId=version_id
-        ).get("TagSet") or []
+        headers = cls.backend_copy_headers(response)
+        headers[bh.IFS_VERSION_ID] = version_id
+        headers[bh.KSAN_VERSION_ID] = version_id
+        headers[bh.HEADER_REPLICATION_STATUS] = bh.HEADER_REPLICATION_STATUS_REPLICA
 
-        def _inject(request, **kwargs):
-            request.headers[bh.IFS_VERSION_ID] = version_id
-            request.headers[bh.KSAN_VERSION_ID] = version_id
-
-        client.meta.events.register("before-sign.s3.PutObject", _inject)
-        try:
-            client.put_object(**put_args)
-        finally:
-            client.meta.events.unregister("before-sign.s3.PutObject", _inject)
-
-        if tag_set:
-            client.put_object_tagging(
+        cls.backend_call_with_headers(
+            client,
+            "PutObject",
+            headers,
+            lambda: client.put_object(
                 Bucket=target_bucket_name,
                 Key=target_key,
-                VersionId=version_id,
-                Tagging={"TagSet": tag_set},
-            )
+                Body=body,
+                Metadata=response.get("Metadata") or {},
+            ),
+        )
 
     @staticmethod
     def backend_copy_object(
@@ -1684,8 +1707,9 @@ class S3TestBase:
             Key=target_key,
         )
 
-    @staticmethod
+    @classmethod
     def backend_multipart_upload(
+        cls,
         client: Any,
         source_bucket_name: str,
         source_key: str,
@@ -1693,23 +1717,20 @@ class S3TestBase:
         target_key: str,
         version_id: str,
     ) -> None:
+        """복제기와 같은 방식으로 복제한다: Backend HeadObject 응답 헤더를 통째로 옮겨 멀티파트를 시작하고,
+        완료 요청에 버전 ID 와 REPLICA 를 싣는다."""
         metadata = client.head_object(Bucket=source_bucket_name, Key=source_key, VersionId=version_id)
-        init_args: Dict[str, Any] = {
-            "Bucket": target_bucket_name,
-            "Key": target_key,
-            "Metadata": metadata.get("Metadata") or {},
-        }
-        content_type = metadata.get("ContentType")
-        if content_type:
-            init_args["ContentType"] = content_type.replace("UTF-8", "utf-8")
 
-        # CreateMultipartUpload+Tagging + Complete 시 version 헤더 조합은
-        # KSAN에서 GetObjectTagging 500을 유발하므로, complete 이후 PutObjectTagging으로 복제.
-        tag_set = client.get_object_tagging(
-            Bucket=source_bucket_name, Key=source_key, VersionId=version_id
-        ).get("TagSet") or []
-
-        init = client.create_multipart_upload(**init_args)
+        init = cls.backend_call_with_headers(
+            client,
+            "CreateMultipartUpload",
+            cls.backend_copy_headers(metadata),
+            lambda: client.create_multipart_upload(
+                Bucket=target_bucket_name,
+                Key=target_key,
+                Metadata=metadata.get("Metadata") or {},
+            ),
+        )
         upload_id = init["UploadId"]
         part_size = 5 * md.MB
         size = metadata["ContentLength"]
@@ -1736,29 +1757,22 @@ class S3TestBase:
             part_number += 1
             index = end + 1
 
-        # Java: CompleteMultipartUpload 시 version 헤더 주입
-        def _inject(request, **kwargs):
-            request.headers[bh.IFS_VERSION_ID] = version_id
-            request.headers[bh.KSAN_VERSION_ID] = version_id
-
-        client.meta.events.register("before-sign.s3.CompleteMultipartUpload", _inject)
-        try:
-            client.complete_multipart_upload(
+        complete_headers = {
+            bh.IFS_VERSION_ID: version_id,
+            bh.KSAN_VERSION_ID: version_id,
+            bh.HEADER_REPLICATION_STATUS: bh.HEADER_REPLICATION_STATUS_REPLICA,
+        }
+        cls.backend_call_with_headers(
+            client,
+            "CompleteMultipartUpload",
+            complete_headers,
+            lambda: client.complete_multipart_upload(
                 Bucket=target_bucket_name,
                 Key=target_key,
                 UploadId=upload_id,
                 MultipartUpload={"Parts": parts},
-            )
-        finally:
-            client.meta.events.unregister("before-sign.s3.CompleteMultipartUpload", _inject)
-
-        if tag_set:
-            client.put_object_tagging(
-                Bucket=target_bucket_name,
-                Key=target_key,
-                VersionId=version_id,
-                Tagging={"TagSet": tag_set},
-            )
+            ),
+        )
 
     @staticmethod
     def backend_put_object_acl(
