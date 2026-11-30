@@ -542,4 +542,22 @@ public class Backend {
 	void testVersionIdHeaderIgnoredForUser() {
 		testV2.testVersionIdHeaderIgnoredForUser();
 	}
+
+	/**
+	 * 백엔드 단건 DeleteObject 도 보존·Legal Hold 가 걸린 버전은 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+	 */
+	@Test
+	@Tag("Lifecycle")
+	void testBackendDeleteObjectObjectLock() {
+		testV2.testBackendDeleteObjectObjectLock();
+	}
+
+	/**
+	 * 버전 지정 액션을 허용받지 못한 사용자가 버전 ID 헤더를 붙여도 옛 버전을 읽거나 지우지 못하고, 헤더 없는 요청과 같게 처리되는지 확인
+	 */
+	@Test
+	@Tag("Policy")
+	void testVersionIdHeaderIgnoredWithPolicy() {
+		testV2.testVersionIdHeaderIgnoredWithPolicy();
+	}
 }

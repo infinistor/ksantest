@@ -1595,7 +1595,7 @@ class TestBackend(S3TestBase):
         client.put_object(Bucket=bucket_name, Key=key, Body=b"test content")
 
         # 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
-        for header in (bh.KSAN_BACKEND, bh.IFS_BACKEND, bh.KSAN_ADMIN):
+        for header in (bh.KSAN_BACKEND, bh.IFS_BACKEND):
             user_client = self.create_client(
                 self.config.is_secure, self.config.main_user, True, extra_headers={header: bh.HEADER_DATA}
             )
@@ -1607,6 +1607,22 @@ class TestBackend(S3TestBase):
                 403,
                 md.INVALID_ACCESS_KEY_ID,
             )
+
+        # admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
+        # 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
+        rejected = []
+        for header in (bh.KSAN_ADMIN, bh.IFS_ADMIN):
+            user_client = self.create_client(
+                self.config.is_secure, self.config.main_user, True, extra_headers={header: bh.HEADER_DATA}
+            )
+            try:
+                get_response = user_client.get_object(Bucket=bucket_name, Key=key)
+                assert self.get_body(get_response) == "test content", header
+            except ClientError as e:
+                assert e.response["ResponseMetadata"]["HTTPStatusCode"] == 403, header
+                assert e.response["Error"]["Code"] == md.INVALID_ACCESS_KEY_ID, header
+                rejected.append(header)
+        assert rejected, "x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다"
 
         # 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
         no_header_client = self.create_client(self.config.is_secure, self.config.backend_user, True)
@@ -1650,6 +1666,104 @@ class TestBackend(S3TestBase):
             get_response = user_client.get_object(Bucket=bucket_name, Key=key)
             assert self.get_body(get_response) == "second", header
             assert get_response["VersionId"] == new_version_id, header
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_delete_object_object_lock(self):
+        """백엔드 단건 DeleteObject 도 보존·Legal Hold 가 걸린 버전은 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+        (Backend DeleteObjects 와 같다)"""
+        self.skip_if_aws()
+        client = self.get_client()
+        lifecycle_client = self._get_backend_client(bh.LIFECYCLE_HEADERS)
+        bucket_name = self.create_bucket_object_lock(client, 56)
+        until = self.get_expired_date_instant(datetime.now(timezone.utc), 1)
+        versions = {}
+        try:
+            versions["retention"] = client.put_object(
+                Bucket=bucket_name,
+                Key="retention",
+                Body=b"test content",
+                ObjectLockMode="GOVERNANCE",
+                ObjectLockRetainUntilDate=until,
+            )["VersionId"]
+            versions["legal-hold"] = client.put_object(
+                Bucket=bucket_name, Key="legal-hold", Body=b"test content", ObjectLockLegalHoldStatus="ON"
+            )["VersionId"]
+            versions["free"] = client.put_object(Bucket=bucket_name, Key="free", Body=b"test content")["VersionId"]
+
+            for key in ("retention", "legal-hold"):
+                self.assert_client_error(
+                    lambda key=key: lifecycle_client.delete_object(
+                        Bucket=bucket_name, Key=key, VersionId=versions[key]
+                    ),
+                    403,
+                    md.ACCESS_DENIED,
+                )
+            response = lifecycle_client.delete_object(Bucket=bucket_name, Key="free", VersionId=versions["free"])
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 204
+
+            remains = client.list_object_versions(Bucket=bucket_name).get("Versions", [])
+            assert sorted(v["Key"] for v in remains) == ["legal-hold", "retention"]
+        finally:
+            self._remove_locked_versions(client, bucket_name)
+
+    @pytest.mark.tag("Policy")
+    def test_version_id_header_ignored_with_policy(self):
+        """버전 지정 액션(s3:GetObjectVersion, s3:DeleteObjectVersion)을 허용받지 못한 사용자가 버전 ID 헤더를 붙여도
+        옛 버전을 읽거나 지우지 못하고, 헤더 없는 요청과 같게 처리되는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        alt_client = self.get_alt_client()
+        bucket_name = self.create_bucket(client, 57)
+        key = "test_version_id_header_ignored_with_policy"
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        old_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"first")["VersionId"]
+        new_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"second")["VersionId"]
+
+        policy = {
+            md.POLICY_VERSION: md.POLICY_VERSION_DATE,
+            md.POLICY_STATEMENT: [
+                {
+                    md.POLICY_EFFECT: md.POLICY_EFFECT_ALLOW,
+                    md.POLICY_PRINCIPAL: {"CanonicalUser": self.config.alt_user.id},
+                    md.POLICY_ACTION: ["s3:GetObject", "s3:DeleteObject"],
+                    md.POLICY_RESOURCE: utils.make_arn_resource(f"{bucket_name}/*"),
+                }
+            ],
+        }
+        client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(policy))
+
+        # 쿼리로 버전을 지정하면 버전 지정 액션이 필요하다
+        self.assert_client_error(
+            lambda: alt_client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id), 403, md.ACCESS_DENIED
+        )
+        self.assert_client_error(
+            lambda: alt_client.delete_object(Bucket=bucket_name, Key=key, VersionId=old_version_id),
+            403,
+            md.ACCESS_DENIED,
+        )
+
+        # 헤더는 무시된다: 조회는 최신 버전
+        for header in (bh.KSAN_VERSION_ID, bh.IFS_VERSION_ID):
+            header_client = self.create_client(
+                self.config.is_secure, self.config.alt_user, True, extra_headers={header: old_version_id}
+            )
+            get_response = header_client.get_object(Bucket=bucket_name, Key=key)
+            assert self.get_body(get_response) == "second", header
+            assert get_response["VersionId"] == new_version_id, header
+
+        # 헤더는 무시된다: 삭제는 삭제 마커를 만들고 옛 버전은 남는다
+        header_client = self.create_client(
+            self.config.is_secure, self.config.alt_user, True, extra_headers={bh.KSAN_VERSION_ID: old_version_id}
+        )
+        delete_response = header_client.delete_object(Bucket=bucket_name, Key=key)
+        assert delete_response["DeleteMarker"] is True
+
+        list_response = client.list_object_versions(Bucket=bucket_name)
+        assert len(list_response.get("DeleteMarkers", [])) == 1
+        assert sorted(v["VersionId"] for v in list_response.get("Versions", [])) == sorted(
+            [old_version_id, new_version_id]
+        )
 
     # endregion
 

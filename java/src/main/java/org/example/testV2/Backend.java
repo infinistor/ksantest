@@ -11,6 +11,7 @@
 package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
@@ -26,6 +27,9 @@ import org.example.Data.MultipartUploadV2Data;
 import org.example.Data.UserData;
 import org.example.Utility.CheckSum;
 import org.example.Utility.Utils;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
@@ -1921,8 +1925,7 @@ public class Backend extends TestBase {
 		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content"));
 
 		// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
-		for (var header : List.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND,
-				BackendHeaders.KSAN_ADMIN)) {
+		for (var header : List.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND)) {
 			var userClient = createHeaderClient(config.mainUser, Map.of(header, BackendHeaders.HEADER_DATA));
 			var e = assertThrows(AwsServiceException.class,
 					() -> userClient.getObject(g -> g.bucket(bucketName).key(key)), header);
@@ -1933,6 +1936,21 @@ public class Backend extends TestBase {
 			assertEquals(403, e.statusCode(), header);
 			assertEquals(MainData.INVALID_ACCESS_KEY_ID, e.awsErrorDetails().errorCode(), header);
 		}
+
+		// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
+		// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
+		var rejected = new ArrayList<String>();
+		for (var header : List.of(BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN)) {
+			var userClient = createHeaderClient(config.mainUser, Map.of(header, BackendHeaders.HEADER_DATA));
+			try {
+				assertEquals("test content", getBody(userClient.getObject(g -> g.bucket(bucketName).key(key))), header);
+			} catch (AwsServiceException ex) {
+				assertEquals(403, ex.statusCode(), header);
+				assertEquals(MainData.INVALID_ACCESS_KEY_ID, ex.awsErrorDetails().errorCode(), header);
+				rejected.add(header);
+			}
+		}
+		assertFalse(rejected.isEmpty(), "x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다");
 
 		// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
 		var noHeaderClient = createHeaderClient(config.backendUser, Map.of());
@@ -1979,6 +1997,117 @@ public class Backend extends TestBase {
 			assertEquals("second", getBody(getResponse), header);
 			assertEquals(newVersionId, versionId, header);
 		}
+	}
+
+	/**
+	 * 백엔드 단건 DeleteObject 도 보존·Legal Hold 가 걸린 버전은 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+	 * (Backend DeleteObjects 와 같다)
+	 */
+	public void testBackendDeleteObjectObjectLock() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var lifecycleClient = getBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+		var bucketName = getNewBucketName(56);
+		client.createBucket(c -> c.bucket(bucketName).objectLockEnabledForBucket(true));
+		var until = getExpiredDate(Instant.now(), 1);
+		var content = "test content";
+		var versions = new HashMap<String, String>();
+		try {
+			versions.put("retention", client.putObject(p -> p.bucket(bucketName).key("retention")
+					.objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(until),
+					RequestBody.fromString(content)).versionId());
+			versions.put("legal-hold", client.putObject(p -> p.bucket(bucketName).key("legal-hold")
+					.objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.ON),
+					RequestBody.fromString(content)).versionId());
+			versions.put("free", client.putObject(p -> p.bucket(bucketName).key("free"),
+					RequestBody.fromString(content)).versionId());
+
+			for (var key : List.of("retention", "legal-hold")) {
+				var e = assertThrows(AwsServiceException.class, () -> lifecycleClient
+						.deleteObject(d -> d.bucket(bucketName).key(key).versionId(versions.get(key))), key);
+				assertEquals(403, e.statusCode(), key);
+				assertEquals(MainData.ACCESS_DENIED, e.awsErrorDetails().errorCode(), key);
+			}
+			var response = lifecycleClient
+					.deleteObject(d -> d.bucket(bucketName).key("free").versionId(versions.get("free")));
+			assertEquals(204, response.sdkHttpResponse().statusCode());
+
+			var remains = client.listObjectVersions(l -> l.bucket(bucketName)).versions();
+			assertEquals(List.of("legal-hold", "retention"), remains.stream().map(v -> v.key()).sorted().toList());
+		} finally {
+			removeLockedVersions(client, bucketName);
+		}
+	}
+
+	/**
+	 * 버전 지정 액션(s3:GetObjectVersion, s3:DeleteObjectVersion)을 허용받지 못한 사용자가 버전 ID 헤더를 붙여도
+	 * 옛 버전을 읽거나 지우지 못하고, 헤더 없는 요청과 같게 처리되는지 확인
+	 */
+	public void testVersionIdHeaderIgnoredWithPolicy() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var altClient = getAltClient();
+		var bucketName = createBucket(client, 57);
+		var key = "testVersionIdHeaderIgnoredWithPolicy";
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var oldVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("first"))
+				.versionId();
+		var newVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("second"))
+				.versionId();
+
+		var policyDocument = new JsonObject();
+		policyDocument.addProperty(MainData.POLICY_VERSION, MainData.POLICY_VERSION_DATE);
+
+		var statements = new JsonArray();
+
+		var statement = new JsonObject();
+		statement.addProperty(MainData.POLICY_EFFECT, MainData.POLICY_EFFECT_ALLOW);
+
+		var principal = new JsonObject();
+		principal.addProperty("CanonicalUser", config.altUser.id);
+		statement.add(MainData.POLICY_PRINCIPAL, principal);
+
+		var actions = new JsonArray();
+		actions.add("s3:GetObject");
+		actions.add("s3:DeleteObject");
+		statement.add(MainData.POLICY_ACTION, actions);
+
+		statement.addProperty(MainData.POLICY_RESOURCE, Utils.makeArnResource(String.format("%s/*", bucketName)));
+
+		statements.add(statement);
+		policyDocument.add(MainData.POLICY_STATEMENT, statements);
+
+		client.putBucketPolicy(p -> p.bucket(bucketName).policy(policyDocument.toString()));
+
+		// 쿼리로 버전을 지정하면 버전 지정 액션이 필요하다
+		var e = assertThrows(AwsServiceException.class,
+				() -> altClient.getObject(g -> g.bucket(bucketName).key(key).versionId(oldVersionId)));
+		assertEquals(403, e.statusCode());
+		assertEquals(MainData.ACCESS_DENIED, e.awsErrorDetails().errorCode());
+		e = assertThrows(AwsServiceException.class,
+				() -> altClient.deleteObject(d -> d.bucket(bucketName).key(key).versionId(oldVersionId)));
+		assertEquals(403, e.statusCode());
+		assertEquals(MainData.ACCESS_DENIED, e.awsErrorDetails().errorCode());
+
+		// 헤더는 무시된다: 조회는 최신 버전
+		for (var header : List.of(BackendHeaders.KSAN_VERSION_ID, BackendHeaders.IFS_VERSION_ID)) {
+			var headerClient = createHeaderClient(config.altUser, Map.of(header, oldVersionId));
+			var getResponse = headerClient.getObject(g -> g.bucket(bucketName).key(key));
+			var versionId = getResponse.response().versionId();
+			assertEquals("second", getBody(getResponse), header);
+			assertEquals(newVersionId, versionId, header);
+		}
+
+		// 헤더는 무시된다: 삭제는 삭제 마커를 만들고 옛 버전은 남는다
+		var headerClient = createHeaderClient(config.altUser, Map.of(BackendHeaders.KSAN_VERSION_ID, oldVersionId));
+		var deleteResponse = headerClient.deleteObject(d -> d.bucket(bucketName).key(key));
+		assertEquals(true, deleteResponse.deleteMarker());
+
+		var listResponse = client.listObjectVersions(l -> l.bucket(bucketName));
+		assertEquals(1, listResponse.deleteMarkers().size());
+		assertEquals(List.of(oldVersionId, newVersionId).stream().sorted().toList(),
+				listResponse.versions().stream().map(v -> v.versionId()).sorted().toList());
 	}
 
 	// endregion

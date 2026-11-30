@@ -14,6 +14,7 @@ using System.Linq;
 using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
+using Newtonsoft.Json.Linq;
 using s3tests.Utils;
 using Xunit;
 
@@ -1999,7 +2000,7 @@ namespace s3tests.Test
 			client.PutObject(bucketName, key, body: "test content");
 
 			// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
-			foreach (var header in new[] { BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND, BackendHeaders.KSAN_ADMIN })
+			foreach (var header in new[] { BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND })
 			{
 				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
 					clientHeaders: [new(header, BackendHeaders.HEADER_DATA)]);
@@ -2008,6 +2009,26 @@ namespace s3tests.Test
 				Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
 				Assert.Equal(MainData.INVALID_ACCESS_KEY_ID, GetErrorCode(e));
 			}
+
+			// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
+			// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
+			var rejected = new List<string>();
+			foreach (var header in new[] { BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN })
+			{
+				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
+					clientHeaders: [new(header, BackendHeaders.HEADER_DATA)]);
+				try
+				{
+					Assert.Equal("test content", GetBody(userClient.GetObject(bucketName, key)));
+				}
+				catch (AggregateException e)
+				{
+					Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+					Assert.Equal(MainData.INVALID_ACCESS_KEY_ID, GetErrorCode(e));
+					rejected.Add(header);
+				}
+			}
+			Assert.True(rejected.Count > 0, "x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다");
 
 			// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
 			var noHeaderClient = new S3Client(Config.S3, Config.IsSecure, Config.BackendUser, Output);
@@ -2052,6 +2073,112 @@ namespace s3tests.Test
 				Assert.True("second" == GetBody(getResponse), header);
 				Assert.True(newVersionId == getResponse.VersionId, header);
 			}
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "백엔드 단건 DeleteObject 도 보존·Legal Hold 가 걸린 버전은 지우지 못하고, 잠기지 않은 버전만 지우는지 확인(Backend DeleteObjects 와 같다)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendDeleteObjectObjectLock()
+		{
+			TestId = 56;
+			SkipIfAws();
+			var client = GetClient();
+			var lifecycleClient = GetBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var until = RetainUntilTomorrow();
+			var versions = new Dictionary<string, string>();
+			try
+			{
+				versions["retention"] = client.PutObject(bucketName, "retention", body: "test content",
+					objectLockMode: ObjectLockMode.Governance, objectLockRetainUntilDate: until).VersionId;
+				versions["legal-hold"] = client.PutObject(bucketName, "legal-hold", body: "test content",
+					objectLockLegalHoldStatus: ObjectLockLegalHoldStatus.On).VersionId;
+				versions["free"] = client.PutObject(bucketName, "free", body: "test content").VersionId;
+
+				foreach (var key in new[] { "retention", "legal-hold" })
+				{
+					var e = Assert.Throws<AggregateException>(() => lifecycleClient.DeleteObject(bucketName, key, versionId: versions[key]));
+					Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+					Assert.Equal(MainData.ACCESS_DENIED, GetErrorCode(e));
+				}
+				var response = lifecycleClient.DeleteObject(bucketName, "free", versionId: versions["free"]);
+				Assert.Equal(HttpStatusCode.NoContent, response.HttpStatusCode);
+
+				var remains = GetVersions(client.ListVersions(bucketName).Versions ?? []);
+				Assert.Equal(["legal-hold", "retention"], remains.Select(v => v.Key).OrderBy(k => k, StringComparer.Ordinal).ToList());
+			}
+			finally
+			{
+				RemoveLockedVersions(client, bucketName);
+			}
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Policy")]
+		[Trait(MainData.Explanation, "버전 지정 액션(s3:GetObjectVersion, s3:DeleteObjectVersion)을 허용받지 못한 사용자가 버전 ID 헤더를 붙여도 옛 버전을 읽거나 지우지 못하고, 헤더 없는 요청과 같게 처리되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestVersionIdHeaderIgnoredWithPolicy()
+		{
+			TestId = 57;
+			SkipIfAws();
+			var client = GetClient();
+			var altClient = GetAltClient();
+			var bucketName = GetNewBucket();
+			var key = "TestVersionIdHeaderIgnoredWithPolicy";
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var oldVersionId = client.PutObject(bucketName, key, body: "first").VersionId;
+			var newVersionId = client.PutObject(bucketName, key, body: "second").VersionId;
+
+			var policy = new JObject()
+			{
+				{ MainData.PolicyVersion, MainData.PolicyVersionDate },
+				{ MainData.PolicyStatement, new JArray()
+					{
+						new JObject()
+						{
+							{ MainData.PolicyEffect, MainData.PolicyEffectAllow },
+							{ MainData.PolicyPrincipal, new JObject() { { "CanonicalUser", Config.AltUser.UserId } } },
+							{ MainData.PolicyAction, new JArray() { "s3:GetObject", "s3:DeleteObject" } },
+							{ MainData.PolicyResource, S3Utils.MakeArnResource($"{bucketName}/*") },
+						}
+					}
+				},
+			};
+			client.PutBucketPolicy(bucketName, policy.ToString());
+
+			// 쿼리로 버전을 지정하면 버전 지정 액션이 필요하다
+			var e = Assert.Throws<AggregateException>(() => altClient.GetObject(bucketName, key, versionId: oldVersionId));
+			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+			Assert.Equal(MainData.ACCESS_DENIED, GetErrorCode(e));
+			e = Assert.Throws<AggregateException>(() => altClient.DeleteObject(bucketName, key, versionId: oldVersionId));
+			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+			Assert.Equal(MainData.ACCESS_DENIED, GetErrorCode(e));
+
+			// 헤더는 무시된다: 조회는 최신 버전
+			foreach (var header in new[] { BackendHeaders.KSAN_VERSION_ID, BackendHeaders.IFS_VERSION_ID })
+			{
+				var headerClient = new S3Client(Config.S3, Config.IsSecure, Config.AltUser, Output,
+					clientHeaders: [new(header, oldVersionId)]);
+				var getResponse = headerClient.GetObject(bucketName, key);
+				Assert.True("second" == GetBody(getResponse), header);
+				Assert.True(newVersionId == getResponse.VersionId, header);
+			}
+
+			// 헤더는 무시된다: 삭제는 삭제 마커를 만들고 옛 버전은 남는다
+			var deleteClient = new S3Client(Config.S3, Config.IsSecure, Config.AltUser, Output,
+				clientHeaders: [new(BackendHeaders.KSAN_VERSION_ID, oldVersionId)]);
+			var deleteResponse = deleteClient.DeleteObject(bucketName, key);
+			Assert.Equal("true", deleteResponse.DeleteMarker, ignoreCase: true);
+
+			var listResponse = client.ListVersions(bucketName);
+			Assert.Equal(1, GetDeleteMarkerCount(listResponse.Versions));
+			Assert.Equal(new[] { oldVersionId, newVersionId }.OrderBy(v => v, StringComparer.Ordinal).ToList(),
+				GetVersions(listResponse.Versions ?? []).Select(v => v.VersionId).OrderBy(v => v, StringComparer.Ordinal).ToList());
 		}
 
 		#endregion

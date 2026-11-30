@@ -1417,10 +1417,24 @@ func TestBackendHeaderAuthentication(t *testing.T) {
 
 	// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
 	user := s3Client(s.cfg, s.cfg.Main)
-	for _, header := range []string{backendKSANHeader, backendIFSHeader, backendKSANAdminHeader} {
+	for _, header := range []string{backendKSANHeader, backendIFSHeader} {
 		option := headersOption("backend-auth-headers", map[string]string{header: backendHeaderData})
 		assertS3Error(t, getObject(user, option), 403, "InvalidAccessKeyId")
 		assertS3Error(t, putObject(user, "changed", option), 403, "InvalidAccessKeyId")
+	}
+
+	// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
+	// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
+	rejected := 0
+	for _, header := range []string{backendKSANAdminHeader, backendIFSAdminHeader} {
+		option := headersOption("backend-auth-headers", map[string]string{header: backendHeaderData})
+		if err := getObject(user, option); err != nil {
+			assertS3Error(t, err, 403, "InvalidAccessKeyId")
+			rejected++
+		}
+	}
+	if rejected == 0 {
+		t.Errorf("x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다")
 	}
 
 	// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
@@ -1473,6 +1487,139 @@ func TestVersionIdHeaderIgnoredForUser(t *testing.T) {
 	}
 }
 
+// [Lifecycle] 백엔드 단건 DeleteObject 도 보존·Legal Hold 가 걸린 버전은 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+// (Backend DeleteObjects 와 같다)
+func TestBackendDeleteObjectObjectLock(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	lifecycle := newBackendClientWithHeaders(t, s, backendLifecycleHeaders)
+
+	ctx := context.Background()
+	bucket := lockBucket(t, s, 56)
+	t.Cleanup(func() { removeLockedVersions(t, s.client, bucket) })
+	until := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+
+	inputs := map[string]*s3.PutObjectInput{
+		"retention":  {ObjectLockMode: types.ObjectLockModeGovernance, ObjectLockRetainUntilDate: &until},
+		"legal-hold": {ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn},
+		"free":       {},
+	}
+	versions := map[string]*string{}
+	for _, key := range []string{"retention", "legal-hold", "free"} {
+		input := inputs[key]
+		input.Bucket, input.Key, input.Body = aws.String(bucket), aws.String(key), strings.NewReader("test content")
+		out, err := s.client.PutObject(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		versions[key] = out.VersionId
+	}
+
+	for _, key := range []string{"retention", "legal-hold"} {
+		_, err := lifecycle.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versions[key]})
+		if err == nil {
+			t.Fatalf("%s: DeleteObject succeeded, want 403 AccessDenied", key)
+		}
+		assertS3Error(t, err, 403, "AccessDenied")
+	}
+	deleted, err := lifecycle.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String("free"), VersionId: versions["free"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status := responseStatus(t, deleted.ResultMetadata); status != 204 {
+		t.Fatalf("DeleteObject status=%d, want 204", status)
+	}
+
+	var remains []string
+	for _, version := range listBackendVersions(t, s.client, bucket).Versions {
+		remains = append(remains, aws.ToString(version.Key))
+	}
+	sort.Strings(remains)
+	if strings.Join(remains, ",") != "legal-hold,retention" {
+		t.Fatalf("remaining versions=%v, want [legal-hold retention]", remains)
+	}
+}
+
+// [Policy] 버전 지정 액션(s3:GetObjectVersion, s3:DeleteObjectVersion)을 허용받지 못한 사용자가 버전 ID 헤더를 붙여도
+// 옛 버전을 읽거나 지우지 못하고, 헤더 없는 요청과 같게 처리되는지 확인
+func TestVersionIdHeaderIgnoredWithPolicy(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 57), "TestVersionIdHeaderIgnoredWithPolicy"
+	enableVersioning(t, s, bucket)
+	oldVersionID := aws.ToString(put(t, s, bucket, key, "first", nil).VersionId)
+	newVersionID := aws.ToString(put(t, s, bucket, key, "second", nil).VersionId)
+
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", []string{"s3:GetObject", "s3:DeleteObject"}, bucketARN(bucket)+"/*", nil))
+
+	// 쿼리로 버전을 지정하면 버전 지정 액션이 필요하다
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	getOut, err := alt.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(oldVersionID)})
+	if err == nil {
+		getOut.Body.Close()
+		t.Fatal("GetObject with versionId succeeded, want 403 AccessDenied")
+	}
+	assertS3Error(t, err, 403, "AccessDenied")
+	_, err = alt.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(oldVersionID)})
+	if err == nil {
+		t.Fatal("DeleteObject with versionId succeeded, want 403 AccessDenied")
+	}
+	assertS3Error(t, err, 403, "AccessDenied")
+
+	// 헤더는 무시된다: 조회는 최신 버전
+	for _, header := range []string{backendKSANVersionHeader, backendVersionHeader} {
+		out, err := alt.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)},
+			headersOption("user-version-header", map[string]string{header: oldVersionID}))
+		if err != nil {
+			t.Fatalf("%s: GetObject: %v", header, err)
+		}
+		body, err := io.ReadAll(out.Body)
+		out.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != "second" {
+			t.Fatalf("%s: body=%q, want %q", header, body, "second")
+		}
+		if aws.ToString(out.VersionId) != newVersionID {
+			t.Fatalf("%s: versionId=%q, want %q", header, aws.ToString(out.VersionId), newVersionID)
+		}
+	}
+
+	// 헤더는 무시된다: 삭제는 삭제 마커를 만들고 옛 버전은 남는다
+	deleted, err := alt.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)},
+		headersOption("user-version-header", map[string]string{backendKSANVersionHeader: oldVersionID}))
+	if err != nil {
+		t.Fatalf("%s: DeleteObject: %v", backendKSANVersionHeader, err)
+	}
+	if !aws.ToBool(deleted.DeleteMarker) {
+		t.Fatalf("DeleteObject deleteMarker=%v, want true", aws.ToBool(deleted.DeleteMarker))
+	}
+
+	listed := listBackendVersions(t, s.client, bucket)
+	if len(listed.DeleteMarkers) != 1 {
+		t.Fatalf("deleteMarkers=%d, want 1", len(listed.DeleteMarkers))
+	}
+	var remains []string
+	for _, version := range listed.Versions {
+		remains = append(remains, aws.ToString(version.VersionId))
+	}
+	sort.Strings(remains)
+	want := []string{oldVersionID, newVersionID}
+	sort.Strings(want)
+	if strings.Join(remains, ",") != strings.Join(want, ",") {
+		t.Fatalf("versions=%s, want %v", describeBackendVersions(listed.Versions), want)
+	}
+}
+
 // endregion
 
 // 송신기별 헤더 묶음에 쓰는 헤더 이름과 값
@@ -1481,6 +1628,7 @@ const (
 	backendIFSHeader             = "x-ifs-backend"
 	backendKSANHeader            = "x-ksan-backend"
 	backendKSANAdminHeader       = "x-ksan-admin"
+	backendIFSAdminHeader        = "x-ifs-admin"
 	backendKSANReplicationHeader = "x-ksan-replication"
 	backendKSANLifecycleHeader   = "x-ksan-lifecycle"
 	backendKSANLoggingHeader     = "x-ksan-logging"
