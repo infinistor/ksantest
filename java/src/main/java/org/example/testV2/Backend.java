@@ -15,17 +15,26 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.example.Data.BackendHeaders;
 import org.example.Data.MainData;
 import org.example.Data.MultipartUploadV2Data;
+import org.example.Data.UserData;
 import org.example.Utility.CheckSum;
 import org.example.Utility.Utils;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
+import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
+import software.amazon.awssdk.core.interceptor.Context;
+import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
+import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.SdkHttpRequest;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
@@ -33,6 +42,8 @@ import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
+import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetention;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
@@ -1719,6 +1730,305 @@ public class Backend extends TestBase {
 		var listResponse = client.listObjectVersions(l -> l.bucket(bucketName));
 		assertEquals(1, listResponse.versions().size());
 		assertEquals(key, listResponse.versions().get(0).key());
+	}
+
+	// region 복제 외 백엔드 요청과 요청 판별 (KSAN 송신기 동작 기준)
+
+	/**
+	 * 수명주기 삭제(Backend DeleteObjects)는 보존·Legal Hold 가 걸린 버전을 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+	 */
+	public void testLifecycleDeleteObjectsObjectLock() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var lifecycleClient = getBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+		var bucketName = getNewBucketName(48);
+		client.createBucket(c -> c.bucket(bucketName).objectLockEnabledForBucket(true));
+		var until = getExpiredDate(Instant.now(), 1);
+		var content = "test content";
+		var versions = new ArrayList<ObjectIdentifier>();
+		try {
+			versions.add(ObjectIdentifier.builder().key("retention")
+					.versionId(client.putObject(p -> p.bucket(bucketName).key("retention")
+							.objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(until),
+							RequestBody.fromString(content)).versionId())
+					.build());
+			versions.add(ObjectIdentifier.builder().key("legal-hold")
+					.versionId(client.putObject(p -> p.bucket(bucketName).key("legal-hold")
+							.objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.ON),
+							RequestBody.fromString(content)).versionId())
+					.build());
+			versions.add(ObjectIdentifier.builder().key("free")
+					.versionId(client.putObject(p -> p.bucket(bucketName).key("free"),
+							RequestBody.fromString(content)).versionId())
+					.build());
+
+			var response = lifecycleClient.deleteObjects(d -> d.bucket(bucketName).delete(o -> o.objects(versions)));
+			assertEquals(List.of("free"), response.deleted().stream().map(d -> d.key()).toList());
+			var errors = new HashMap<String, String>();
+			response.errors().forEach(e -> errors.put(e.key(), e.code()));
+			assertEquals(Map.of("retention", MainData.ACCESS_DENIED, "legal-hold", MainData.ACCESS_DENIED), errors);
+
+			var remains = client.listObjectVersions(l -> l.bucket(bucketName)).versions();
+			assertEquals(List.of("legal-hold", "retention"), remains.stream().map(v -> v.key()).sorted().toList());
+		} finally {
+			removeLockedVersions(client, bucketName);
+		}
+	}
+
+	/**
+	 * 수명주기 만료(버전 지정 없는 Backend DeleteObjects)는 보존이 걸린 오브젝트에도 삭제 마커를 만드는지 확인.
+	 * Object Lock 은 버전 삭제만 막고 삭제 마커 생성은 막지 않는다(일반 DeleteObjects 와 같다).
+	 */
+	public void testLifecycleExpireLockedCurrentVersion() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var lifecycleClient = getBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+		var bucketName = getNewBucketName(49);
+		client.createBucket(c -> c.bucket(bucketName).objectLockEnabledForBucket(true));
+		var key = "testLifecycleExpireLockedCurrentVersion";
+		var until = getExpiredDate(Instant.now(), 1);
+		try {
+			var versionId = client.putObject(p -> p.bucket(bucketName).key(key)
+					.objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(until),
+					RequestBody.fromString("test content")).versionId();
+
+			var response = lifecycleClient.deleteObjects(d -> d.bucket(bucketName)
+					.delete(o -> o.objects(ObjectIdentifier.builder().key(key).build())));
+			assertEquals(List.of(), response.errors().stream().map(e -> e.key() + " " + e.code()).toList());
+			assertEquals(1, response.deleted().size());
+			assertEquals(true, response.deleted().get(0).deleteMarker());
+
+			var listResponse = client.listObjectVersions(l -> l.bucket(bucketName));
+			assertEquals(1, listResponse.deleteMarkers().size());
+			// 잠긴 버전은 그대로 남는다
+			assertEquals(List.of(versionId), listResponse.versions().stream().map(v -> v.versionId()).toList());
+		} finally {
+			removeLockedVersions(client, bucketName);
+		}
+	}
+
+	/**
+	 * 수명주기의 미완료 멀티파트 정리(Backend AbortMultipartUpload)로 사용자의 업로드가 중단되는지 확인
+	 */
+	public void testLifecycleAbortMultipartUpload() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var lifecycleClient = getBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+		var bucketName = createBucket(client, 50);
+		var key = "testLifecycleAbortMultipartUpload";
+
+		var uploadId = client.createMultipartUpload(c -> c.bucket(bucketName).key(key)).uploadId();
+		client.uploadPart(u -> u.bucket(bucketName).key(key).uploadId(uploadId).partNumber(1),
+				RequestBody.fromString("a".repeat(MainData.KB)));
+
+		var response = lifecycleClient.abortMultipartUpload(a -> a.bucket(bucketName).key(key).uploadId(uploadId));
+		assertEquals(204, response.sdkHttpResponse().statusCode());
+		assertEquals(0, client.listMultipartUploads(l -> l.bucket(bucketName)).uploads().size());
+
+		// 이미 중단된 업로드는 NoSuchUpload
+		var e = assertThrows(AwsServiceException.class,
+				() -> lifecycleClient.abortMultipartUpload(a -> a.bucket(bucketName).key(key).uploadId(uploadId)));
+		assertEquals(404, e.statusCode());
+		assertEquals(MainData.NO_SUCH_UPLOAD, e.awsErrorDetails().errorCode());
+	}
+
+	/**
+	 * 버전 관리를 쓰지 않는 버킷에 복제가 아닌 백엔드 PUT(로그 전달)을 하면 null 버전 하나로 덮어쓰는지 확인
+	 */
+	public void testPutObjectBackendUnversioned() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var loggingClient = getBackendClient(BackendHeaders.LOGGING_HEADERS);
+		var bucketName = createBucket(client, 51);
+		var key = "testPutObjectBackendUnversioned";
+
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("user content"));
+		loggingClient.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("first"));
+		loggingClient.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("second"));
+
+		var getResponse = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals("second", getBody(getResponse));
+
+		var versions = client.listObjectVersions(l -> l.bucket(bucketName)).versions();
+		assertEquals(List.of(key + " " + BackendHeaders.S3_NULL_VERSION),
+				versions.stream().map(v -> v.key() + " " + v.versionId()).toList());
+	}
+
+	/**
+	 * 버전 관리가 Enabled 가 아닌 버킷에는 복제 PUT 이 BadRequest 로 거부되는지 확인
+	 */
+	public void testPutObjectReplicationVersioningNotEnabled() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 52);
+		var key = "testPutObjectReplicationVersioningNotEnabled";
+
+		// 버전 관리 미사용
+		var e = assertThrows(AwsServiceException.class, () -> backendClient
+				.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content")));
+		assertEquals(400, e.statusCode());
+		assertEquals(MainData.BAD_REQUEST, e.awsErrorDetails().errorCode());
+
+		// 버전 관리 중지
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.SUSPENDED);
+		e = assertThrows(AwsServiceException.class, () -> backendClient
+				.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content")));
+		assertEquals(400, e.statusCode());
+		assertEquals(MainData.BAD_REQUEST, e.awsErrorDetails().errorCode());
+		assertEquals(0, client.listObjectVersions(l -> l.bucket(bucketName)).versions().size());
+	}
+
+	/**
+	 * 같은 버전 ID 로 복제를 다시 보내면(재시도) 버전이 늘지 않고 내용만 바뀌는지 확인
+	 */
+	public void testPutObjectReplicationSameVersionId() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 53);
+		var sourceKey = "testPutObjectReplicationSameVersionIdSource";
+		var targetKey = "testPutObjectReplicationSameVersionIdTarget";
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var versionId = client.putObject(p -> p.bucket(bucketName).key(sourceKey), RequestBody.fromString("first"))
+				.versionId();
+
+		for (var content : List.of("first", "second"))
+			backendClient.putObject(p -> p.bucket(bucketName).key(targetKey)
+					.overrideConfiguration(o -> o
+							.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
+							.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId)),
+					RequestBody.fromString(content));
+
+		var getResponse = client.getObject(g -> g.bucket(bucketName).key(targetKey).versionId(versionId));
+		assertEquals("second", getBody(getResponse));
+
+		var versions = client.listObjectVersions(l -> l.bucket(bucketName).prefix(targetKey)).versions();
+		assertEquals(List.of(versionId + " " + "second".length()),
+				versions.stream().map(v -> v.versionId() + " " + v.size()).toList());
+	}
+
+	/**
+	 * 백엔드 헤더는 백엔드 키로 서명한 요청에서만 통하는지 확인
+	 */
+	public void testBackendHeaderAuthentication() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 54);
+		var key = "testBackendHeaderAuthentication";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content"));
+
+		// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
+		for (var header : List.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND,
+				BackendHeaders.KSAN_ADMIN)) {
+			var userClient = createHeaderClient(config.mainUser, Map.of(header, BackendHeaders.HEADER_DATA));
+			var e = assertThrows(AwsServiceException.class,
+					() -> userClient.getObject(g -> g.bucket(bucketName).key(key)), header);
+			assertEquals(403, e.statusCode(), header);
+			assertEquals(MainData.INVALID_ACCESS_KEY_ID, e.awsErrorDetails().errorCode(), header);
+			e = assertThrows(AwsServiceException.class, () -> userClient
+					.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("changed")), header);
+			assertEquals(403, e.statusCode(), header);
+			assertEquals(MainData.INVALID_ACCESS_KEY_ID, e.awsErrorDetails().errorCode(), header);
+		}
+
+		// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
+		var noHeaderClient = createHeaderClient(config.backendUser, Map.of());
+		var e = assertThrows(AwsServiceException.class,
+				() -> noHeaderClient.getObject(g -> g.bucket(bucketName).key(key)));
+		assertEquals(403, e.statusCode());
+		assertEquals(MainData.INVALID_ACCESS_KEY_ID, e.awsErrorDetails().errorCode());
+
+		// 서명 없는 요청 + 백엔드 헤더: 헤더를 무시하고 익명 요청으로 처리
+		var anonymousClient = createHeaderClient(null, Map.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.HEADER_DATA));
+		e = assertThrows(AwsServiceException.class,
+				() -> anonymousClient.getObject(g -> g.bucket(bucketName).key(key)));
+		assertEquals(403, e.statusCode());
+		assertEquals(MainData.ACCESS_DENIED, e.awsErrorDetails().errorCode());
+
+		// 복제 헤더만으로는 백엔드 요청이 되지 않는다(일반 요청으로 처리)
+		var replicationOnlyClient = createHeaderClient(config.mainUser,
+				Map.of(BackendHeaders.KSAN_REPLICATION, BackendHeaders.HEADER_DATA));
+		replicationOnlyClient.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content"));
+
+		var getResponse = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals("test content", getBody(getResponse));
+	}
+
+	/**
+	 * 일반 사용자 요청의 버전 ID 헤더(x-ksan-version-id, x-ifs-version-id)는 무시하고 최신 버전을 돌려주는지 확인
+	 */
+	public void testVersionIdHeaderIgnoredForUser() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 55);
+		var key = "testVersionIdHeaderIgnoredForUser";
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var oldVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("first"))
+				.versionId();
+		var newVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("second"))
+				.versionId();
+
+		for (var header : List.of(BackendHeaders.KSAN_VERSION_ID, BackendHeaders.IFS_VERSION_ID)) {
+			var userClient = createHeaderClient(config.mainUser, Map.of(header, oldVersionId));
+			var getResponse = userClient.getObject(g -> g.bucket(bucketName).key(key));
+			var versionId = getResponse.response().versionId();
+			assertEquals("second", getBody(getResponse), header);
+			assertEquals(newVersionId, versionId, header);
+		}
+	}
+
+	// endregion
+
+	/**
+	 * 복제기가 아닌 송신기(수명주기·로그 전달)와 같은 헤더를 붙인 백엔드 클라이언트
+	 */
+	S3Client getBackendClient(Map<String, String> headers) {
+		return createHeaderClient(config.backendUser, headers);
+	}
+
+	/**
+	 * 모든 요청에 주어진 헤더를 붙이는 클라이언트. user 가 null 이면 서명하지 않는다.
+	 */
+	S3Client createHeaderClient(UserData user, Map<String, String> headers) {
+		var builder = createClientBuilder(config.isSecure, user, true, RequestChecksumCalculation.WHEN_REQUIRED,
+				ResponseChecksumValidation.WHEN_REQUIRED);
+		var headerInterceptor = new ExecutionInterceptor() {
+			@Override
+			public SdkHttpRequest modifyHttpRequest(Context.ModifyHttpRequest context,
+					ExecutionAttributes executionAttributes) {
+				var request = context.httpRequest().toBuilder();
+				headers.forEach(request::putHeader);
+				return request.build();
+			}
+		};
+		return builder.overrideConfiguration(builder.overrideConfiguration().toBuilder()
+				.addExecutionInterceptor(headerInterceptor).build()).build();
+	}
+
+	/**
+	 * 보존·Legal Hold 가 걸린 버전까지 모두 지운다(버킷 정리가 실패하지 않게)
+	 */
+	void removeLockedVersions(S3Client client, String bucketName) {
+		var response = client.listObjectVersions(l -> l.bucket(bucketName));
+		var items = new ArrayList<ObjectIdentifier>();
+		response.versions()
+				.forEach(v -> items.add(ObjectIdentifier.builder().key(v.key()).versionId(v.versionId()).build()));
+		response.deleteMarkers()
+				.forEach(m -> items.add(ObjectIdentifier.builder().key(m.key()).versionId(m.versionId()).build()));
+		for (var item : items) {
+			try {
+				client.putObjectLegalHold(p -> p.bucket(bucketName).key(item.key()).versionId(item.versionId())
+						.legalHold(h -> h.status(ObjectLockLegalHoldStatus.OFF)));
+			} catch (AwsServiceException e) {
+				// Legal Hold 가 없는 버전·삭제 마커는 넘어간다
+			}
+			client.deleteObject(d -> d.bucket(bucketName).key(item.key()).versionId(item.versionId())
+					.bypassGovernanceRetention(true));
+		}
 	}
 
 	/**

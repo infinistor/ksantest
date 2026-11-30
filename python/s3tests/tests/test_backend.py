@@ -1425,6 +1425,253 @@ class TestBackend(S3TestBase):
         versions = client.list_object_versions(Bucket=bucket_name).get("Versions", [])
         assert [v["Key"] for v in versions] == [key]
 
+    # region 복제 외 백엔드 요청과 요청 판별 (KSAN 송신기 동작 기준)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_lifecycle_delete_objects_object_lock(self):
+        """수명주기 삭제(Backend DeleteObjects)는 보존·Legal Hold 가 걸린 버전을 지우지 못하고, 잠기지 않은 버전만 지우는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        lifecycle_client = self._get_backend_client(bh.LIFECYCLE_HEADERS)
+        bucket_name = self.create_bucket_object_lock(client, 48)
+        until = self.get_expired_date_instant(datetime.now(timezone.utc), 1)
+        versions = {}
+        try:
+            versions["retention"] = client.put_object(
+                Bucket=bucket_name,
+                Key="retention",
+                Body=b"test content",
+                ObjectLockMode="GOVERNANCE",
+                ObjectLockRetainUntilDate=until,
+            )["VersionId"]
+            versions["legal-hold"] = client.put_object(
+                Bucket=bucket_name, Key="legal-hold", Body=b"test content", ObjectLockLegalHoldStatus="ON"
+            )["VersionId"]
+            versions["free"] = client.put_object(Bucket=bucket_name, Key="free", Body=b"test content")["VersionId"]
+
+            response = lifecycle_client.delete_objects(
+                Bucket=bucket_name,
+                Delete={"Objects": [{"Key": key, "VersionId": version_id} for key, version_id in versions.items()]},
+            )
+            assert [d["Key"] for d in response.get("Deleted", [])] == ["free"]
+            errors = {e["Key"]: e["Code"] for e in response.get("Errors", [])}
+            assert errors == {"retention": md.ACCESS_DENIED, "legal-hold": md.ACCESS_DENIED}
+
+            remains = client.list_object_versions(Bucket=bucket_name).get("Versions", [])
+            assert sorted(v["Key"] for v in remains) == ["legal-hold", "retention"]
+        finally:
+            self._remove_locked_versions(client, bucket_name)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_lifecycle_expire_locked_current_version(self):
+        """수명주기 만료(버전 지정 없는 Backend DeleteObjects)는 보존이 걸린 오브젝트에도 삭제 마커를 만드는지 확인.
+        Object Lock 은 버전 삭제만 막고 삭제 마커 생성은 막지 않는다(일반 DeleteObjects 와 같다)."""
+        self.skip_if_aws()
+        client = self.get_client()
+        lifecycle_client = self._get_backend_client(bh.LIFECYCLE_HEADERS)
+        bucket_name = self.create_bucket_object_lock(client, 49)
+        key = "test_lifecycle_expire_locked_current_version"
+        until = self.get_expired_date_instant(datetime.now(timezone.utc), 1)
+        try:
+            version_id = client.put_object(
+                Bucket=bucket_name,
+                Key=key,
+                Body=b"test content",
+                ObjectLockMode="GOVERNANCE",
+                ObjectLockRetainUntilDate=until,
+            )["VersionId"]
+
+            response = lifecycle_client.delete_objects(Bucket=bucket_name, Delete={"Objects": [{"Key": key}]})
+            assert response.get("Errors", []) == []
+            assert len(response["Deleted"]) == 1
+            assert response["Deleted"][0]["DeleteMarker"] is True
+
+            list_response = client.list_object_versions(Bucket=bucket_name)
+            assert len(list_response.get("DeleteMarkers", [])) == 1
+            # 잠긴 버전은 그대로 남는다
+            assert [v["VersionId"] for v in list_response.get("Versions", [])] == [version_id]
+        finally:
+            self._remove_locked_versions(client, bucket_name)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_lifecycle_abort_multipart_upload(self):
+        """수명주기의 미완료 멀티파트 정리(Backend AbortMultipartUpload)로 사용자의 업로드가 중단되는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        lifecycle_client = self._get_backend_client(bh.LIFECYCLE_HEADERS)
+        bucket_name = self.create_bucket(client, 50)
+        key = "test_lifecycle_abort_multipart_upload"
+
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)["UploadId"]
+        client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=1, Body=b"a" * md.KB)
+
+        response = lifecycle_client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert client.list_multipart_uploads(Bucket=bucket_name).get("Uploads", []) == []
+
+        # 이미 중단된 업로드는 NoSuchUpload
+        self.assert_client_error(
+            lambda: lifecycle_client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id),
+            404,
+            md.NO_SUCH_UPLOAD,
+        )
+
+    @pytest.mark.tag("PUT")
+    def test_put_object_backend_unversioned(self):
+        """버전 관리를 쓰지 않는 버킷에 복제가 아닌 백엔드 PUT(로그 전달)을 하면 null 버전 하나로 덮어쓰는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        logging_client = self._get_backend_client(bh.LOGGING_HEADERS)
+        bucket_name = self.create_bucket(client, 51)
+        key = "test_put_object_backend_unversioned"
+
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"user content")
+        logging_client.put_object(Bucket=bucket_name, Key=key, Body=b"first")
+        logging_client.put_object(Bucket=bucket_name, Key=key, Body=b"second")
+
+        get_response = client.get_object(Bucket=bucket_name, Key=key)
+        assert self.get_body(get_response) == "second"
+
+        list_response = client.list_object_versions(Bucket=bucket_name)
+        versions = list_response.get("Versions", [])
+        assert [(v["Key"], v["VersionId"]) for v in versions] == [(key, bh.S3_NULL_VERSION)]
+
+    @pytest.mark.tag("ERROR")
+    def test_put_object_replication_versioning_not_enabled(self):
+        """버전 관리가 Enabled 가 아닌 버킷에는 복제 PUT 이 BadRequest 로 거부되는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 52)
+        key = "test_put_object_replication_versioning_not_enabled"
+
+        # 버전 관리 미사용
+        self.assert_client_error(
+            lambda: backend_client.put_object(Bucket=bucket_name, Key=key, Body=b"test content"),
+            400,
+            md.BAD_REQUEST,
+        )
+
+        # 버전 관리 중지
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        self.check_configure_versioning_retry(bucket_name, "Suspended")
+        self.assert_client_error(
+            lambda: backend_client.put_object(Bucket=bucket_name, Key=key, Body=b"test content"),
+            400,
+            md.BAD_REQUEST,
+        )
+        assert client.list_object_versions(Bucket=bucket_name).get("Versions", []) == []
+
+    @pytest.mark.tag("Replication")
+    def test_put_object_replication_same_version_id(self):
+        """같은 버전 ID 로 복제를 다시 보내면(재시도) 버전이 늘지 않고 내용만 바뀌는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 53)
+        source_key = "test_put_object_replication_same_version_id_source"
+        target_key = "test_put_object_replication_same_version_id_target"
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        version_id = client.put_object(Bucket=bucket_name, Key=source_key, Body=b"first")["VersionId"]
+
+        self._register_put_object_version_headers(backend_client, version_id)
+        backend_client.put_object(Bucket=bucket_name, Key=target_key, Body=b"first")
+        backend_client.put_object(Bucket=bucket_name, Key=target_key, Body=b"second")
+
+        get_response = client.get_object(Bucket=bucket_name, Key=target_key, VersionId=version_id)
+        assert self.get_body(get_response) == "second"
+
+        versions = client.list_object_versions(Bucket=bucket_name, Prefix=target_key).get("Versions", [])
+        assert [(v["VersionId"], v["Size"]) for v in versions] == [(version_id, len("second"))]
+
+    @pytest.mark.tag("ERROR")
+    def test_backend_header_authentication(self):
+        """백엔드 헤더는 백엔드 키로 서명한 요청에서만 통하는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 54)
+        key = "test_backend_header_authentication"
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"test content")
+
+        # 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
+        for header in (bh.KSAN_BACKEND, bh.IFS_BACKEND, bh.KSAN_ADMIN):
+            user_client = self.create_client(
+                self.config.is_secure, self.config.main_user, True, extra_headers={header: bh.HEADER_DATA}
+            )
+            self.assert_client_error(
+                lambda: user_client.get_object(Bucket=bucket_name, Key=key), 403, md.INVALID_ACCESS_KEY_ID
+            )
+            self.assert_client_error(
+                lambda: user_client.put_object(Bucket=bucket_name, Key=key, Body=b"changed"),
+                403,
+                md.INVALID_ACCESS_KEY_ID,
+            )
+
+        # 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
+        no_header_client = self.create_client(self.config.is_secure, self.config.backend_user, True)
+        self.assert_client_error(
+            lambda: no_header_client.get_object(Bucket=bucket_name, Key=key), 403, md.INVALID_ACCESS_KEY_ID
+        )
+
+        # 서명 없는 요청 + 백엔드 헤더: 헤더를 무시하고 익명 요청으로 처리
+        anonymous_client = self.create_client(
+            self.config.is_secure, None, True, extra_headers={bh.KSAN_BACKEND: bh.HEADER_DATA}
+        )
+        self.assert_client_error(
+            lambda: anonymous_client.get_object(Bucket=bucket_name, Key=key), 403, md.ACCESS_DENIED
+        )
+
+        # 복제 헤더만으로는 백엔드 요청이 되지 않는다(일반 요청으로 처리)
+        replication_only_client = self.create_client(
+            self.config.is_secure, self.config.main_user, True, extra_headers={bh.KSAN_REPLICATION: bh.HEADER_DATA}
+        )
+        replication_only_client.put_object(Bucket=bucket_name, Key=key, Body=b"test content")
+
+        get_response = client.get_object(Bucket=bucket_name, Key=key)
+        assert self.get_body(get_response) == "test content"
+
+    @pytest.mark.tag("GET")
+    def test_version_id_header_ignored_for_user(self):
+        """일반 사용자 요청의 버전 ID 헤더(x-ksan-version-id, x-ifs-version-id)는 무시하고 최신 버전을 돌려주는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 55)
+        key = "test_version_id_header_ignored_for_user"
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        old_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"first")["VersionId"]
+        new_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"second")["VersionId"]
+
+        for header in (bh.KSAN_VERSION_ID, bh.IFS_VERSION_ID):
+            user_client = self.create_client(
+                self.config.is_secure, self.config.main_user, True, extra_headers={header: old_version_id}
+            )
+            get_response = user_client.get_object(Bucket=bucket_name, Key=key)
+            assert self.get_body(get_response) == "second", header
+            assert get_response["VersionId"] == new_version_id, header
+
+    # endregion
+
+    def _get_backend_client(self, headers: dict):
+        """복제기가 아닌 송신기(수명주기·로그 전달)와 같은 헤더를 붙인 백엔드 클라이언트"""
+        return self.create_client(self.config.is_secure, self.config.backend_user, True, extra_headers=headers)
+
+    @staticmethod
+    def _remove_locked_versions(client, bucket_name: str) -> None:
+        """보존·Legal Hold 가 걸린 버전까지 모두 지운다(버킷 정리가 실패하지 않게)"""
+        response = client.list_object_versions(Bucket=bucket_name)
+        for item in response.get("Versions", []) + response.get("DeleteMarkers", []):
+            try:
+                client.put_object_legal_hold(
+                    Bucket=bucket_name, Key=item["Key"], VersionId=item["VersionId"], LegalHold={"Status": "OFF"}
+                )
+            except ClientError:
+                pass
+            client.delete_object(
+                Bucket=bucket_name, Key=item["Key"], VersionId=item["VersionId"], BypassGovernanceRetention=True
+            )
+
     # 복제 상태 갱신 API 의 객체 이름. GW 는 Backend 헤더 + PUT + 이 이름 + x-amz-replication-status 헤더를 이 API 로 처리한다.
     REPLICATION_STATUS_KEY = "-"
 

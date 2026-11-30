@@ -470,4 +470,76 @@ public class Backend {
 	void testPutObjectReplicationStatusInvalid() {
 		testV2.testPutObjectReplicationStatusInvalid();
 	}
+
+	/**
+	 * 수명주기 삭제(Backend DeleteObjects)는 보존·Legal Hold 가 걸린 버전을 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+	 */
+	@Test
+	@Tag("Lifecycle")
+	void testLifecycleDeleteObjectsObjectLock() {
+		testV2.testLifecycleDeleteObjectsObjectLock();
+	}
+
+	/**
+	 * 수명주기 만료(버전 지정 없는 Backend DeleteObjects)는 보존이 걸린 오브젝트에도 삭제 마커를 만드는지 확인
+	 */
+	@Test
+	@Tag("Lifecycle")
+	void testLifecycleExpireLockedCurrentVersion() {
+		testV2.testLifecycleExpireLockedCurrentVersion();
+	}
+
+	/**
+	 * 수명주기의 미완료 멀티파트 정리(Backend AbortMultipartUpload)로 사용자의 업로드가 중단되는지 확인
+	 */
+	@Test
+	@Tag("Lifecycle")
+	void testLifecycleAbortMultipartUpload() {
+		testV2.testLifecycleAbortMultipartUpload();
+	}
+
+	/**
+	 * 버전 관리를 쓰지 않는 버킷에 복제가 아닌 백엔드 PUT(로그 전달)을 하면 null 버전 하나로 덮어쓰는지 확인
+	 */
+	@Test
+	@Tag("PUT")
+	void testPutObjectBackendUnversioned() {
+		testV2.testPutObjectBackendUnversioned();
+	}
+
+	/**
+	 * 버전 관리가 Enabled 가 아닌 버킷에는 복제 PUT 이 BadRequest 로 거부되는지 확인
+	 */
+	@Test
+	@Tag("ERROR")
+	void testPutObjectReplicationVersioningNotEnabled() {
+		testV2.testPutObjectReplicationVersioningNotEnabled();
+	}
+
+	/**
+	 * 같은 버전 ID 로 복제를 다시 보내면(재시도) 버전이 늘지 않고 내용만 바뀌는지 확인
+	 */
+	@Test
+	@Tag("Replication")
+	void testPutObjectReplicationSameVersionId() {
+		testV2.testPutObjectReplicationSameVersionId();
+	}
+
+	/**
+	 * 백엔드 헤더는 백엔드 키로 서명한 요청에서만 통하는지 확인
+	 */
+	@Test
+	@Tag("ERROR")
+	void testBackendHeaderAuthentication() {
+		testV2.testBackendHeaderAuthentication();
+	}
+
+	/**
+	 * 일반 사용자 요청의 버전 ID 헤더(x-ksan-version-id, x-ifs-version-id)는 무시하고 최신 버전을 돌려주는지 확인
+	 */
+	@Test
+	@Tag("GET")
+	void testVersionIdHeaderIgnoredForUser() {
+		testV2.testVersionIdHeaderIgnoredForUser();
+	}
 }

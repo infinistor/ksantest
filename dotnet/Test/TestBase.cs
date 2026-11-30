@@ -148,6 +148,11 @@ namespace s3tests.Test
 				new(BackendHeaders.HEADER_USER_AGENT, BackendHeaders.HEADER_USER_AGENT_VALUE),
 				new(BackendHeaders.HEADER_REPLICATION, BackendHeaders.HEADER_DATA),
 			]);
+
+		/// <summary>복제기가 아닌 송신기(수명주기·로그 전달)와 같은 헤더를 붙인 백엔드 클라이언트</summary>
+		public S3Client GetBackendClient(List<KeyValuePair<string, string>> headers) => new(Config.S3, Config.IsSecure,
+			Config.BackendUser ?? Config.MainUser, Output,
+			RequestChecksumCalculation.WHEN_SUPPORTED, ResponseChecksumValidation.WHEN_SUPPORTED, clientHeaders: headers);
 		#endregion
 
 		#region Create Data

@@ -47,5 +47,24 @@ namespace s3tests
 		public const string KSAN_VERSION_ID = "x-ksan-version-id";
 		public const string KSAN_DELETE_MARKER_VERSION_ID = "x-ksan-delete-marker-version-id";
 		public const string KSAN_REPLICATION = "x-ksan-replication";
+		public const string KSAN_ADMIN = "x-ksan-admin";
+		public const string KSAN_LIFECYCLE = "x-ksan-lifecycle";
+		public const string KSAN_LOGGING = "x-ksan-logging";
+
+		/// <summary>수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다)</summary>
+		public static readonly System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>> LIFECYCLE_HEADERS =
+		[
+			new(KSAN_BACKEND, HEADER_DATA),
+			new(KSAN_LIFECYCLE, HEADER_DATA),
+			new(HEADER_USER_AGENT, HEADER_USER_AGENT_LIFECYCLE),
+		];
+
+		/// <summary>로그 전달 송신기가 붙이는 헤더 (복제 헤더가 없다)</summary>
+		public static readonly System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>> LOGGING_HEADERS =
+		[
+			new(KSAN_BACKEND, HEADER_DATA),
+			new(KSAN_LOGGING, HEADER_DATA),
+			new(HEADER_USER_AGENT, HEADER_USER_AGENT_LOGGING),
+		];
 	}
 }

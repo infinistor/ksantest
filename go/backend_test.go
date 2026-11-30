@@ -1163,6 +1163,394 @@ func TestPutObjectReplicationStatusInvalid(t *testing.T) {
 	}
 }
 
+// region 복제 외 백엔드 요청과 요청 판별 (KSAN 송신기 동작 기준)
+
+// [Lifecycle] 수명주기 삭제(Backend DeleteObjects)는 보존·Legal Hold 가 걸린 버전을 지우지 못하고, 잠기지 않은 버전만 지우는지 확인
+func TestLifecycleDeleteObjectsObjectLock(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	lifecycle := newBackendClientWithHeaders(t, s, backendLifecycleHeaders)
+
+	ctx := context.Background()
+	bucket := lockBucket(t, s, 48)
+	t.Cleanup(func() { removeLockedVersions(t, s.client, bucket) })
+	until := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+
+	keys := []string{"retention", "legal-hold", "free"}
+	inputs := map[string]*s3.PutObjectInput{
+		"retention":  {ObjectLockMode: types.ObjectLockModeGovernance, ObjectLockRetainUntilDate: &until},
+		"legal-hold": {ObjectLockLegalHoldStatus: types.ObjectLockLegalHoldStatusOn},
+		"free":       {},
+	}
+	var objects []types.ObjectIdentifier
+	for _, key := range keys {
+		input := inputs[key]
+		input.Bucket, input.Key, input.Body = aws.String(bucket), aws.String(key), strings.NewReader("test content")
+		out, err := s.client.PutObject(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, types.ObjectIdentifier{Key: aws.String(key), VersionId: out.VersionId})
+	}
+
+	out, err := lifecycle.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(bucket), Delete: &types.Delete{Objects: objects}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Deleted) != 1 || aws.ToString(out.Deleted[0].Key) != "free" {
+		t.Fatalf("deleted=%#v, want only free", out.Deleted)
+	}
+	errorCodes := map[string]string{}
+	for _, e := range out.Errors {
+		errorCodes[aws.ToString(e.Key)] = aws.ToString(e.Code)
+	}
+	if len(out.Errors) != 2 || errorCodes["retention"] != "AccessDenied" || errorCodes["legal-hold"] != "AccessDenied" {
+		t.Fatalf("errors=%v, want retention/legal-hold AccessDenied", errorCodes)
+	}
+
+	var remains []string
+	for _, version := range listBackendVersions(t, s.client, bucket).Versions {
+		remains = append(remains, aws.ToString(version.Key))
+	}
+	sort.Strings(remains)
+	if strings.Join(remains, ",") != "legal-hold,retention" {
+		t.Fatalf("remaining versions=%v, want [legal-hold retention]", remains)
+	}
+}
+
+// [Lifecycle] 수명주기 만료(버전 지정 없는 Backend DeleteObjects)는 보존이 걸린 오브젝트에도 삭제 마커를 만드는지 확인.
+// Object Lock 은 버전 삭제만 막고 삭제 마커 생성은 막지 않는다(일반 DeleteObjects 와 같다).
+func TestLifecycleExpireLockedCurrentVersion(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	lifecycle := newBackendClientWithHeaders(t, s, backendLifecycleHeaders)
+
+	ctx := context.Background()
+	bucket, key := lockBucket(t, s, 49), "TestLifecycleExpireLockedCurrentVersion"
+	t.Cleanup(func() { removeLockedVersions(t, s.client, bucket) })
+	until := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second)
+	putOut, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("test content"),
+		ObjectLockMode: types.ObjectLockModeGovernance, ObjectLockRetainUntilDate: &until,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionID := aws.ToString(putOut.VersionId)
+
+	out, err := lifecycle.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(bucket), Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String(key)}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Errors) != 0 {
+		t.Fatalf("errors=%s(%s), want none", aws.ToString(out.Errors[0].Key), aws.ToString(out.Errors[0].Code))
+	}
+	if len(out.Deleted) != 1 || !aws.ToBool(out.Deleted[0].DeleteMarker) {
+		t.Fatalf("deleted=%#v, want one delete marker", out.Deleted)
+	}
+
+	listed := listBackendVersions(t, s.client, bucket)
+	if len(listed.DeleteMarkers) != 1 {
+		t.Fatalf("deleteMarkers=%d, want 1", len(listed.DeleteMarkers))
+	}
+	// 잠긴 버전은 그대로 남는다
+	if len(listed.Versions) != 1 || aws.ToString(listed.Versions[0].VersionId) != versionID {
+		t.Fatalf("versions=%s, want only %s", describeBackendVersions(listed.Versions), versionID)
+	}
+}
+
+// [Lifecycle] 수명주기의 미완료 멀티파트 정리(Backend AbortMultipartUpload)로 사용자의 업로드가 중단되는지 확인
+func TestLifecycleAbortMultipartUpload(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	lifecycle := newBackendClientWithHeaders(t, s, backendLifecycleHeaders)
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 50), "TestLifecycleAbortMultipartUpload"
+	created, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.client.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId, PartNumber: aws.Int32(1),
+		Body: bytes.NewReader(bytes.Repeat([]byte("a"), 1024)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	abortInput := &s3.AbortMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId}
+	aborted, err := lifecycle.AbortMultipartUpload(ctx, abortInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status := responseStatus(t, aborted.ResultMetadata); status != 204 {
+		t.Fatalf("AbortMultipartUpload status=%d, want 204", status)
+	}
+	uploads, err := s.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(uploads.Uploads) != 0 {
+		t.Fatalf("uploads=%d, want 0", len(uploads.Uploads))
+	}
+
+	// 이미 중단된 업로드는 NoSuchUpload
+	_, err = lifecycle.AbortMultipartUpload(ctx, abortInput)
+	assertS3Error(t, err, 404, "NoSuchUpload")
+}
+
+// [PUT] 버전 관리를 쓰지 않는 버킷에 복제가 아닌 백엔드 PUT(로그 전달)을 하면 null 버전 하나로 덮어쓰는지 확인
+func TestPutObjectBackendUnversioned(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	logging := newBackendClientWithHeaders(t, s, backendLoggingHeaders)
+
+	bucket, key := s.bucket(t, 51), "TestPutObjectBackendUnversioned"
+	put(t, s, bucket, key, "user content", nil)
+	mustBackendPut(t, logging, bucket, key, []byte("first"), nil, "")
+	mustBackendPut(t, logging, bucket, key, []byte("second"), nil, "")
+
+	assertBackendBody(t, s.client, bucket, key, []byte("second"), "")
+
+	versions := listBackendVersions(t, s.client, bucket).Versions
+	if len(versions) != 1 || aws.ToString(versions[0].Key) != key || aws.ToString(versions[0].VersionId) != "null" {
+		t.Fatalf("versions=%s, want only %s(null)", describeBackendVersions(versions), key)
+	}
+}
+
+// [ERROR] 버전 관리가 Enabled 가 아닌 버킷에는 복제 PUT 이 BadRequest 로 거부되는지 확인
+func TestPutObjectReplicationVersioningNotEnabled(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	backend := newBackendClient(t, s)
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 52), "TestPutObjectReplicationVersioningNotEnabled"
+	backendPut := func() error {
+		_, err := backend.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("test content")})
+		return err
+	}
+
+	// 버전 관리 미사용
+	assertS3Error(t, backendPut(), 400, "BadRequest")
+
+	// 버전 관리 중지
+	enableVersioning(t, s, bucket)
+	suspendVersioning(t, s, bucket)
+	assertS3Error(t, backendPut(), 400, "BadRequest")
+
+	if versions := listBackendVersions(t, s.client, bucket).Versions; len(versions) != 0 {
+		t.Fatalf("versions=%s, want none", describeBackendVersions(versions))
+	}
+}
+
+// [Replication] 같은 버전 ID 로 복제를 다시 보내면(재시도) 버전이 늘지 않고 내용만 바뀌는지 확인
+func TestPutObjectReplicationSameVersionId(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	backend := newBackendClient(t, s)
+
+	bucket := s.bucket(t, 53)
+	sourceKey, targetKey := "TestPutObjectReplicationSameVersionIdSource", "TestPutObjectReplicationSameVersionIdTarget"
+	enableVersioning(t, s, bucket)
+	source := put(t, s, bucket, sourceKey, "first", nil)
+	versionID := aws.ToString(source.VersionId)
+	requireVersionID(t, versionID)
+
+	mustBackendPut(t, backend, bucket, targetKey, []byte("first"), nil, versionID)
+	mustBackendPut(t, backend, bucket, targetKey, []byte("second"), nil, versionID)
+
+	assertBackendBody(t, s.client, bucket, targetKey, []byte("second"), versionID)
+
+	listed, err := s.client.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{Bucket: aws.String(bucket), Prefix: aws.String(targetKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Versions) != 1 || aws.ToString(listed.Versions[0].VersionId) != versionID || aws.ToInt64(listed.Versions[0].Size) != int64(len("second")) {
+		t.Fatalf("versions=%s, want only %s(size %d)", describeBackendVersions(listed.Versions), versionID, len("second"))
+	}
+}
+
+// [ERROR] 백엔드 헤더는 백엔드 키로 서명한 요청에서만 통하는지 확인
+func TestBackendHeaderAuthentication(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	if s.cfg.Backend.AccessKey == "" || s.cfg.Backend.SecretKey == "" {
+		t.Fatal("config.ini의 Backend User 자격 증명을 설정하세요")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 54), "TestBackendHeaderAuthentication"
+	put(t, s, bucket, key, "test content", nil)
+	getObject := func(client *s3.Client, optFns ...func(*s3.Options)) error {
+		out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, optFns...)
+		if err == nil {
+			out.Body.Close()
+		}
+		return err
+	}
+	putObject := func(client *s3.Client, body string, optFns ...func(*s3.Options)) error {
+		_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader(body)}, optFns...)
+		return err
+	}
+
+	// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
+	user := s3Client(s.cfg, s.cfg.Main)
+	for _, header := range []string{backendKSANHeader, backendIFSHeader, backendKSANAdminHeader} {
+		option := headersOption("backend-auth-headers", map[string]string{header: backendHeaderData})
+		assertS3Error(t, getObject(user, option), 403, "InvalidAccessKeyId")
+		assertS3Error(t, putObject(user, "changed", option), 403, "InvalidAccessKeyId")
+	}
+
+	// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
+	assertS3Error(t, getObject(s3Client(s.cfg, s.cfg.Backend)), 403, "InvalidAccessKeyId")
+
+	// 서명 없는 요청 + 백엔드 헤더: 헤더를 무시하고 익명 요청으로 처리
+	anonymous := anonymousClient(s)
+	assertS3Error(t, getObject(anonymous, headersOption("backend-auth-headers", map[string]string{backendKSANHeader: backendHeaderData})), 403, "AccessDenied")
+
+	// 복제 헤더만으로는 백엔드 요청이 되지 않는다(일반 요청으로 처리)
+	if err := putObject(user, "test content", headersOption("backend-auth-headers", map[string]string{backendKSANReplicationHeader: backendHeaderData})); err != nil {
+		t.Fatal(err)
+	}
+
+	assertBackendBody(t, s.client, bucket, key, []byte("test content"), "")
+}
+
+// [GET] 일반 사용자 요청의 버전 ID 헤더(x-ksan-version-id, x-ifs-version-id)는 무시하고 최신 버전을 돌려주는지 확인
+func TestVersionIdHeaderIgnoredForUser(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 55), "TestVersionIdHeaderIgnoredForUser"
+	enableVersioning(t, s, bucket)
+	oldVersionID := aws.ToString(put(t, s, bucket, key, "first", nil).VersionId)
+	newVersionID := aws.ToString(put(t, s, bucket, key, "second", nil).VersionId)
+
+	user := s3Client(s.cfg, s.cfg.Main)
+	for _, header := range []string{backendKSANVersionHeader, backendVersionHeader} {
+		out, err := user.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)},
+			headersOption("user-version-header", map[string]string{header: oldVersionID}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(out.Body)
+		out.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(body) != "second" {
+			t.Fatalf("%s: body=%q, want %q", header, body, "second")
+		}
+		if aws.ToString(out.VersionId) != newVersionID {
+			t.Fatalf("%s: versionId=%q, want %q", header, aws.ToString(out.VersionId), newVersionID)
+		}
+	}
+}
+
+// endregion
+
+// 송신기별 헤더 묶음에 쓰는 헤더 이름과 값
+const (
+	backendHeaderData            = "NONE"
+	backendIFSHeader             = "x-ifs-backend"
+	backendKSANHeader            = "x-ksan-backend"
+	backendKSANAdminHeader       = "x-ksan-admin"
+	backendKSANReplicationHeader = "x-ksan-replication"
+	backendKSANLifecycleHeader   = "x-ksan-lifecycle"
+	backendKSANLoggingHeader     = "x-ksan-logging"
+	backendUserAgent             = "s3tests/1.1.0"
+)
+
+// backendLifecycleHeaders는 수명주기 송신기가 붙이는 헤더다 (복제 헤더가 없다).
+var backendLifecycleHeaders = map[string]string{
+	backendKSANHeader: backendHeaderData, backendKSANLifecycleHeader: backendHeaderData, "User-Agent": backendUserAgent + " lifecycle",
+}
+
+// backendLoggingHeaders는 로그 전달 송신기가 붙이는 헤더다 (복제 헤더가 없다).
+var backendLoggingHeaders = map[string]string{
+	backendKSANHeader: backendHeaderData, backendKSANLoggingHeader: backendHeaderData, "User-Agent": backendUserAgent + " logging",
+}
+
+// newBackendClientWithHeaders는 복제기가 아닌 송신기(수명주기·로그 전달)와 같은 헤더를 붙인 백엔드 클라이언트를 만든다.
+func newBackendClientWithHeaders(t *testing.T, s *suite, headers map[string]string) *s3.Client {
+	t.Helper()
+	user := s.cfg.Backend
+	if user.AccessKey == "" || user.SecretKey == "" {
+		t.Fatal("config.ini의 Backend User 자격 증명을 설정하세요")
+	}
+	options := s3.Options{
+		Region: s.cfg.Region, BaseEndpoint: aws.String(s.cfg.Endpoint()), UsePathStyle: true,
+		Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(user.AccessKey, user.SecretKey, "")),
+	}
+	options.APIOptions = append(options.APIOptions, backendHeaders("backend-sender-headers", headers))
+	return s3.New(options)
+}
+
+// removeLockedVersions는 보존·Legal Hold 가 걸린 버전까지 모두 지운다(버킷 정리가 실패하지 않게).
+func removeLockedVersions(t *testing.T, client *s3.Client, bucket string) {
+	t.Helper()
+	ctx := context.Background()
+	listed, err := client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Logf("ListObjectVersions cleanup %s: %v", bucket, err)
+		return
+	}
+	var objects []types.ObjectIdentifier
+	for _, version := range listed.Versions {
+		objects = append(objects, types.ObjectIdentifier{Key: version.Key, VersionId: version.VersionId})
+	}
+	for _, marker := range listed.DeleteMarkers {
+		objects = append(objects, types.ObjectIdentifier{Key: marker.Key, VersionId: marker.VersionId})
+	}
+	for _, object := range objects {
+		// Legal Hold 가 없는 버전·삭제 마커에서는 실패해도 된다
+		_, _ = client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{
+			Bucket: aws.String(bucket), Key: object.Key, VersionId: object.VersionId,
+			LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff},
+		})
+		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(bucket), Key: object.Key, VersionId: object.VersionId, BypassGovernanceRetention: aws.Bool(true),
+		}); err != nil {
+			t.Logf("DeleteObject cleanup %s/%s: %v", bucket, aws.ToString(object.Key), err)
+		}
+	}
+}
+
+// describeBackendVersions는 버전 목록을 실패 메시지용 "key(versionId, size)" 문자열로 만든다.
+func describeBackendVersions(versions []types.ObjectVersion) string {
+	items := make([]string, 0, len(versions))
+	for _, version := range versions {
+		items = append(items, fmt.Sprintf("%s(%s, %d)", aws.ToString(version.Key), aws.ToString(version.VersionId), aws.ToInt64(version.Size)))
+	}
+	return "[" + strings.Join(items, " ") + "]"
+}
+
 // backendReplicationStatusKey는 복제 상태 갱신 API 의 객체 이름이다.
 // GW 는 Backend 헤더 + PUT + 이 이름 + x-amz-replication-status 헤더를 이 API 로 처리한다.
 const backendReplicationStatusKey = "-"

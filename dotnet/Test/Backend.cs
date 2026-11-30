@@ -10,6 +10,7 @@
 */
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using Amazon.S3;
 using Amazon.S3.Model;
@@ -1791,6 +1792,297 @@ namespace s3tests.Test
 			var listResponse = client.ListVersions(bucketName);
 			Assert.Single(listResponse.Versions);
 			Assert.Equal(key, listResponse.Versions[0].Key);
+		}
+
+		#region 복제 외 백엔드 요청과 요청 판별 (KSAN 송신기 동작 기준)
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "수명주기 삭제(Backend DeleteObjects)는 보존·Legal Hold 가 걸린 버전을 지우지 못하고, 잠기지 않은 버전만 지우는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestLifecycleDeleteObjectsObjectLock()
+		{
+			TestId = 48;
+			SkipIfAws();
+			var client = GetClient();
+			var lifecycleClient = GetBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var until = RetainUntilTomorrow();
+			var versions = new List<KeyVersion>();
+			try
+			{
+				versions.Add(new() { Key = "retention", VersionId = client.PutObject(bucketName, "retention", body: "test content",
+					objectLockMode: ObjectLockMode.Governance, objectLockRetainUntilDate: until).VersionId });
+				versions.Add(new() { Key = "legal-hold", VersionId = client.PutObject(bucketName, "legal-hold", body: "test content",
+					objectLockLegalHoldStatus: ObjectLockLegalHoldStatus.On).VersionId });
+				versions.Add(new() { Key = "free", VersionId = client.PutObject(bucketName, "free", body: "test content").VersionId });
+
+				var response = DeleteObjectsAllowErrors(lifecycleClient, bucketName, versions);
+				Assert.Equal(["free"], (response.DeletedObjects ?? []).Select(d => d.Key).ToList());
+				var errors = (response.DeleteErrors ?? []).ToDictionary(e => e.Key, e => e.Code);
+				Assert.Equal(2, errors.Count);
+				Assert.Equal(MainData.ACCESS_DENIED, errors["retention"]);
+				Assert.Equal(MainData.ACCESS_DENIED, errors["legal-hold"]);
+
+				var remains = GetVersions(client.ListVersions(bucketName).Versions ?? []);
+				Assert.Equal(["legal-hold", "retention"], remains.Select(v => v.Key).OrderBy(k => k, StringComparer.Ordinal).ToList());
+			}
+			finally
+			{
+				RemoveLockedVersions(client, bucketName);
+			}
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "수명주기 만료(버전 지정 없는 Backend DeleteObjects)는 보존이 걸린 오브젝트에도 삭제 마커를 만드는지 확인. Object Lock 은 버전 삭제만 막고 삭제 마커 생성은 막지 않는다(일반 DeleteObjects 와 같다)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestLifecycleExpireLockedCurrentVersion()
+		{
+			TestId = 49;
+			SkipIfAws();
+			var client = GetClient();
+			var lifecycleClient = GetBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var key = "TestLifecycleExpireLockedCurrentVersion";
+			var until = RetainUntilTomorrow();
+			try
+			{
+				var versionId = client.PutObject(bucketName, key, body: "test content",
+					objectLockMode: ObjectLockMode.Governance, objectLockRetainUntilDate: until).VersionId;
+
+				var response = DeleteObjectsAllowErrors(lifecycleClient, bucketName, [new() { Key = key }]);
+				Assert.Empty(response.DeleteErrors ?? []);
+				Assert.Single(response.DeletedObjects ?? []);
+				Assert.True(response.DeletedObjects[0].DeleteMarker);
+
+				var listResponse = client.ListVersions(bucketName);
+				Assert.Equal(1, GetDeleteMarkerCount(listResponse.Versions));
+				// 잠긴 버전은 그대로 남는다
+				Assert.Equal([versionId], GetVersions(listResponse.Versions ?? []).Select(v => v.VersionId).ToList());
+			}
+			finally
+			{
+				RemoveLockedVersions(client, bucketName);
+			}
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "수명주기의 미완료 멀티파트 정리(Backend AbortMultipartUpload)로 사용자의 업로드가 중단되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestLifecycleAbortMultipartUpload()
+		{
+			TestId = 50;
+			SkipIfAws();
+			var client = GetClient();
+			var lifecycleClient = GetBackendClient(BackendHeaders.LIFECYCLE_HEADERS);
+			var bucketName = GetNewBucket();
+			var key = "TestLifecycleAbortMultipartUpload";
+
+			var uploadId = client.InitiateMultipartUpload(bucketName, key).UploadId;
+			client.UploadPart(bucketName, key, uploadId, new string('a', MainData.KB), 1);
+
+			var response = lifecycleClient.AbortMultipartUpload(bucketName, key, uploadId);
+			Assert.Equal(HttpStatusCode.NoContent, response.HttpStatusCode);
+			Assert.Empty(client.ListMultipartUploads(bucketName).MultipartUploads ?? []);
+
+			// 이미 중단된 업로드는 NoSuchUpload
+			var e = Assert.Throws<AggregateException>(() => lifecycleClient.AbortMultipartUpload(bucketName, key, uploadId));
+			Assert.Equal(HttpStatusCode.NotFound, GetStatus(e));
+			Assert.Equal(MainData.NO_SUCH_UPLOAD, GetErrorCode(e));
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "PUT")]
+		[Trait(MainData.Explanation, "버전 관리를 쓰지 않는 버킷에 복제가 아닌 백엔드 PUT(로그 전달)을 하면 null 버전 하나로 덮어쓰는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestPutObjectBackendUnversioned()
+		{
+			TestId = 51;
+			SkipIfAws();
+			var client = GetClient();
+			var loggingClient = GetBackendClient(BackendHeaders.LOGGING_HEADERS);
+			var bucketName = GetNewBucket();
+			var key = "TestPutObjectBackendUnversioned";
+
+			client.PutObject(bucketName, key, body: "user content");
+			loggingClient.PutObject(bucketName, key, body: "first");
+			loggingClient.PutObject(bucketName, key, body: "second");
+
+			var getResponse = client.GetObject(bucketName, key);
+			Assert.Equal("second", GetBody(getResponse));
+
+			var versions = GetVersions(client.ListVersions(bucketName).Versions ?? []);
+			Assert.Equal([(key, BackendHeaders.S3_NULL_VERSION)], versions.Select(v => (v.Key, v.VersionId)).ToList());
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "ERROR")]
+		[Trait(MainData.Explanation, "버전 관리가 Enabled 가 아닌 버킷에는 복제 PUT 이 BadRequest 로 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestPutObjectReplicationVersioningNotEnabled()
+		{
+			TestId = 52;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+			var key = "TestPutObjectReplicationVersioningNotEnabled";
+
+			// 버전 관리 미사용
+			var e = Assert.Throws<AggregateException>(() => backendClient.PutObject(bucketName, key, body: "test content"));
+			Assert.Equal(HttpStatusCode.BadRequest, GetStatus(e));
+			Assert.Equal(MainData.BAD_REQUEST, GetErrorCode(e));
+
+			// 버전 관리 중지
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Suspended);
+			e = Assert.Throws<AggregateException>(() => backendClient.PutObject(bucketName, key, body: "test content"));
+			Assert.Equal(HttpStatusCode.BadRequest, GetStatus(e));
+			Assert.Equal(MainData.BAD_REQUEST, GetErrorCode(e));
+			Assert.Empty(GetVersions(client.ListVersions(bucketName).Versions ?? []));
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "같은 버전 ID 로 복제를 다시 보내면(재시도) 버전이 늘지 않고 내용만 바뀌는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestPutObjectReplicationSameVersionId()
+		{
+			TestId = 53;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+			var sourceKey = "TestPutObjectReplicationSameVersionIdSource";
+			var targetKey = "TestPutObjectReplicationSameVersionIdTarget";
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var versionId = client.PutObject(bucketName, sourceKey, body: "first").VersionId;
+
+			List<KeyValuePair<string, string>> versionHeaders =
+			[
+				new(BackendHeaders.IFS_VERSION_ID, versionId),
+				new(BackendHeaders.KSAN_VERSION_ID, versionId),
+			];
+			backendClient.PutObject(bucketName, targetKey, body: "first", headerList: versionHeaders);
+			backendClient.PutObject(bucketName, targetKey, body: "second", headerList: versionHeaders);
+
+			var getResponse = client.GetObject(bucketName, targetKey, versionId: versionId);
+			Assert.Equal("second", GetBody(getResponse));
+
+			var versions = GetVersions(client.ListVersions(bucketName, prefix: targetKey).Versions ?? []);
+			Assert.Equal([(versionId, (long?)"second".Length)], versions.Select(v => (v.VersionId, (long?)v.Size)).ToList());
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "ERROR")]
+		[Trait(MainData.Explanation, "백엔드 헤더는 백엔드 키로 서명한 요청에서만 통하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBackendHeaderAuthentication()
+		{
+			TestId = 54;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket();
+			var key = "TestBackendHeaderAuthentication";
+			client.PutObject(bucketName, key, body: "test content");
+
+			// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
+			foreach (var header in new[] { BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND, BackendHeaders.KSAN_ADMIN })
+			{
+				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
+					clientHeaders: [new(header, BackendHeaders.HEADER_DATA)]);
+				FailedGetObject(userClient, bucketName, key, HttpStatusCode.Forbidden, MainData.INVALID_ACCESS_KEY_ID);
+				var e = Assert.Throws<AggregateException>(() => userClient.PutObject(bucketName, key, body: "changed"));
+				Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+				Assert.Equal(MainData.INVALID_ACCESS_KEY_ID, GetErrorCode(e));
+			}
+
+			// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
+			var noHeaderClient = new S3Client(Config.S3, Config.IsSecure, Config.BackendUser, Output);
+			FailedGetObject(noHeaderClient, bucketName, key, HttpStatusCode.Forbidden, MainData.INVALID_ACCESS_KEY_ID);
+
+			// 서명 없는 요청 + 백엔드 헤더: 헤더를 무시하고 익명 요청으로 처리
+			var anonymousClient = new S3Client(Config.S3, Config.IsSecure, null, Output,
+				clientHeaders: [new(BackendHeaders.KSAN_BACKEND, BackendHeaders.HEADER_DATA)]);
+			FailedGetObject(anonymousClient, bucketName, key, HttpStatusCode.Forbidden, MainData.ACCESS_DENIED);
+
+			// 복제 헤더만으로는 백엔드 요청이 되지 않는다(일반 요청으로 처리)
+			var replicationOnlyClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
+				clientHeaders: [new(BackendHeaders.KSAN_REPLICATION, BackendHeaders.HEADER_DATA)]);
+			replicationOnlyClient.PutObject(bucketName, key, body: "test content");
+
+			var getResponse = client.GetObject(bucketName, key);
+			Assert.Equal("test content", GetBody(getResponse));
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "GET")]
+		[Trait(MainData.Explanation, "일반 사용자 요청의 버전 ID 헤더(x-ksan-version-id, x-ifs-version-id)는 무시하고 최신 버전을 돌려주는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestVersionIdHeaderIgnoredForUser()
+		{
+			TestId = 55;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket();
+			var key = "TestVersionIdHeaderIgnoredForUser";
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var oldVersionId = client.PutObject(bucketName, key, body: "first").VersionId;
+			var newVersionId = client.PutObject(bucketName, key, body: "second").VersionId;
+
+			foreach (var header in new[] { BackendHeaders.KSAN_VERSION_ID, BackendHeaders.IFS_VERSION_ID })
+			{
+				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
+					clientHeaders: [new(header, oldVersionId)]);
+				var getResponse = userClient.GetObject(bucketName, key);
+				Assert.True("second" == GetBody(getResponse), header);
+				Assert.True(newVersionId == getResponse.VersionId, header);
+			}
+		}
+
+		#endregion
+
+		/// <summary>내일까지의 보존 기한(초 단위)</summary>
+		static DateTime RetainUntilTomorrow()
+		{
+			var now = DateTime.UtcNow.AddDays(1);
+			return new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second, DateTimeKind.Utc);
+		}
+
+		/// <summary>.NET SDK는 키별 오류가 있으면 DeleteObjectsException을 던지므로 예외에서 응답을 꺼낸다.</summary>
+		static DeleteObjectsResponse DeleteObjectsAllowErrors(S3Client client, string bucketName, List<KeyVersion> keyList)
+		{
+			try { return client.DeleteObjects(bucketName, keyList); }
+			catch (AggregateException e) when (e.InnerException is DeleteObjectsException de) { return de.Response; }
+		}
+
+		/// <summary>보존·Legal Hold 가 걸린 버전까지 모두 지운다(버킷 정리가 실패하지 않게)</summary>
+		static void RemoveLockedVersions(S3Client client, string bucketName)
+		{
+			foreach (var item in client.ListVersions(bucketName).Versions ?? [])
+			{
+				try
+				{
+					client.PutObjectLegalHold(bucketName, item.Key, new ObjectLockLegalHold() { Status = ObjectLockLegalHoldStatus.Off },
+						versionId: item.VersionId);
+				}
+				catch (AggregateException) { }
+				client.DeleteObject(bucketName, item.Key, versionId: item.VersionId, bypassGovernanceRetention: true);
+			}
 		}
 
 		/// <summary>

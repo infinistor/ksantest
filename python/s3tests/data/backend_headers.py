@@ -35,6 +35,9 @@ KSAN_BACKEND = "x-ksan-backend"
 KSAN_VERSION_ID = "x-ksan-version-id"
 KSAN_DELETE_MARKER_VERSION_ID = "x-ksan-delete-marker-version-id"
 KSAN_REPLICATION = "x-ksan-replication"
+KSAN_ADMIN = "x-ksan-admin"
+KSAN_LIFECYCLE = "x-ksan-lifecycle"
+KSAN_LOGGING = "x-ksan-logging"
 
 BACKEND_HEADERS = {
     IFS_ADMIN: HEADER_DATA,
@@ -42,4 +45,18 @@ BACKEND_HEADERS = {
     KSAN_BACKEND: HEADER_DATA,
     HEADER_REPLICATION: HEADER_DATA,
     HEADER_USER_AGENT: HEADER_USER_AGENT_VALUE,
+}
+
+# 수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다)
+LIFECYCLE_HEADERS = {
+    KSAN_BACKEND: HEADER_DATA,
+    KSAN_LIFECYCLE: HEADER_DATA,
+    HEADER_USER_AGENT: HEADER_USER_AGENT_LIFECYCLE,
+}
+
+# 로그 전달 송신기가 붙이는 헤더 (복제 헤더가 없다)
+LOGGING_HEADERS = {
+    KSAN_BACKEND: HEADER_DATA,
+    KSAN_LOGGING: HEADER_DATA,
+    HEADER_USER_AGENT: HEADER_USER_AGENT_LOGGING,
 }

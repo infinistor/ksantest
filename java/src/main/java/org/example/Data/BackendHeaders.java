@@ -10,6 +10,8 @@
 */
 package org.example.Data;
 
+import java.util.Map;
+
 public class BackendHeaders {
 	public static final String S3_NOT_ACTIVATED = "This S3 is not active.";
 
@@ -46,4 +48,19 @@ public class BackendHeaders {
 	public static final String KSAN_VERSION_ID = "x-ksan-version-id";
 	public static final String KSAN_DELETE_MARKER_VERSION_ID = "x-ksan-delete-marker-version-id";
 	public static final String KSAN_REPLICATION = "x-ksan-replication";
+	public static final String KSAN_ADMIN = "x-ksan-admin";
+	public static final String KSAN_LIFECYCLE = "x-ksan-lifecycle";
+	public static final String KSAN_LOGGING = "x-ksan-logging";
+
+	/** 수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다) */
+	public static final Map<String, String> LIFECYCLE_HEADERS = Map.of(
+			KSAN_BACKEND, HEADER_DATA,
+			KSAN_LIFECYCLE, HEADER_DATA,
+			HEADER_USER_AGENT, HEADER_USER_AGENT_LIFECYCLE);
+
+	/** 로그 전달 송신기가 붙이는 헤더 (복제 헤더가 없다) */
+	public static final Map<String, String> LOGGING_HEADERS = Map.of(
+			KSAN_BACKEND, HEADER_DATA,
+			KSAN_LOGGING, HEADER_DATA,
+			HEADER_USER_AGENT, HEADER_USER_AGENT_LOGGING);
 }
