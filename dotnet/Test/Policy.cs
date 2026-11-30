@@ -60,7 +60,7 @@ namespace s3tests.Test
 			Assert.Single(Response.S3Objects);
 
 			var GetResponse = client.GetBucketPolicy(bucketName);
-			Assert.Equal(PolicyDocument.ToString().Replace("\r\n", "").Replace(" ", ""), GetResponse.Policy.Replace("\r\n", "").Replace(" ", ""));
+			AssertSamePolicy(PolicyDocument.ToString(), GetResponse.Policy);
 		}
 
 		[Fact]
@@ -100,7 +100,7 @@ namespace s3tests.Test
 			Assert.Single(Response.S3Objects);
 
 			var GetResponse = client.GetBucketPolicy(bucketName);
-			Assert.Equal(PolicyDocument.ToString().Replace("\r\n", "").Replace(" ", ""), GetResponse.Policy.Replace("\r\n", "").Replace(" ", ""));
+			AssertSamePolicy(PolicyDocument.ToString(), GetResponse.Policy);
 		}
 
 		[Fact]
@@ -114,34 +114,19 @@ namespace s3tests.Test
 			var client = GetClient();
 			var bucketName = GetNewBucketCannedAcl(client);
 			var Key = "TestBucketPolicyAcl";
-			client.PutObject(bucketName, Key, body: Key);
+			// 오브젝트 ACL 로 인증 사용자에게 읽기를 준다
+			client.PutObject(bucketName, Key, body: Key, acl: S3CannedACL.AuthenticatedRead);
+			Assert.Equal(Key, GetBody(GetAltClient().GetObject(bucketName, Key)));
 
-			var Resource1 = "arn:aws:s3:::" + bucketName;
-			var Resource2 = "arn:aws:s3:::" + bucketName + "/*";
+			PutPolicy(client, bucketName, Statement(MainData.PolicyEffectDeny, "s3:GetObject", ObjectArn(bucketName),
+				principal: new JObject() { { "AWS", "*" } }));
 
-			var PolicyDocument = new JObject()
-			{
-				{MainData.PolicyVersion, MainData.PolicyVersionDate },
-				{ MainData.PolicyStatement, new JArray()
-				{
-					 new JObject(){ { MainData.PolicyEffect, MainData.PolicyEffectDeny },
-									{ MainData.PolicyPrincipal, new JObject() { { "AWS", "*" } } },
-									{ MainData.PolicyAction, "s3:ListBucket" },
-									{ MainData.PolicyResource, new JArray() { Resource1, Resource2 } },
-					 },
-					}
-				},
-			};
-			client.PutBucketACL(bucketName, acl: S3CannedACL.AuthenticatedRead);
-			client.PutBucketPolicy(bucketName, PolicyDocument.ToString());
-
+			// ACL 이 허용해도 정책의 Deny 가 이긴다
 			var AltClient = GetAltClient();
-			var e = Assert.Throws<AggregateException>(() => AltClient.ListObjects(bucketName));
-			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
-			Assert.Equal(MainData.ACCESS_DENIED, GetErrorCode(e));
-
+			AssertDenied(() => AltClient.GetObject(bucketName, Key));
+			// 정책을 지우면 ACL 대로 다시 읽을 수 있다
 			client.DeleteBucketPolicy(bucketName);
-			client.PutBucketACL(bucketName, acl: S3CannedACL.PublicRead);
+			Assert.Equal(Key, GetBody(GetAltClient().GetObject(bucketName, Key)));
 		}
 
 		[Fact]
@@ -558,7 +543,7 @@ namespace s3tests.Test
 			var Body2 = S3Utils.GetBody(Response2);
 			Assert.Equal(public_bar, Body2);
 
-			var e = Assert.Throws<AggregateException>(() => AltClient.CopyObject(SrcbucketName, private_foo, DestbucketName, new_foo2));
+			AssertDenied(() => AltClient.CopyObject(SrcbucketName, private_foo, DestbucketName, new_foo2));
 		}
 
 		[Fact]
@@ -607,7 +592,7 @@ namespace s3tests.Test
 			body = S3Utils.GetBody(Response);
 			Assert.Equal(public_bar, body);
 
-			var e = Assert.Throws<AggregateException>(() => AltClient.CopyObject(SrcbucketName, public_bar, DestbucketName, new_foo2, metadataDirective: S3MetadataDirective.REPLACE));
+			AssertDenied(() => AltClient.CopyObject(SrcbucketName, public_bar, DestbucketName, new_foo2, metadataDirective: S3MetadataDirective.REPLACE));
 		}
 
 		[Fact]
@@ -698,7 +683,8 @@ namespace s3tests.Test
 
 			var Acl1Response = client.GetObjectACL(bucketName, Key1);
 
-			Assert.Throws<AggregateException>(() => client.GetObjectACL(bucketName2, Key2));
+			// 권한을 주지 않고 올린 오브젝트는 올린 사용자의 것이라 버킷 소유자도 ACL 을 읽을 수 없다
+			AssertDenied(() => client.GetObjectACL(bucketName2, Key2));
 
 			var Acl2Response = AltClient.GetObjectACL(bucketName2, Key2);
 
@@ -770,14 +756,10 @@ namespace s3tests.Test
 			var ACLResponse = AltClient.GetObjectACL(bucketName, publictag);
 			Assert.NotNull(ACLResponse);
 
-			var e = Assert.Throws<AggregateException>(() => AltClient.GetObject(bucketName, publictag));
-			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
-
-			e = Assert.Throws<AggregateException>(() => AltClient.GetObjectTagging(bucketName, privatetag));
-			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
-
-			e = Assert.Throws<AggregateException>(() => AltClient.GetObjectTagging(bucketName, invalidtag));
-			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+			AssertDenied(() => AltClient.GetObject(bucketName, publictag));
+			// 태그 값이 다르거나 태그 키가 없으면 ACL 도 읽을 수 없다
+			AssertDenied(() => AltClient.GetObjectACL(bucketName, privatetag));
+			AssertDenied(() => AltClient.GetObjectACL(bucketName, invalidtag));
 		}
 
 		[Fact]
@@ -791,7 +773,7 @@ namespace s3tests.Test
 			var client = GetClient();
 			var bucketName = GetNewBucketCannedAcl(client);
 
-			Assert.Throws<AggregateException>(() => client.GetBucketPolicyStatus(bucketName));
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_BUCKET_POLICY, () => client.GetBucketPolicyStatus(bucketName));
 
 			var Resource1 = MainData.PolicyResourcePrefix + bucketName;
 			var Resource2 = MainData.PolicyResourcePrefix + bucketName + "/*";
@@ -826,7 +808,7 @@ namespace s3tests.Test
 			var client = GetClient();
 			var bucketName = GetNewBucketCannedAcl(client);
 
-			Assert.Throws<AggregateException>(() => client.GetBucketPolicyStatus(bucketName));
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_BUCKET_POLICY, () => client.GetBucketPolicyStatus(bucketName));
 
 			var Resource1 = MainData.PolicyResourcePrefix + bucketName;
 			var Resource2 = MainData.PolicyResourcePrefix + bucketName + "/*";
@@ -2061,6 +2043,313 @@ namespace s3tests.Test
 			AssertDenied(() => publicClient.ListObjectsV2(bucketName));
 		}
 
+		#endregion
+
+		#region 주체 형식 (AWS 실측 기준)
+		// AWS 의 계정 ID 자리에 KSAN 은 사용자 ID 를 쓴다(Owner, WrongOwner).
+
+		private static string RootArnOf(string accountId) => $"arn:aws:iam::{accountId}:root";
+
+		/// <summary>서브 사용자를 계정 ID 로 적은 주체</summary>
+		private JObject AltAccountPrincipal() => new() { { "AWS", WrongOwner } };
+
+		/// <summary>저장된 정책에서 index 번째 문장의 주체</summary>
+		private static JToken StoredPrincipal(S3Client client, string bucketName, int index)
+			=> JObject.Parse(client.GetBucketPolicy(bucketName).Policy)[MainData.PolicyStatement][index][MainData.PolicyPrincipal];
+
+		private static void AssertSameJson(JToken expected, JToken actual)
+			=> Assert.True(JToken.DeepEquals(expected, actual),
+				$"expected: {expected?.ToString(Newtonsoft.Json.Formatting.None)}, actual: {actual?.ToString(Newtonsoft.Json.Formatting.None)}");
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "주체를 계정 ID 로 적으면 그 계정에 허용되고 root ARN 으로 바뀌어 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyPrincipalAccountId()
+		{
+			TestId = 63;
+			var key = "TestBucketPolicyPrincipalAccountId";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+			PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName), principal: AltAccountPrincipal()));
+
+			Assert.Equal("content", GetBody(GetAltClient().GetObject(bucketName, key)));
+			AssertDenied(() => GetPublicClient().GetObject(bucketName, key));
+			// 계정 ID 는 root ARN 으로 바뀌어 저장된다
+			AssertSameJson(new JObject() { { "AWS", RootArnOf(WrongOwner) } }, StoredPrincipal(client, bucketName, 0));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "주체를 root ARN 으로 적으면 그 계정에 적용되고 그대로 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyPrincipalRootArn()
+		{
+			TestId = 64;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			SetupObjects(["public/a", "private/a"], bucketName);
+			PutPolicy(client, bucketName,
+				Statement("Allow", "s3:GetObject", ObjectArn(bucketName), principal: new JObject() { { "AWS", RootArnOf(WrongOwner) } }),
+				// 소유자 계정도 root ARN 으로 거부할 수 있다
+				Statement("Deny", "s3:GetObject", ObjectArn(bucketName, "private/*"), principal: new JObject() { { "AWS", RootArnOf(Owner) } }));
+
+			var altClient = GetAltClient();
+			Assert.Equal("public/a", GetBody(altClient.GetObject(bucketName, "public/a")));
+			Assert.Equal("private/a", GetBody(altClient.GetObject(bucketName, "private/a")));
+			var owner = GetClient();
+			Assert.Equal("public/a", GetBody(owner.GetObject(bucketName, "public/a")));
+			AssertDenied(() => owner.GetObject(bucketName, "private/a"));
+			// root ARN 은 그대로 저장된다
+			AssertSameJson(new JObject() { { "AWS", RootArnOf(WrongOwner) } }, StoredPrincipal(client, bucketName, 0));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "CanonicalUser 주체가 계정의 root ARN 으로 바뀌어 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyPrincipalCanonicalStored()
+		{
+			TestId = 65;
+			var key = "TestBucketPolicyPrincipalCanonicalStored";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+			PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName)));
+
+			Assert.Equal("content", GetBody(GetAltClient().GetObject(bucketName, key)));
+			// CanonicalUser 는 계정의 root ARN 으로 바뀌어 저장된다
+			AssertSameJson(new JObject() { { "AWS", RootArnOf(WrongOwner) } }, StoredPrincipal(client, bucketName, 0));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "주체 \"*\" 와 {\"AWS\": \"*\"} 가 같은 뜻으로 모두에게 허용되고 그대로 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyPrincipalAnyForms()
+		{
+			TestId = 66;
+			var key = "TestBucketPolicyPrincipalAnyForms";
+			var client = GetClient();
+			// "*" 와 {"AWS": "*"} 는 같은 뜻이다
+			foreach (var principal in new List<JToken>() { "*", new JObject() { { "AWS", "*" } } })
+			{
+				var bucketName = GetNewBucketCannedAcl(client);
+				client.PutObject(bucketName, key, body: "content");
+				PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName), principal: principal));
+
+				Assert.Equal("content", GetBody(GetPublicClient().GetObject(bucketName, key)));
+				Assert.Equal("content", GetBody(GetAltClient().GetObject(bucketName, key)));
+				Assert.True(client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic);
+				AssertSameJson(principal, StoredPrincipal(client, bucketName, 0));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "한 주체에 AWS 와 CanonicalUser 를 함께 적으면 어느 쪽이든 맞는 주체에 적용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyPrincipalMixed()
+		{
+			TestId = 67;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			SetupObjects(["public/a", "private/a"], bucketName);
+			// 한 주체에 AWS 와 CanonicalUser 를 함께 적으면 어느 쪽이든 맞으면 된다
+			var mixed = new JObject()
+			{
+				{ "AWS", new JArray() { Owner } },
+				{ "CanonicalUser", new JArray() { Config.AltUser.UserId } },
+			};
+			PutPolicy(client, bucketName,
+				Statement("Allow", "s3:GetObject", ObjectArn(bucketName), principal: AltAccountPrincipal()),
+				Statement("Deny", "s3:GetObject", ObjectArn(bucketName, "private/*"), principal: mixed));
+
+			var altClient = GetAltClient();
+			var owner = GetClient();
+			foreach (var reader in new List<S3Client>() { altClient, owner })
+			{
+				Assert.Equal("public/a", GetBody(reader.GetObject(bucketName, "public/a")));
+				AssertDenied(() => reader.GetObject(bucketName, "private/a"));
+			}
+			AssertDenied(() => GetPublicClient().GetObject(bucketName, "public/a"));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "없는 계정, 형식이 틀린 ARN, 없는 IAM 사용자, 잘못된 주체 종류, 빈 주체를 적은 정책은 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyPrincipalInvalid()
+		{
+			TestId = 68;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var resource = ObjectArn(bucketName);
+			var principals = new List<JToken>()
+			{
+				// 없는 계정
+				new JObject() { { "AWS", "000000000000" } },
+				new JObject() { { "AWS", RootArnOf("000000000000") } },
+				// 형식이 틀린 ARN
+				new JObject() { { "AWS", "arn:aws:iam::not-an-account:root" } },
+				new JObject() { { "AWS", "arn:aws:s3:::" + bucketName } },
+				// 없는 IAM 사용자
+				new JObject() { { "AWS", $"arn:aws:iam::{WrongOwner}:user/not-exist-user" } },
+				// 주체 종류 이름은 대소문자를 구분한다
+				new JObject() { { "aws", WrongOwner } },
+				new JObject() { { "Unknown", WrongOwner } },
+				// 빈 값
+				"",
+				new JObject() { { "AWS", new JArray() } },
+				new JObject(),
+			};
+			// 모두 400 MalformedPolicy 여야 한다. 다르게 답한 주체를 모아 한 번에 보인다
+			var unexpected = new List<string>();
+			foreach (var principal in principals)
+			{
+				var policy = MakePolicyDocument(Statement("Allow", "s3:GetObject", resource, principal: principal));
+				var text = principal.ToString(Newtonsoft.Json.Formatting.None);
+				try
+				{
+					client.PutBucketPolicy(bucketName, policy);
+					unexpected.Add($"{text} => 200");
+					client.DeleteBucketPolicy(bucketName);
+				}
+				catch (AggregateException e)
+				{
+					if (GetStatus(e) != HttpStatusCode.BadRequest || GetErrorCode(e) != MainData.MALFORMED_POLICY)
+						unexpected.Add($"{text} => {(int)GetStatus(e)} {GetErrorCode(e)}");
+				}
+			}
+			Assert.Empty(unexpected);
+			// SDK 는 정책이 없는 404 를 예외 대신 응답으로 돌려줄 수 있다
+			CheckErrorResponse(HttpStatusCode.NotFound, () => client.GetBucketPolicy(bucketName), MainData.NO_SUCH_BUCKET_POLICY);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "NotPrincipal 에 root ARN 으로 적은 계정만 Deny 에서 빠지는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyNotPrincipalAccountId()
+		{
+			TestId = 69;
+			var key = "TestBucketPolicyNotPrincipalAccountId";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+			var resource = ObjectArn(bucketName);
+			PutPolicy(client, bucketName,
+				Statement("Allow", "s3:GetObject", resource, principal: AltAccountPrincipal()),
+				// 서브 사용자 계정이 아닌 모든 주체의 GetObject 를 거부(소유자 포함)
+				With(With(Statement("Deny", "s3:GetObject", resource), MainData.PolicyPrincipal, null),
+					MainData.PolicyNotPrincipal, new JObject() { { "AWS", RootArnOf(WrongOwner) } }));
+
+			Assert.Equal("content", GetBody(GetAltClient().GetObject(bucketName, key)));
+			AssertDenied(() => GetClient().GetObject(bucketName, key));
+		}
+		#endregion
+
+		#region 정책 공개 판정 (AWS 실측 기준)
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Status")]
+		[Trait(MainData.Explanation, "Deny 문장만 있는 정책은 공개가 아닌지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyStatusDenyOnly()
+		{
+			TestId = 70;
+			var client = GetClient();
+			var bucketName = GetNewBucketCannedAcl(client);
+			PutPolicy(client, bucketName, DenyStatement(bucketName));
+			Assert.False(client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Status")]
+		[Trait(MainData.Explanation, "특정 계정(계정 ID, root ARN, CanonicalUser)에만 허용하는 정책은 공개가 아닌지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyStatusAccountPrincipal()
+		{
+			TestId = 71;
+			var client = GetClient();
+			var bucketName = GetNewBucketCannedAcl(client);
+			var resource = ObjectArn(bucketName);
+			var principals = new List<JToken>() { AltAccountPrincipal(), new JObject() { { "AWS", RootArnOf(WrongOwner) } }, AltPrincipal() };
+			foreach (var principal in principals)
+			{
+				PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", resource, principal: principal));
+				Assert.False(client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic);
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Status")]
+		[Trait(MainData.Explanation, "주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아니고, 요청 내용만 보는 조건은 공개인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyStatusRestrictingCondition()
+		{
+			TestId = 72;
+			var client = GetClient();
+			var bucketName = GetNewBucketCannedAcl(client);
+			var resource = ObjectArn(bucketName);
+			// 주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아니다
+			var conditions = new List<(JObject Condition, bool IsPublic)>()
+			{
+				(Condition("StringEquals", "aws:SourceVpc", "vpc-12345678"), false),
+				(Condition("StringEquals", "aws:SourceVpce", "vpce-12345678"), false),
+				(Condition("StringEquals", "aws:PrincipalAccount", WrongOwner), false),
+				(Condition("StringEquals", "aws:SourceAccount", WrongOwner), false),
+				// 요청 내용만 보는 조건은 누구나 맞출 수 있어 공개다
+				(Condition("StringEquals", "aws:Referer", "http://example.com"), true),
+				(Condition("StringEquals", "aws:UserAgent", "agent"), true),
+				(Condition("Bool", "aws:SecureTransport", "true"), true),
+			};
+			// 판정이 다른 조건을 모아 한 번에 보인다
+			var unexpected = new List<string>();
+			foreach (var (condition, expected) in conditions)
+			{
+				PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", resource, principal: "*", condition: condition));
+				var isPublic = client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic;
+				if (isPublic != expected)
+					unexpected.Add($"{condition.ToString(Newtonsoft.Json.Formatting.None)} => {isPublic}");
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Status")]
+		[Trait(MainData.Explanation, "공개 Allow 가 하나라도 있으면 공개이고, 특정 주체 Allow 와 공개 Deny 만 있으면 공개가 아닌지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyStatusMixed()
+		{
+			TestId = 73;
+			var client = GetClient();
+			var bucketName = GetNewBucketCannedAcl(client);
+			var resource = ObjectArn(bucketName);
+			// 공개 Allow 가 하나라도 있으면 Deny 가 함께 있어도 공개다
+			PutPolicy(client, bucketName,
+				Statement("Allow", "s3:GetObject", resource, principal: "*"),
+				Statement("Deny", "s3:GetObject", ObjectArn(bucketName, "private/*"), principal: "*"));
+			Assert.True(client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic);
+
+			// 특정 주체 Allow 와 공개 Deny 만 있으면 공개가 아니다
+			PutPolicy(client, bucketName,
+				Statement("Allow", "s3:GetObject", resource),
+				Statement("Deny", "s3:GetObject", resource, principal: "*"));
+			Assert.False(client.GetBucketPolicyStatus(bucketName).PolicyStatus.IsPublic);
+		}
 		#endregion
 	}
 }

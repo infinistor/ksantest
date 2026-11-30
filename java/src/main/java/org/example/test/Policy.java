@@ -108,7 +108,7 @@ public class Policy extends TestBase {
 		assertEquals(1, response.getObjectSummaries().size());
 
 		var getResponse = client.getBucketPolicy(bucketName);
-		assertEquals(policyDocument.toString(), getResponse.getPolicyText());
+		assertEquals(policyDocument, JsonParser.parseString(getResponse.getPolicyText()));
 	}
 
 	@Test
@@ -147,7 +147,7 @@ public class Policy extends TestBase {
 		assertEquals(1, response.getObjectSummaries().size());
 
 		var getResponse = client.getBucketPolicy(bucketName);
-		assertEquals(policyDocument.toString(), getResponse.getPolicyText());
+		assertEquals(policyDocument, JsonParser.parseString(getResponse.getPolicyText()));
 	}
 
 	@Test
@@ -156,43 +156,26 @@ public class Policy extends TestBase {
 		var client = getClient();
 		var bucketName = createBucketCannedAcl(client, 3);
 		var key = "testBucketPolicyAcl";
-		client.putObject(bucketName, key, key);
-
-		var resource1 = "arn:aws:s3:::" + bucketName;
-		var resource2 = "arn:aws:s3:::" + bucketName + "/*";
-
-		var policyDocument = new JsonObject();
-		policyDocument.addProperty(MainData.POLICY_VERSION, MainData.POLICY_VERSION_DATE);
-
-		var statements = new JsonArray();
-
-		var statement = new JsonObject();
-		statement.addProperty(MainData.POLICY_EFFECT, MainData.POLICY_EFFECT_DENY);
+		// 오브젝트 ACL 로 인증 사용자에게 읽기를 준다
+		client.putObject(putRequestOf(bucketName, key, key, null)
+				.withCannedAcl(CannedAccessControlList.AuthenticatedRead));
+		assertEquals(key, getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
 
 		var principal = new JsonObject();
 		principal.addProperty("AWS", "*");
+		var statement = new JsonObject();
+		statement.addProperty(MainData.POLICY_EFFECT, MainData.POLICY_EFFECT_DENY);
 		statement.add(MainData.POLICY_PRINCIPAL, principal);
+		statement.addProperty(MainData.POLICY_ACTION, "s3:GetObject");
+		statement.addProperty(MainData.POLICY_RESOURCE, "arn:aws:s3:::" + bucketName + "/*");
+		client.setBucketPolicy(bucketName, policyDocumentOf(statement));
 
-		statement.addProperty(MainData.POLICY_ACTION, "s3:ListBucket");
-
-		var resources = new JsonArray();
-		resources.add(resource1);
-		resources.add(resource2);
-		statement.add(MainData.POLICY_RESOURCE, resources);
-
-		statements.add(statement);
-		policyDocument.add(MainData.POLICY_STATEMENT, statements);
-
-		client.setBucketAcl(bucketName, CannedAccessControlList.AuthenticatedRead);
-		client.setBucketPolicy(bucketName, policyDocument.toString());
-
+		// ACL 이 허용해도 정책의 Deny 가 이긴다
 		var altClient = getAltClient();
-		var e = assertThrows(AmazonServiceException.class, () -> altClient.getObject(bucketName, key));
-		assertEquals(HttpStatus.SC_FORBIDDEN, e.getStatusCode());
-		assertEquals(MainData.ACCESS_DENIED, e.getErrorCode());
-
+		assertDenied(() -> altClient.getObject(bucketName, key));
+		// 정책을 지우면 ACL 대로 다시 읽을 수 있다
 		client.deleteBucketPolicy(bucketName);
-		client.setBucketAcl(bucketName, CannedAccessControlList.PublicRead);
+		assertEquals(key, getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
 	}
 
 	@Test
@@ -498,8 +481,7 @@ public class Policy extends TestBase {
 		body = getBody(response.getObjectContent());
 		assertEquals(publicBar, body);
 
-		assertThrows(AmazonServiceException.class,
-				() -> altClient.copyObject(sourceBucketName, privateFoo, targetBucketName, newFoo2));
+		assertDenied(() -> altClient.copyObject(sourceBucketName, privateFoo, targetBucketName, newFoo2));
 	}
 
 	@Test
@@ -536,12 +518,10 @@ public class Policy extends TestBase {
 		assertEquals(publicFoo, body);
 
 		var newFoo2 = "newFoo2";
-		assertThrows(AmazonServiceException.class,
-				() -> altClient.copyObject(sourceBucketName, publicBar, targetBucketName, newFoo2));
-
-		assertThrows(AmazonServiceException.class,
-				() -> altClient.copyObject(new CopyObjectRequest(sourceBucketName, publicBar, targetBucketName, newFoo2)
-						.withMetadataDirective(MetadataDirective.REPLACE)));
+		// 지시자를 보내지 않으면 조건 키가 없어 맞지 않는다
+		assertDenied(() -> altClient.copyObject(sourceBucketName, publicBar, targetBucketName, newFoo2));
+		assertDenied(() -> altClient.copyObject(new CopyObjectRequest(sourceBucketName, publicBar, targetBucketName,
+				newFoo2).withMetadataDirective(MetadataDirective.REPLACE)));
 	}
 
 	@Test
@@ -619,7 +599,8 @@ public class Policy extends TestBase {
 
 		var acl1Response = client.getObjectAcl(bucketName1, key1);
 
-		assertThrows(AmazonServiceException.class, () -> client.getObjectAcl(bucketName2, key2));
+		// 권한을 주지 않고 올린 오브젝트는 올린 사용자의 것이라 버킷 소유자도 ACL 을 읽을 수 없다
+		assertDenied(() -> client.getObjectAcl(bucketName2, key2));
 
 		var acl2Response = altClient.getObjectAcl(bucketName2, key2);
 
@@ -668,16 +649,10 @@ public class Policy extends TestBase {
 		var aclResponse = altClient.getObjectAcl(bucketName, publicTag);
 		assertNotNull(aclResponse);
 
-		var e = assertThrows(AmazonServiceException.class, () -> altClient.getObject(bucketName, publicTag));
-		assertEquals(HttpStatus.SC_FORBIDDEN, e.getStatusCode());
-
-		e = assertThrows(AmazonServiceException.class,
-				() -> altClient.getObjectTagging(new GetObjectTaggingRequest(bucketName, privateTag)));
-		assertEquals(HttpStatus.SC_FORBIDDEN, e.getStatusCode());
-
-		e = assertThrows(AmazonServiceException.class,
-				() -> altClient.getObjectTagging(new GetObjectTaggingRequest(bucketName, invalidTag)));
-		assertEquals(HttpStatus.SC_FORBIDDEN, e.getStatusCode());
+		assertDenied(() -> altClient.getObject(bucketName, publicTag));
+		// 태그 값이 다르거나 태그 키가 없으면 ACL 도 읽을 수 없다
+		assertDenied(() -> altClient.getObjectAcl(bucketName, privateTag));
+		assertDenied(() -> altClient.getObjectAcl(bucketName, invalidTag));
 	}
 
 	@Test
@@ -686,7 +661,7 @@ public class Policy extends TestBase {
 		var client = getClient();
 		var bucketName = createBucketCannedAcl(client, 16);
 
-		assertThrows(AmazonServiceException.class,
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_BUCKET_POLICY,
 				() -> client.getBucketPolicyStatus(new GetBucketPolicyStatusRequest().withBucketName(bucketName)));
 
 		var resource1 = MainData.POLICY_RESOURCE_PREFIX + bucketName;
@@ -725,7 +700,7 @@ public class Policy extends TestBase {
 		var client = getClient();
 		var bucketName = createBucketCannedAcl(client, 17);
 
-		assertThrows(AmazonServiceException.class,
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_BUCKET_POLICY,
 				() -> client.getBucketPolicyStatus(new GetBucketPolicyStatusRequest().withBucketName(bucketName)));
 
 		var resource1 = MainData.POLICY_RESOURCE_PREFIX + bucketName;
@@ -1899,6 +1874,263 @@ public class Policy extends TestBase {
 		assertDenied(() -> publicClient.getObject(bucketName, "private/a"));
 		assertDenied(() -> publicClient.putObject(bucketName, "public/b", "x"));
 		assertDenied(() -> publicClient.listObjectsV2(bucketName));
+	}
+	// endregion
+
+	// region 주체 형식 (AWS 실측 기준)
+	// AWS 의 계정 ID 자리에 KSAN 은 사용자 ID 를 쓴다(getOwner, getWrongOwner).
+
+	static String rootArnOf(String accountId) {
+		return "arn:aws:iam::" + accountId + ":root";
+	}
+
+	/** 서브 사용자를 계정 ID 로 적은 주체 */
+	JsonObject altAccountPrincipal() {
+		return jsonObjectOf("AWS", getWrongOwner());
+	}
+
+	/** 저장된 정책에서 index 번째 문장의 주체 */
+	static JsonElement storedPrincipal(AmazonS3 client, String bucketName, int index) {
+		var policy = JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()).getAsJsonObject();
+		return policy.getAsJsonArray(MainData.POLICY_STATEMENT).get(index).getAsJsonObject()
+				.get(MainData.POLICY_PRINCIPAL);
+	}
+
+	static boolean isPublicPolicy(AmazonS3 client, String bucketName) {
+		return client.getBucketPolicyStatus(new GetBucketPolicyStatusRequest().withBucketName(bucketName))
+				.getPolicyStatus().getIsPublic();
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalAccountId() {
+		var key = "testBucketPolicyPrincipalAccountId";
+		var client = getClient();
+		var bucketName = createBucket(client, 63);
+		client.putObject(bucketName, key, "content");
+		putPolicy(client, bucketName, with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+				MainData.POLICY_PRINCIPAL, altAccountPrincipal()));
+
+		assertEquals("content", getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
+		assertDenied(() -> getPublicClient().getObject(bucketName, key));
+		// 계정 ID 는 root ARN 으로 바뀌어 저장된다
+		assertEquals(jsonObjectOf("AWS", rootArnOf(getWrongOwner())), storedPrincipal(client, bucketName, 0));
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalRootArn() {
+		var client = getClient();
+		var bucketName = createBucket(client, 64);
+		createObjects(client, bucketName, List.of("public/a", "private/a"));
+		var resource = arnOf(bucketName + "/*");
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL,
+						jsonObjectOf("AWS", rootArnOf(getWrongOwner()))),
+				// 소유자 계정도 root ARN 으로 거부할 수 있다
+				with(statementOf("Deny", "s3:GetObject", arnOf(bucketName + "/private/*")),
+						MainData.POLICY_PRINCIPAL, jsonObjectOf("AWS", rootArnOf(getOwner()))));
+
+		var altClient = getAltClient();
+		assertEquals("public/a", getBody(altClient.getObject(bucketName, "public/a").getObjectContent()));
+		assertEquals("private/a", getBody(altClient.getObject(bucketName, "private/a").getObjectContent()));
+		var owner = getClient();
+		assertEquals("public/a", getBody(owner.getObject(bucketName, "public/a").getObjectContent()));
+		assertDenied(() -> owner.getObject(bucketName, "private/a"));
+		// root ARN 은 그대로 저장된다
+		assertEquals(jsonObjectOf("AWS", rootArnOf(getWrongOwner())), storedPrincipal(client, bucketName, 0));
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalCanonicalStored() {
+		var key = "testBucketPolicyPrincipalCanonicalStored";
+		var client = getClient();
+		var bucketName = createBucket(client, 65);
+		client.putObject(bucketName, key, "content");
+		putPolicy(client, bucketName, statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")));
+
+		assertEquals("content", getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
+		// CanonicalUser 는 계정의 root ARN 으로 바뀌어 저장된다
+		assertEquals(jsonObjectOf("AWS", rootArnOf(getWrongOwner())), storedPrincipal(client, bucketName, 0));
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalAnyForms() {
+		var key = "testBucketPolicyPrincipalAnyForms";
+		var client = getClient();
+		// "*" 와 {"AWS": "*"} 는 같은 뜻이다
+		for (var principal : List.<JsonElement>of(new JsonPrimitive("*"), jsonObjectOf("AWS", "*"))) {
+			var bucketName = createBucketCannedAcl(client, 66);
+			client.putObject(bucketName, key, "content");
+			putPolicy(client, bucketName, with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+					MainData.POLICY_PRINCIPAL, principal));
+
+			assertEquals("content", getBody(getPublicClient().getObject(bucketName, key).getObjectContent()));
+			assertEquals("content", getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
+			assertTrue(isPublicPolicy(client, bucketName));
+			assertEquals(principal, storedPrincipal(client, bucketName, 0));
+		}
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalMixed() {
+		var client = getClient();
+		var bucketName = createBucket(client, 67);
+		createObjects(client, bucketName, List.of("public/a", "private/a"));
+		// 한 주체에 AWS 와 CanonicalUser 를 함께 적으면 어느 쪽이든 맞으면 된다
+		var mixed = jsonObjectOf("AWS", List.of(getOwner()));
+		with(mixed, "CanonicalUser", List.of(config.altUser.id));
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")), MainData.POLICY_PRINCIPAL,
+						altAccountPrincipal()),
+				with(statementOf("Deny", "s3:GetObject", arnOf(bucketName + "/private/*")),
+						MainData.POLICY_PRINCIPAL, mixed));
+
+		var altClient = getAltClient();
+		var owner = getClient();
+		for (var reader : List.of(altClient, owner)) {
+			assertEquals("public/a", getBody(reader.getObject(bucketName, "public/a").getObjectContent()));
+			assertDenied(() -> reader.getObject(bucketName, "private/a"));
+		}
+		assertDenied(() -> getPublicClient().getObject(bucketName, "public/a"));
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyPrincipalInvalid() {
+		var client = getClient();
+		var bucketName = createBucket(client, 68);
+		var resource = arnOf(bucketName + "/*");
+		var principals = List.<JsonElement>of(
+				// 없는 계정
+				jsonObjectOf("AWS", "000000000000"),
+				jsonObjectOf("AWS", rootArnOf("000000000000")),
+				// 형식이 틀린 ARN
+				jsonObjectOf("AWS", "arn:aws:iam::not-an-account:root"),
+				jsonObjectOf("AWS", "arn:aws:s3:::" + bucketName),
+				// 없는 IAM 사용자
+				jsonObjectOf("AWS", "arn:aws:iam::" + getWrongOwner() + ":user/not-exist-user"),
+				// 주체 종류 이름은 대소문자를 구분한다
+				jsonObjectOf("aws", getWrongOwner()),
+				jsonObjectOf("Unknown", getWrongOwner()),
+				// 빈 값
+				new JsonPrimitive(""),
+				jsonObjectOf("AWS", List.of()),
+				new JsonObject());
+		// 모두 400 MalformedPolicy 여야 한다. 다르게 답한 주체를 모아 한 번에 보인다
+		var unexpected = new ArrayList<String>();
+		for (var principal : principals) {
+			var policy = policyDocumentOf(
+					with(statementOf("Allow", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL, principal));
+			try {
+				client.setBucketPolicy(bucketName, policy);
+				unexpected.add(principal + " => 200");
+				client.deleteBucketPolicy(bucketName);
+			} catch (AmazonServiceException e) {
+				if (e.getStatusCode() != HttpStatus.SC_BAD_REQUEST
+						|| !MainData.MALFORMED_POLICY.equals(e.getErrorCode()))
+					unexpected.add(principal + " => " + e.getStatusCode() + " " + e.getErrorCode());
+			}
+		}
+		assertEquals(List.of(), unexpected);
+		// 정책이 저장되지 않았다(SDK V1 은 NoSuchBucketPolicy 를 빈 정책으로 돌려준다)
+		assertNull(client.getBucketPolicy(bucketName).getPolicyText());
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyNotPrincipalAccountId() {
+		var key = "testBucketPolicyNotPrincipalAccountId";
+		var client = getClient();
+		var bucketName = createBucket(client, 69);
+		client.putObject(bucketName, key, "content");
+		var resource = arnOf(bucketName + "/*");
+		// 서브 사용자 계정이 아닌 모든 주체의 GetObject 를 거부(소유자 포함)
+		var deny = with(statementOf("Deny", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL, null);
+		with(deny, MainData.POLICY_NOT_PRINCIPAL, jsonObjectOf("AWS", rootArnOf(getWrongOwner())));
+		putPolicy(client, bucketName, with(statementOf("Allow", "s3:GetObject", resource),
+				MainData.POLICY_PRINCIPAL, altAccountPrincipal()), deny);
+
+		assertEquals("content", getBody(getAltClient().getObject(bucketName, key).getObjectContent()));
+		assertDenied(() -> getClient().getObject(bucketName, key));
+	}
+	// endregion
+
+	// region 정책 공개 판정 (AWS 실측 기준)
+
+	@Test
+	@Tag("Status")
+	public void testBucketPolicyStatusDenyOnly() {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 70);
+		putPolicy(client, bucketName, denyStatement(bucketName));
+		assertFalse(isPublicPolicy(client, bucketName));
+	}
+
+	@Test
+	@Tag("Status")
+	public void testBucketPolicyStatusAccountPrincipal() {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 71);
+		var resource = arnOf(bucketName + "/*");
+		var principals = List.<JsonElement>of(altAccountPrincipal(), jsonObjectOf("AWS", rootArnOf(getWrongOwner())),
+				altPrincipal());
+		for (var principal : principals) {
+			putPolicy(client, bucketName,
+					with(statementOf("Allow", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL, principal));
+			assertFalse(isPublicPolicy(client, bucketName));
+		}
+	}
+
+	@Test
+	@Tag("Status")
+	public void testBucketPolicyStatusRestrictingCondition() {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 72);
+		var resource = arnOf(bucketName + "/*");
+		// 주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아니다
+		var conditions = List.of(
+				conditionOf("StringEquals", "aws:SourceVpc", "vpc-12345678"),
+				conditionOf("StringEquals", "aws:SourceVpce", "vpce-12345678"),
+				conditionOf("StringEquals", "aws:PrincipalAccount", getWrongOwner()),
+				conditionOf("StringEquals", "aws:SourceAccount", getWrongOwner()),
+				// 요청 내용만 보는 조건은 누구나 맞출 수 있어 공개다
+				conditionOf("StringEquals", "aws:Referer", "http://example.com"),
+				conditionOf("StringEquals", "aws:UserAgent", "agent"),
+				conditionOf("Bool", "aws:SecureTransport", "true"));
+		var expected = List.of(false, false, false, false, true, true, true);
+		// 판정이 다른 조건을 모아 한 번에 보인다
+		var unexpected = new ArrayList<String>();
+		for (int i = 0; i < conditions.size(); i++) {
+			putPolicy(client, bucketName, with(with(statementOf("Allow", "s3:GetObject", resource),
+					MainData.POLICY_PRINCIPAL, "*"), MainData.POLICY_CONDITION, conditions.get(i)));
+			var isPublic = isPublicPolicy(client, bucketName);
+			if (!expected.get(i).equals(isPublic))
+				unexpected.add(conditions.get(i) + " => " + isPublic);
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Status")
+	public void testBucketPolicyStatusMixed() {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 73);
+		var resource = arnOf(bucketName + "/*");
+		// 공개 Allow 가 하나라도 있으면 Deny 가 함께 있어도 공개다
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL, "*"),
+				with(statementOf("Deny", "s3:GetObject", arnOf(bucketName + "/private/*")),
+						MainData.POLICY_PRINCIPAL, "*"));
+		assertTrue(isPublicPolicy(client, bucketName));
+
+		// 특정 주체 Allow 와 공개 Deny 만 있으면 공개가 아니다
+		putPolicy(client, bucketName, statementOf("Allow", "s3:GetObject", resource),
+				with(statementOf("Deny", "s3:GetObject", resource), MainData.POLICY_PRINCIPAL, "*"));
+		assertFalse(isPublicPolicy(client, bucketName));
 	}
 	// endregion
 }

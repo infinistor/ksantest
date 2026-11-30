@@ -671,4 +671,114 @@ class Policy {
 		test.testBucketPolicyAnonymousPrefix();
 		testV2.testBucketPolicyAnonymousPrefix();
 	}
+
+	/**
+	 * 계정 ID 주체로 허용하고, 저장된 주체가 root ARN 으로 바뀌는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalAccountId() {
+		test.testBucketPolicyPrincipalAccountId();
+		testV2.testBucketPolicyPrincipalAccountId();
+	}
+
+	/**
+	 * root ARN 주체로 서브 사용자를 허용하고 소유자를 거부할 수 있는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalRootArn() {
+		test.testBucketPolicyPrincipalRootArn();
+		testV2.testBucketPolicyPrincipalRootArn();
+	}
+
+	/**
+	 * CanonicalUser 주체가 어떤 형식으로 저장되는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalCanonicalStored() {
+		test.testBucketPolicyPrincipalCanonicalStored();
+		testV2.testBucketPolicyPrincipalCanonicalStored();
+	}
+
+	/**
+	 * "*" 와 {"AWS": "*"} 주체가 익명·인증 요청에 같은 효과인지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalAnyForms() {
+		test.testBucketPolicyPrincipalAnyForms();
+		testV2.testBucketPolicyPrincipalAnyForms();
+	}
+
+	/**
+	 * 한 주체에 AWS 와 CanonicalUser 를 함께 적을 수 있는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalMixed() {
+		test.testBucketPolicyPrincipalMixed();
+		testV2.testBucketPolicyPrincipalMixed();
+	}
+
+	/**
+	 * 없는 계정, 틀린 ARN, 잘못된 주체 종류는 MalformedPolicy 인지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyPrincipalInvalid() {
+		test.testBucketPolicyPrincipalInvalid();
+		testV2.testBucketPolicyPrincipalInvalid();
+	}
+
+	/**
+	 * NotPrincipal 에 계정 형식을 쓸 수 있는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyNotPrincipalAccountId() {
+		test.testBucketPolicyNotPrincipalAccountId();
+		testV2.testBucketPolicyNotPrincipalAccountId();
+	}
+
+	/**
+	 * Deny 만 있는 정책은 공개가 아닌지 확인
+	 */
+	@Test
+	@Tag("Status")
+	void testBucketPolicyStatusDenyOnly() {
+		test.testBucketPolicyStatusDenyOnly();
+		testV2.testBucketPolicyStatusDenyOnly();
+	}
+
+	/**
+	 * 계정·CanonicalUser 주체 정책은 공개가 아닌지 확인
+	 */
+	@Test
+	@Tag("Status")
+	void testBucketPolicyStatusAccountPrincipal() {
+		test.testBucketPolicyStatusAccountPrincipal();
+		testV2.testBucketPolicyStatusAccountPrincipal();
+	}
+
+	/**
+	 * 주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아닌지 확인
+	 */
+	@Test
+	@Tag("Status")
+	void testBucketPolicyStatusRestrictingCondition() {
+		test.testBucketPolicyStatusRestrictingCondition();
+		testV2.testBucketPolicyStatusRestrictingCondition();
+	}
+
+	/**
+	 * 공개 Allow 와 Deny 를 섞은 정책의 공개 판정 확인
+	 */
+	@Test
+	@Tag("Status")
+	void testBucketPolicyStatusMixed() {
+		test.testBucketPolicyStatusMixed();
+		testV2.testBucketPolicyStatusMixed();
+	}
 }

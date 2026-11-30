@@ -42,7 +42,7 @@ class TestPolicy(S3TestBase):
         assert len(response.get("Contents", [])) == 1
 
         get_response = client.get_bucket_policy(Bucket=bucket_name)
-        assert get_response["Policy"] == policy_str
+        assert json.loads(get_response["Policy"]) == policy_document
 
     @pytest.mark.tag("Check")
     def test_bucket_v2_policy(self):
@@ -72,42 +72,31 @@ class TestPolicy(S3TestBase):
         assert len(response.get("Contents", [])) == 1
 
         get_response = client.get_bucket_policy(Bucket=bucket_name)
-        assert get_response["Policy"] == policy_str
+        assert json.loads(get_response["Policy"]) == policy_document
 
     @pytest.mark.tag("Priority")
     def test_bucket_policy_acl(self):
         client = self.get_client()
         bucket_name = self.create_bucket_canned_acl(client, 3)
         key = "test_bucket_policy_acl_key"
-        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+        # 오브젝트 ACL 로 인증 사용자에게 읽기를 준다
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"), ACL="authenticated-read")
+        assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == key
 
-        resource1 = f"arn:aws:s3:::{bucket_name}"
-        resource2 = f"arn:aws:s3:::{bucket_name}/*"
-        policy_document = {
-            md.POLICY_VERSION: md.POLICY_VERSION_DATE,
-            md.POLICY_STATEMENT: [
-                {
-                    md.POLICY_EFFECT: md.POLICY_EFFECT_DENY,
-                    md.POLICY_PRINCIPAL: {"AWS": "*"},
-                    md.POLICY_ACTION: "s3:ListBucket",
-                    md.POLICY_RESOURCE: [resource1, resource2],
-                }
-            ],
+        statement = {
+            md.POLICY_EFFECT: md.POLICY_EFFECT_DENY,
+            md.POLICY_PRINCIPAL: {"AWS": "*"},
+            md.POLICY_ACTION: "s3:GetObject",
+            md.POLICY_RESOURCE: f"arn:aws:s3:::{bucket_name}/*",
         }
-        policy_str = json.dumps(policy_document, separators=(",", ":"))
+        client.put_bucket_policy(Bucket=bucket_name, Policy=self._policy_document(statement))
 
-        client.put_bucket_acl(Bucket=bucket_name, ACL="authenticated-read")
-        client.put_bucket_policy(Bucket=bucket_name, Policy=policy_str)
-
+        # ACL 이 허용해도 정책의 Deny 가 이긴다
         alt_client = self.get_alt_client()
-        self.assert_client_error(
-            lambda: alt_client.get_object(Bucket=bucket_name, Key=key),
-            403,
-            md.ACCESS_DENIED,
-        )
-
+        self._assert_denied(lambda: alt_client.get_object(Bucket=bucket_name, Key=key))
+        # 정책을 지우면 ACL 대로 다시 읽을 수 있다
         client.delete_bucket_policy(Bucket=bucket_name)
-        client.put_bucket_acl(Bucket=bucket_name, ACL="public-read")
+        assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == key
 
     @pytest.mark.tag("Priority")
     def test_bucket_v2_policy_acl(self):
@@ -424,12 +413,13 @@ class TestPolicy(S3TestBase):
         response = alt_client.get_object(Bucket=target_bucket_name, Key=new_foo2)
         assert self.get_body(response) == public_bar
 
-        with pytest.raises(ClientError):
-            alt_client.copy_object(
+        self._assert_denied(
+            lambda: alt_client.copy_object(
                 CopySource={"Bucket": source_bucket_name, "Key": private_foo},
                 Bucket=target_bucket_name,
                 Key=new_foo2,
             )
+        )
 
     @pytest.mark.tag("MetadataOptions")
     def test_bucket_policy_put_obj_copy_source_meta(self):
@@ -461,19 +451,22 @@ class TestPolicy(S3TestBase):
         assert self.get_body(response) == public_foo
 
         new_foo2 = "newFoo2"
-        with pytest.raises(ClientError):
-            alt_client.copy_object(
+        # 지시자를 보내지 않으면 조건 키가 없어 맞지 않는다
+        self._assert_denied(
+            lambda: alt_client.copy_object(
                 CopySource={"Bucket": source_bucket_name, "Key": public_bar},
                 Bucket=target_bucket_name,
                 Key=new_foo2,
             )
-        with pytest.raises(ClientError):
-            alt_client.copy_object(
+        )
+        self._assert_denied(
+            lambda: alt_client.copy_object(
                 CopySource={"Bucket": source_bucket_name, "Key": public_bar},
                 Bucket=target_bucket_name,
                 Key=new_foo2,
                 MetadataDirective="REPLACE",
             )
+        )
 
     @pytest.mark.tag("ACLOptions")
     def test_bucket_policy_put_obj_acl(self):
@@ -541,8 +534,8 @@ class TestPolicy(S3TestBase):
         alt_client.put_object(Bucket=bucket_name2, Key=key2, Body=key2.encode("utf-8"))
 
         acl1_response = client.get_object_acl(Bucket=bucket_name1, Key=key1)
-        with pytest.raises(ClientError):
-            client.get_object_acl(Bucket=bucket_name1, Key=key2)
+        # 권한을 주지 않고 올린 오브젝트는 올린 사용자의 것이라 버킷 소유자도 ACL 을 읽을 수 없다
+        self._assert_denied(lambda: client.get_object_acl(Bucket=bucket_name2, Key=key2))
 
         acl2_response = alt_client.get_object_acl(Bucket=bucket_name2, Key=key2)
         assert acl1_response["Grants"][0]["Grantee"]["ID"] == main_user_id
@@ -586,29 +579,19 @@ class TestPolicy(S3TestBase):
         alt_client = self.get_alt_client()
         alt_client.get_object_acl(Bucket=bucket_name, Key=public_tag)
 
-        self.assert_client_error(
-            lambda: alt_client.get_object(Bucket=bucket_name, Key=public_tag),
-            403,
-            md.ACCESS_DENIED,
-        )
-        self.assert_client_error(
-            lambda: alt_client.get_object_tagging(Bucket=bucket_name, Key=private_tag),
-            403,
-            md.ACCESS_DENIED,
-        )
-        self.assert_client_error(
-            lambda: alt_client.get_object_tagging(Bucket=bucket_name, Key=invalid_tag),
-            403,
-            md.ACCESS_DENIED,
-        )
+        self._assert_denied(lambda: alt_client.get_object(Bucket=bucket_name, Key=public_tag))
+        # 태그 값이 다르거나 태그 키가 없으면 ACL 도 읽을 수 없다
+        self._assert_denied(lambda: alt_client.get_object_acl(Bucket=bucket_name, Key=private_tag))
+        self._assert_denied(lambda: alt_client.get_object_acl(Bucket=bucket_name, Key=invalid_tag))
 
     @pytest.mark.tag("Status")
     def test_bucket_policy_status_with_all_user(self):
         client = self.get_client()
         bucket_name = self.create_bucket_canned_acl(client, 16)
 
-        with pytest.raises(ClientError):
-            client.get_bucket_policy_status(Bucket=bucket_name)
+        self.assert_client_error(
+            lambda: client.get_bucket_policy_status(Bucket=bucket_name), 404, md.NO_SUCH_BUCKET_POLICY
+        )
 
         resource1 = f"{md.POLICY_RESOURCE_PREFIX}{bucket_name}"
         resource2 = f"{md.POLICY_RESOURCE_PREFIX}{bucket_name}/*"
@@ -634,8 +617,9 @@ class TestPolicy(S3TestBase):
         client = self.get_client()
         bucket_name = self.create_bucket_canned_acl(client, 17)
 
-        with pytest.raises(ClientError):
-            client.get_bucket_policy_status(Bucket=bucket_name)
+        self.assert_client_error(
+            lambda: client.get_bucket_policy_status(Bucket=bucket_name), 404, md.NO_SUCH_BUCKET_POLICY
+        )
 
         resource1 = f"{md.POLICY_RESOURCE_PREFIX}{bucket_name}"
         resource2 = f"{md.POLICY_RESOURCE_PREFIX}{bucket_name}/*"
@@ -1662,5 +1646,264 @@ class TestPolicy(S3TestBase):
         self._assert_denied(lambda: public_client.get_object(Bucket=bucket_name, Key="private/a"))
         self._assert_denied(lambda: public_client.put_object(Bucket=bucket_name, Key="public/b", Body=b"x"))
         self._assert_denied(lambda: public_client.list_objects_v2(Bucket=bucket_name))
+
+    # endregion
+
+    # region 주체 형식 (AWS 실측 기준)
+    # AWS 의 계정 ID 자리에 KSAN 은 사용자 ID 를 쓴다(get_owner, get_wrong_owner).
+
+    @staticmethod
+    def _root_arn_of(account_id: str) -> str:
+        return f"arn:aws:iam::{account_id}:root"
+
+    def _alt_account_principal(self) -> dict:
+        """서브 사용자를 계정 ID 로 적은 주체"""
+        return {"AWS": self.get_wrong_owner()}
+
+    @staticmethod
+    def _stored_principal(client, bucket_name: str, index: int):
+        """저장된 정책에서 index 번째 문장의 주체"""
+        policy = json.loads(client.get_bucket_policy(Bucket=bucket_name)["Policy"])
+        return policy["Statement"][index]["Principal"]
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_account_id(self):
+        key = "test_bucket_policy_principal_account_id"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 63)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), principal=self._alt_account_principal()
+            ),
+        )
+
+        assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == "content"
+        self._assert_denied(lambda: self.get_public_client().get_object(Bucket=bucket_name, Key=key))
+        # 계정 ID 는 root ARN 으로 바뀌어 저장된다
+        assert self._stored_principal(client, bucket_name, 0) == {"AWS": self._root_arn_of(self.get_wrong_owner())}
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_root_arn(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 64)
+        self.create_objects(client, bucket_name, ["public/a", "private/a"])
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow", "s3:GetObject", resource, principal={"AWS": self._root_arn_of(self.get_wrong_owner())}
+            ),
+            # 소유자 계정도 root ARN 으로 거부할 수 있다
+            self._statement(
+                "Deny",
+                "s3:GetObject",
+                utils.make_arn_resource(f"{bucket_name}/private/*"),
+                principal={"AWS": self._root_arn_of(self.get_owner())},
+            ),
+        )
+
+        alt_client = self.get_alt_client()
+        assert self.get_body(alt_client.get_object(Bucket=bucket_name, Key="public/a")) == "public/a"
+        assert self.get_body(alt_client.get_object(Bucket=bucket_name, Key="private/a")) == "private/a"
+        owner = self.get_client()
+        assert self.get_body(owner.get_object(Bucket=bucket_name, Key="public/a")) == "public/a"
+        self._assert_denied(lambda: owner.get_object(Bucket=bucket_name, Key="private/a"))
+        # root ARN 은 그대로 저장된다
+        assert self._stored_principal(client, bucket_name, 0) == {"AWS": self._root_arn_of(self.get_wrong_owner())}
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_canonical_stored(self):
+        key = "test_bucket_policy_principal_canonical_stored"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 65)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(client, bucket_name, self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*")))
+
+        assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == "content"
+        # CanonicalUser 는 계정의 root ARN 으로 바뀌어 저장된다
+        assert self._stored_principal(client, bucket_name, 0) == {"AWS": self._root_arn_of(self.get_wrong_owner())}
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_any_forms(self):
+        key = "test_bucket_policy_principal_any_forms"
+        client = self.get_client()
+        # "*" 와 {"AWS": "*"} 는 같은 뜻이다
+        for principal in ["*", {"AWS": "*"}]:
+            bucket_name = self.create_bucket_canned_acl(client, 66)
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), principal=principal),
+            )
+
+            assert self.get_body(self.get_public_client().get_object(Bucket=bucket_name, Key=key)) == "content"
+            assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == "content"
+            assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is True
+            assert self._stored_principal(client, bucket_name, 0) == principal
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_mixed(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 67)
+        self.create_objects(client, bucket_name, ["public/a", "private/a"])
+        # 한 주체에 AWS 와 CanonicalUser 를 함께 적으면 어느 쪽이든 맞으면 된다
+        mixed = {"AWS": [self.get_owner()], "CanonicalUser": [self.config.alt_user.id]}
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), principal=self._alt_account_principal()
+            ),
+            self._statement("Deny", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/private/*"), principal=mixed),
+        )
+
+        for reader in [self.get_alt_client(), self.get_client()]:
+            assert self.get_body(reader.get_object(Bucket=bucket_name, Key="public/a")) == "public/a"
+            self._assert_denied(lambda: reader.get_object(Bucket=bucket_name, Key="private/a"))
+        self._assert_denied(lambda: self.get_public_client().get_object(Bucket=bucket_name, Key="public/a"))
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_principal_invalid(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 68)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        principals = [
+            # 없는 계정
+            {"AWS": "000000000000"},
+            {"AWS": self._root_arn_of("000000000000")},
+            # 형식이 틀린 ARN
+            {"AWS": "arn:aws:iam::not-an-account:root"},
+            {"AWS": f"arn:aws:s3:::{bucket_name}"},
+            # 없는 IAM 사용자
+            {"AWS": f"arn:aws:iam::{self.get_wrong_owner()}:user/not-exist-user"},
+            # 주체 종류 이름은 대소문자를 구분한다
+            {"aws": self.get_wrong_owner()},
+            {"Unknown": self.get_wrong_owner()},
+            # 빈 값
+            "",
+            {"AWS": []},
+            {},
+        ]
+        # 모두 400 MalformedPolicy 여야 한다. 다르게 답한 주체를 모아 한 번에 보인다
+        unexpected = []
+        for principal in principals:
+            policy = self._policy_document(self._statement("Allow", "s3:GetObject", resource, Principal=principal))
+            try:
+                client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+                unexpected.append(f"{json.dumps(principal)} => 200")
+                client.delete_bucket_policy(Bucket=bucket_name)
+            except ClientError as e:
+                status = e.response["ResponseMetadata"]["HTTPStatusCode"]
+                code = e.response["Error"]["Code"]
+                if status != 400 or code != md.MALFORMED_POLICY:
+                    unexpected.append(f"{json.dumps(principal)} => {status} {code}")
+        assert unexpected == []
+        self.assert_client_error(lambda: client.get_bucket_policy(Bucket=bucket_name), 404, md.NO_SUCH_BUCKET_POLICY)
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_not_principal_account_id(self):
+        key = "test_bucket_policy_not_principal_account_id"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 69)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:GetObject", resource, principal=self._alt_account_principal()),
+            # 서브 사용자 계정이 아닌 모든 주체의 GetObject 를 거부(소유자 포함)
+            self._statement(
+                "Deny",
+                "s3:GetObject",
+                resource,
+                Principal=None,
+                NotPrincipal={"AWS": self._root_arn_of(self.get_wrong_owner())},
+            ),
+        )
+
+        assert self.get_body(self.get_alt_client().get_object(Bucket=bucket_name, Key=key)) == "content"
+        self._assert_denied(lambda: self.get_client().get_object(Bucket=bucket_name, Key=key))
+
+    # endregion
+
+    # region 정책 공개 판정 (AWS 실측 기준)
+
+    @pytest.mark.tag("Status")
+    def test_bucket_policy_status_deny_only(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 70)
+        self._put_policy(client, bucket_name, self._deny_statement(bucket_name))
+        assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is False
+
+    @pytest.mark.tag("Status")
+    def test_bucket_policy_status_account_principal(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 71)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        principals = [
+            self._alt_account_principal(),
+            {"AWS": self._root_arn_of(self.get_wrong_owner())},
+            self._alt_principal(),
+        ]
+        for principal in principals:
+            self._put_policy(client, bucket_name, self._statement("Allow", "s3:GetObject", resource, principal=principal))
+            assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is False
+
+    @pytest.mark.tag("Status")
+    def test_bucket_policy_status_restricting_condition(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 72)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        # 주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아니다
+        conditions = [
+            ({"StringEquals": {"aws:SourceVpc": "vpc-12345678"}}, False),
+            ({"StringEquals": {"aws:SourceVpce": "vpce-12345678"}}, False),
+            ({"StringEquals": {"aws:PrincipalAccount": self.get_wrong_owner()}}, False),
+            ({"StringEquals": {"aws:SourceAccount": self.get_wrong_owner()}}, False),
+            # 요청 내용만 보는 조건은 누구나 맞출 수 있어 공개다
+            ({"StringEquals": {"aws:Referer": "http://example.com"}}, True),
+            ({"StringEquals": {"aws:UserAgent": "agent"}}, True),
+            ({"Bool": {"aws:SecureTransport": "true"}}, True),
+        ]
+        # 판정이 다른 조건을 모아 한 번에 보인다
+        unexpected = []
+        for condition, expected in conditions:
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement("Allow", "s3:GetObject", resource, principal="*", condition=condition),
+            )
+            is_public = client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"]
+            if is_public != expected:
+                unexpected.append(f"{json.dumps(condition)} => {is_public}")
+        assert unexpected == []
+
+    @pytest.mark.tag("Status")
+    def test_bucket_policy_status_mixed(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 73)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        # 공개 Allow 가 하나라도 있으면 Deny 가 함께 있어도 공개다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:GetObject", resource, principal="*"),
+            self._statement("Deny", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/private/*"), principal="*"),
+        )
+        assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is True
+
+        # 특정 주체 Allow 와 공개 Deny 만 있으면 공개가 아니다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:GetObject", resource),
+            self._statement("Deny", "s3:GetObject", resource, principal="*"),
+        )
+        assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is False
 
     # endregion

@@ -3,6 +3,7 @@ package s3tests
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -14,6 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // 버킷에 정책 설정이 올바르게 적용되는지 확인
@@ -76,17 +79,25 @@ func TestBucketPolicyAcl(t *testing.T) {
 
 	s := newSuite(t)
 	requireAltUser(t, s)
-	bucket, key := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 3), "asdf"
-	put(t, s, bucket, key, key, nil)
-	setBucketCannedACL(t, s, bucket, types.BucketCannedACLAuthenticatedRead)
-	policy := denyPolicy("s3:ListBucket", []string{bucketARN(bucket), bucketARN(bucket) + "/*"})
-	putBucketPolicy(t, s, bucket, policy)
-	alt := s3Client(s.cfg, s.cfg.Alt)
-	_, err := alt.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-	assertS3Error(t, err, 403, "AccessDenied")
+	bucket, key := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 3), "TestBucketPolicyAcl"
+	// 오브젝트 ACL 로 인증 사용자에게 읽기를 준다
+	if err := putObjectErr(s.client, bucket, key, key, func(input *s3.PutObjectInput) {
+		input.ACL = types.ObjectCannedACLAuthenticatedRead
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, key)
+
+	statement := map[string]any{"Effect": "Deny", "Principal": map[string]any{"AWS": "*"}, "Action": "s3:GetObject", "Resource": bucketARN(bucket) + "/*"}
+	putPolicyStatements(t, s, bucket, statement)
+
+	// ACL 이 허용해도 정책의 Deny 가 이긴다
+	assertPolicyDenied(t, getObjectErr(s3Client(s.cfg, s.cfg.Alt), bucket, key, ""))
+	// 정책을 지우면 ACL 대로 다시 읽을 수 있다
 	if _, err := s.client.DeleteBucketPolicy(context.Background(), &s3.DeleteBucketPolicyInput{Bucket: aws.String(bucket)}); err != nil {
 		t.Fatal(err)
 	}
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, key)
 }
 
 // 버킷에 정책과 acl설정을 할 경우 정책 설정이 우선시됨을 확인(ListObjectsV2)
@@ -356,6 +367,9 @@ func TestBucketPolicyPutObjGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertGrantID(t, firstACL.Grants, s.cfg.Main.ID)
+	// 권한을 주지 않고 올린 오브젝트는 올린 사용자의 것이라 버킷 소유자도 ACL 을 읽을 수 없다
+	_, err = s.client.GetObjectAcl(context.Background(), &s3.GetObjectAclInput{Bucket: aws.String(second), Key: aws.String("key2")})
+	assertPolicyDenied(t, err)
 	secondACL, err := alt.GetObjectAcl(context.Background(), &s3.GetObjectAclInput{Bucket: aws.String(second), Key: aws.String("key2")})
 	if err != nil {
 		t.Fatal(err)
@@ -383,6 +397,8 @@ func TestBucketPolicyGetObjAclExistingTag(t *testing.T) {
 	if _, err := alt.GetObjectAcl(context.Background(), &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(keys[0])}); err != nil {
 		t.Fatal(err)
 	}
+	assertPolicyDenied(t, getObjectErr(alt, bucket, keys[0], ""))
+	// 태그 값이 다르거나 태그 키가 없으면 ACL 도 읽을 수 없다
 	for _, k := range keys[1:] {
 		_, err := alt.GetObjectAcl(context.Background(), &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(k)})
 		assertS3Error(t, err, 403, "AccessDenied")
@@ -395,6 +411,8 @@ func TestBucketPolicyStatusWithAllUser(t *testing.T) {
 
 	s := newSuite(t)
 	bucket := s.bucket(t, 16)
+	_, err := s.client.GetBucketPolicyStatus(context.Background(), &s3.GetBucketPolicyStatusInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchBucketPolicy")
 	statement := map[string]any{"Effect": "Allow", "Principal": map[string]any{"AWS": "*"}, "Action": "s3:GetObject", "Resource": bucketARN(bucket) + "/*"}
 	doc := map[string]any{"Version": "2012-10-17", "Statement": []any{statement}}
 	data, _ := json.Marshal(doc)
@@ -414,6 +432,8 @@ func TestBucketPolicyStatusWithSpecificUserAccess(t *testing.T) {
 
 	s := newSuite(t)
 	bucket := s.bucket(t, 17)
+	_, err := s.client.GetBucketPolicyStatus(context.Background(), &s3.GetBucketPolicyStatusInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchBucketPolicy")
 	statement := map[string]any{"Effect": "Allow", "Principal": map[string]any{"CanonicalUser": s.cfg.Main.ID}, "Action": "s3:GetObject", "Resource": bucketARN(bucket) + "/*"}
 	doc := map[string]any{"Version": "2012-10-17", "Statement": []any{statement}}
 	data, _ := json.Marshal(doc)
@@ -1853,4 +1873,316 @@ func TestBucketPolicyAnonymousPrefix(t *testing.T) {
 	assertPolicyDenied(t, getObjectErr(public, bucket, "private/a", ""))
 	assertPolicyDenied(t, putObjectErr(public, bucket, "public/b", "x", nil))
 	assertPolicyDenied(t, listV2Err(public, &s3.ListObjectsV2Input{Bucket: aws.String(bucket)}))
+}
+
+// 주체 형식 (AWS 실측 기준)
+// AWS 의 계정 ID 자리에 KSAN 은 사용자 ID 를 쓴다(s.owner(), s.wrongOwner()).
+
+func rootArnOf(accountID string) string {
+	return "arn:aws:iam::" + accountID + ":root"
+}
+
+// 서브 사용자를 계정 ID 로 적은 주체
+func altAccountPrincipal(s *suite) map[string]any {
+	return map[string]any{"AWS": aws.ToString(s.wrongOwner())}
+}
+
+// 저장된 정책에서 index 번째 문장의 주체
+func storedPrincipal(t *testing.T, s *suite, bucket string, index int) any {
+	t.Helper()
+	out, err := s.client.GetBucketPolicy(context.Background(), &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Statement []map[string]any
+	}
+	if err := json.Unmarshal([]byte(aws.ToString(out.Policy)), &policy); err != nil {
+		t.Fatalf("policy %s: %v", aws.ToString(out.Policy), err)
+	}
+	if index >= len(policy.Statement) {
+		t.Fatalf("policy %s: statement %d not found", aws.ToString(out.Policy), index)
+	}
+	return policy.Statement[index]["Principal"]
+}
+
+// 저장된 index 번째 문장의 주체가 want 와 같은지 JSON 으로 비교한다.
+func assertStoredPrincipal(t *testing.T, s *suite, bucket string, index int, want any) {
+	t.Helper()
+	gotJSON, _ := json.Marshal(storedPrincipal(t, s, bucket, index))
+	wantJSON, _ := json.Marshal(want)
+	if !equalJSONPolicy(string(gotJSON), string(wantJSON)) {
+		t.Fatalf("stored principal = %s, want %s", gotJSON, wantJSON)
+	}
+}
+
+// 계정 ID 로 적은 주체는 그 계정에 허용되고, root ARN 으로 바뀌어 저장된다
+func TestBucketPolicyPrincipalAccountId(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyPrincipalAccountId"
+	bucket := s.bucket(t, 63)
+	put(t, s, bucket, key, "content", nil)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Principal": altAccountPrincipal(s)}))
+
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, "content")
+	assertPolicyDenied(t, getObjectErr(freshAnonymousClient(s), bucket, key, ""))
+	// 계정 ID 는 root ARN 으로 바뀌어 저장된다
+	assertStoredPrincipal(t, s, bucket, 0, map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))})
+}
+
+// root ARN 으로 적은 주체는 그 계정에 적용되고, 그대로 저장된다
+func TestBucketPolicyPrincipalRootArn(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 64)
+	for _, key := range []string{"public/a", "private/a"} {
+		put(t, s, bucket, key, key, nil)
+	}
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Principal": map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))}}),
+		// 소유자 계정도 root ARN 으로 거부할 수 있다
+		effectStatement(s, "Deny", "s3:GetObject", bucketARN(bucket)+"/private/*", map[string]any{"Principal": map[string]any{"AWS": rootArnOf(aws.ToString(s.owner()))}}),
+	)
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	assertClientObjectBody(t, alt, bucket, "public/a", "public/a")
+	assertClientObjectBody(t, alt, bucket, "private/a", "private/a")
+	owner := s3Client(s.cfg, s.cfg.Main)
+	assertClientObjectBody(t, owner, bucket, "public/a", "public/a")
+	assertPolicyDenied(t, getObjectErr(owner, bucket, "private/a", ""))
+	// root ARN 은 그대로 저장된다
+	assertStoredPrincipal(t, s, bucket, 0, map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))})
+}
+
+// CanonicalUser 로 적은 주체는 계정의 root ARN 으로 바뀌어 저장된다
+func TestBucketPolicyPrincipalCanonicalStored(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyPrincipalCanonicalStored"
+	bucket := s.bucket(t, 65)
+	put(t, s, bucket, key, "content", nil)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", nil))
+
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, "content")
+	// CanonicalUser 는 계정의 root ARN 으로 바뀌어 저장된다
+	assertStoredPrincipal(t, s, bucket, 0, map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))})
+}
+
+// 주체 "*" 와 {"AWS": "*"} 는 같은 뜻이다
+func TestBucketPolicyPrincipalAnyForms(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyPrincipalAnyForms"
+	for _, principal := range []any{"*", map[string]any{"AWS": "*"}} {
+		bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 66)
+		put(t, s, bucket, key, "content", nil)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Principal": principal}))
+
+		assertClientObjectBody(t, freshAnonymousClient(s), bucket, key, "content")
+		assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, "content")
+		assertPolicyIsPublic(t, s, bucket, true)
+		assertStoredPrincipal(t, s, bucket, 0, principal)
+	}
+}
+
+// 한 주체에 AWS 와 CanonicalUser 를 함께 적으면 어느 쪽이든 맞으면 된다
+func TestBucketPolicyPrincipalMixed(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 67)
+	for _, key := range []string{"public/a", "private/a"} {
+		put(t, s, bucket, key, key, nil)
+	}
+	mixed := map[string]any{"AWS": []string{aws.ToString(s.owner())}, "CanonicalUser": []string{s.cfg.Alt.ID}}
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Principal": altAccountPrincipal(s)}),
+		effectStatement(s, "Deny", "s3:GetObject", bucketARN(bucket)+"/private/*", map[string]any{"Principal": mixed}),
+	)
+
+	for _, reader := range []*s3.Client{s3Client(s.cfg, s.cfg.Alt), s3Client(s.cfg, s.cfg.Main)} {
+		assertClientObjectBody(t, reader, bucket, "public/a", "public/a")
+		assertPolicyDenied(t, getObjectErr(reader, bucket, "private/a", ""))
+	}
+	assertPolicyDenied(t, getObjectErr(freshAnonymousClient(s), bucket, "public/a", ""))
+}
+
+// 없는 계정, 형식이 틀린 ARN, 없는 IAM 사용자, 잘못된 주체 종류, 빈 값은 거부된다
+func TestBucketPolicyPrincipalInvalid(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := s.bucket(t, 68)
+	resource := bucketARN(bucket) + "/*"
+	wrongOwner := aws.ToString(s.wrongOwner())
+	principals := []any{
+		// 없는 계정
+		map[string]any{"AWS": "000000000000"},
+		map[string]any{"AWS": rootArnOf("000000000000")},
+		// 형식이 틀린 ARN
+		map[string]any{"AWS": "arn:aws:iam::not-an-account:root"},
+		map[string]any{"AWS": "arn:aws:s3:::" + bucket},
+		// 없는 IAM 사용자
+		map[string]any{"AWS": "arn:aws:iam::" + wrongOwner + ":user/not-exist-user"},
+		// 주체 종류 이름은 대소문자를 구분한다
+		map[string]any{"aws": wrongOwner},
+		map[string]any{"Unknown": wrongOwner},
+		// 빈 값
+		"",
+		map[string]any{"AWS": []string{}},
+		map[string]any{},
+	}
+	// 모두 400 MalformedPolicy 여야 한다. 다르게 답한 주체를 모아 한 번에 보인다
+	var unexpected []string
+	for _, principal := range principals {
+		principalJSON, _ := json.Marshal(principal)
+		policy := policyDocumentVersion("2012-10-17", effectStatement(s, "Allow", "s3:GetObject", resource, map[string]any{"Principal": principal}))
+		_, err := s.client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policy)})
+		if err == nil {
+			unexpected = append(unexpected, string(principalJSON)+" => 200")
+			if _, err := s.client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(bucket)}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		var apiErr smithy.APIError
+		var responseErr *smithyhttp.ResponseError
+		if !errors.As(err, &apiErr) || !errors.As(err, &responseErr) {
+			unexpected = append(unexpected, fmt.Sprintf("%s => %v", principalJSON, err))
+			continue
+		}
+		if responseErr.HTTPStatusCode() != 400 || apiErr.ErrorCode() != "MalformedPolicy" {
+			unexpected = append(unexpected, fmt.Sprintf("%s => %d %s", principalJSON, responseErr.HTTPStatusCode(), apiErr.ErrorCode()))
+		}
+	}
+	if len(unexpected) != 0 {
+		t.Errorf("want 400 MalformedPolicy for every principal, got:\n%s", strings.Join(unexpected, "\n"))
+	}
+	_, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchBucketPolicy")
+}
+
+// NotPrincipal 에 root ARN 으로 적은 계정만 Deny 에서 빠진다
+func TestBucketPolicyNotPrincipalAccountId(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyNotPrincipalAccountId"
+	bucket := s.bucket(t, 69)
+	put(t, s, bucket, key, "content", nil)
+	resource := bucketARN(bucket) + "/*"
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", resource, map[string]any{"Principal": altAccountPrincipal(s)}),
+		// 서브 사용자 계정이 아닌 모든 주체의 GetObject 를 거부(소유자 포함)
+		effectStatement(s, "Deny", "s3:GetObject", resource, map[string]any{"Principal": nil, "NotPrincipal": map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))}}),
+	)
+
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), bucket, key, "content")
+	assertPolicyDenied(t, getObjectErr(s3Client(s.cfg, s.cfg.Main), bucket, key, ""))
+}
+
+// 정책 공개 판정 (AWS 실측 기준)
+
+// Deny 만 있는 정책은 공개가 아니다
+func TestBucketPolicyStatusDenyOnly(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 70)
+	putPolicyStatements(t, s, bucket, denyGetObjectStatement(bucket, nil))
+	assertPolicyIsPublic(t, s, bucket, false)
+}
+
+// 특정 계정·사용자에게만 허용한 정책은 공개가 아니다
+func TestBucketPolicyStatusAccountPrincipal(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 71)
+	resource := bucketARN(bucket) + "/*"
+	principals := []any{altAccountPrincipal(s), map[string]any{"AWS": rootArnOf(aws.ToString(s.wrongOwner()))}, altPrincipal(s)}
+	for _, principal := range principals {
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", resource, map[string]any{"Principal": principal}))
+		assertPolicyIsPublic(t, s, bucket, false)
+	}
+}
+
+// 주체가 * 여도 접근 주체를 좁히는 조건이 있으면 공개가 아니다
+func TestBucketPolicyStatusRestrictingCondition(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 72)
+	resource := bucketARN(bucket) + "/*"
+	wrongOwner := aws.ToString(s.wrongOwner())
+	conditionOf := func(operator, key, value string) map[string]any {
+		return map[string]any{operator: map[string]any{key: value}}
+	}
+	cases := []struct {
+		condition map[string]any
+		public    bool
+	}{
+		{conditionOf("StringEquals", "aws:SourceVpc", "vpc-12345678"), false},
+		{conditionOf("StringEquals", "aws:SourceVpce", "vpce-12345678"), false},
+		{conditionOf("StringEquals", "aws:PrincipalAccount", wrongOwner), false},
+		{conditionOf("StringEquals", "aws:SourceAccount", wrongOwner), false},
+		// 요청 내용만 보는 조건은 누구나 맞출 수 있어 공개다
+		{conditionOf("StringEquals", "aws:Referer", "http://example.com"), true},
+		{conditionOf("StringEquals", "aws:UserAgent", "agent"), true},
+		{conditionOf("Bool", "aws:SecureTransport", "true"), true},
+	}
+	// 판정이 다른 조건을 모아 한 번에 보인다
+	var unexpected []string
+	for _, c := range cases {
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", resource, map[string]any{"Principal": "*", "Condition": c.condition}))
+		out, err := s.client.GetBucketPolicyStatus(context.Background(), &s3.GetBucketPolicyStatusInput{Bucket: aws.String(bucket)})
+		if err != nil {
+			t.Fatalf("GetBucketPolicyStatus: %v", err)
+		}
+		isPublic := out.PolicyStatus != nil && aws.ToBool(out.PolicyStatus.IsPublic)
+		if isPublic != c.public {
+			conditionJSON, _ := json.Marshal(c.condition)
+			unexpected = append(unexpected, fmt.Sprintf("%s => %v", conditionJSON, isPublic))
+		}
+	}
+	if len(unexpected) != 0 {
+		t.Errorf("unexpected policy status:\n%s", strings.Join(unexpected, "\n"))
+	}
+}
+
+// 공개 Allow 와 Deny 가 섞인 정책의 공개 판정
+func TestBucketPolicyStatusMixed(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 73)
+	resource := bucketARN(bucket) + "/*"
+	// 공개 Allow 가 하나라도 있으면 Deny 가 함께 있어도 공개다
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", resource, map[string]any{"Principal": "*"}),
+		effectStatement(s, "Deny", "s3:GetObject", bucketARN(bucket)+"/private/*", map[string]any{"Principal": "*"}),
+	)
+	assertPolicyIsPublic(t, s, bucket, true)
+
+	// 특정 주체 Allow 와 공개 Deny 만 있으면 공개가 아니다
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", resource, nil),
+		effectStatement(s, "Deny", "s3:GetObject", resource, map[string]any{"Principal": "*"}),
+	)
+	assertPolicyIsPublic(t, s, bucket, false)
 }
