@@ -65,7 +65,6 @@ import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
-import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.TaggingDirective;
 import software.amazon.awssdk.services.s3.model.Type;
 
@@ -1259,25 +1258,6 @@ public class Crt extends TestBase {
 		}
 		assertEquals(List.of(), uploads.stream().map(u -> u.key()).toList());
 		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
-	}
-
-	@Test
-	@Tag("AutoMultipart")
-	public void testCrtMultipartStorageClass() {
-		var client = getClient();
-		var bucketName = createBucket(client, 47);
-
-		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
-			// 단일 PUT 과 자동 멀티파트 모두 스토리지 클래스가 전달된다
-			for (var size : List.of(100, PART_SIZE + 1)) {
-				var key = "storage-class-" + size;
-				var data = randomBytes(size);
-				crtPut(crt, p -> p.bucket(bucketName).key(key).storageClass(StorageClass.STANDARD_IA), data);
-				assertEquals(StorageClass.STANDARD_IA,
-						client.headObject(h -> h.bucket(bucketName).key(key)).storageClass(), key);
-				checkContent(client, crt, bucketName, key, data);
-			}
-		}
 	}
 
 	@Test

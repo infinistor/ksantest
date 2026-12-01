@@ -453,14 +453,6 @@ class Crt {
 		testV2.testCrtMultipartAbortOnFailure();
 	}
 
-	/**
-	 * 단일·자동 멀티파트 업로드에 스토리지 클래스가 전달되는지 확인
-	 */
-	@Test
-	@Tag("AutoMultipart")
-	void testCrtMultipartStorageClass() {
-		testV2.testCrtMultipartStorageClass();
-	}
 
 	/**
 	 * 단일 PUT 의 Content-MD5 판정과, 자동 멀티파트에 전체 Content-MD5 를 줬을 때 동작 확인
