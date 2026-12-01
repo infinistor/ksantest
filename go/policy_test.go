@@ -3689,3 +3689,170 @@ func TestBucketPolicyBypassGovernance(t *testing.T) {
 		t.Fatalf("versions = %d, want 0", len(listed.Versions))
 	}
 }
+
+// ACL·익명 (AWS 실측 기준)
+
+// AWS 가 익명 요청자에게 쓰는 canonical ID
+const anonymousCanonicalID = "65a011a29cdf8ec533ec3d1ccaae921c"
+
+// Block Public Access 를 끈 BucketOwnerEnforced 버킷
+func publicEnforcedBucket(t *testing.T, s *suite, testID int) string {
+	t.Helper()
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, testID)
+	disablePublicAccessBlock(t, s, bucket)
+	return bucket
+}
+
+// 버킷에서 처음 나오는 오브젝트의 소유자 ID
+func firstObjectOwner(t *testing.T, s *suite, bucket string) string {
+	t.Helper()
+	listed, err := s.client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: aws.String(bucket), FetchOwner: aws.Bool(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Contents) == 0 || listed.Contents[0].Owner == nil {
+		t.Fatalf("no object owner in %s", bucket)
+	}
+	return aws.ToString(listed.Contents[0].Owner.ID)
+}
+
+func TestBucketPolicyDenyOverridesAclGrant(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "testBucketPolicyDenyOverridesAclGrant"
+	// ACL 을 쓸 수 있는 버킷에서 서브 사용자에게 버킷 WRITE, 오브젝트 FULL_CONTROL 을 준다
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 104)
+	if _, err := s.client.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String(bucket),
+		GrantFullControl: aws.String("id=" + s.cfg.Main.ID), GrantWrite: aws.String("id=" + s.cfg.Alt.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := putObjectErr(s.client, bucket, key, "content", func(input *s3.PutObjectInput) {
+		input.GrantFullControl = aws.String("id=" + s.cfg.Alt.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 정책의 Deny 는 ACL 로 받은 권한보다 앞선다
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Deny", []string{"s3:GetObject", "s3:PutObject"}, bucketARN(bucket)+"/*", nil))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "GetObject", false, func() error { return getObjectErr(alt, bucket, key, "") })
+	checkAccess(&unexpected, "PutObject", false, func() error { return putObjectErr(alt, bucket, "new", "x", nil) })
+	// 거부하지 않은 액션은 ACL 로 된다
+	checkAccess(&unexpected, "GetObjectAcl", true, func() error {
+		_, err := alt.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		return err
+	})
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyAnonymousWrite(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	// 소유권 설정별로 익명 업로드를 허용한다
+	enforced := publicEnforcedBucket(t, s, 105)
+	writer := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 105)
+	for _, bucket := range []string{enforced, writer} {
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/*", map[string]any{"Principal": "*"}))
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for _, bucket := range []string{enforced, writer} {
+		label := "ObjectWriter "
+		if bucket == enforced {
+			label = "BucketOwnerEnforced "
+		}
+		public := freshAnonymousClient(s)
+		checkAccess(&unexpected, label+"익명 PutObject", true, func() error { return putObjectErr(public, bucket, "anonymous", "x", nil) })
+		// ObjectWriter 면 익명 사용자가 오브젝트 소유자라서 정책 없이도 읽을 수 있다
+		checkAccess(&unexpected, label+"익명 GetObject", bucket == writer, func() error { return getObjectErr(public, bucket, "anonymous", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+
+	// BucketOwnerEnforced 면 버킷 소유자의 오브젝트가 된다
+	if owner := firstObjectOwner(t, s, enforced); owner != s.cfg.Main.ID {
+		t.Fatalf("BucketOwnerEnforced owner = %s, want %s", owner, s.cfg.Main.ID)
+	}
+	assertClientObjectBody(t, s.client, enforced, "anonymous", "x")
+	// ObjectWriter 면 버킷 소유자가 아니라 익명 사용자의 오브젝트가 된다(AWS 는 익명 canonical ID)
+	writerOwner := firstObjectOwner(t, s, writer)
+	if writerOwner == s.cfg.Main.ID {
+		t.Fatalf("ObjectWriter owner = %s, want not bucket owner", writerOwner)
+	}
+	if s.cfg.Endpoint() == "" && writerOwner != anonymousCanonicalID {
+		t.Fatalf("ObjectWriter owner = %s, want %s", writerOwner, anonymousCanonicalID)
+	}
+}
+
+func TestBucketPolicyAnonymousList(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 106)
+	for _, key := range []string{"public/a", "private/b"} {
+		put(t, s, bucket, key, "x", nil)
+	}
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:ListBucket", bucketARN(bucket), map[string]any{"Principal": "*",
+		"Condition": map[string]any{"StringLike": map[string]any{"s3:prefix": "public/*"}}}))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	public := freshAnonymousClient(s)
+	checkAccess(&unexpected, "prefix=public/", true, func() error {
+		return listV2Err(public, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String("public/")})
+	})
+	checkAccess(&unexpected, "prefix=private/", false, func() error {
+		return listV2Err(public, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String("private/")})
+	})
+	checkAccess(&unexpected, "prefix 없음", false, func() error { return listV2Err(public, &s3.ListObjectsV2Input{Bucket: aws.String(bucket)}) })
+	assertNoUnexpected(t, unexpected)
+	listed, err := public.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String("public/")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for _, object := range listed.Contents {
+		keys = append(keys, aws.ToString(object.Key))
+	}
+	if len(keys) != 1 || keys[0] != "public/a" {
+		t.Fatalf("keys = %v, want [public/a]", keys)
+	}
+}
+
+func TestBucketPolicyDenyAnonymousPublicAcl(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "testBucketPolicyDenyAnonymousPublicAcl"
+	// public-read 오브젝트를 둔 버킷 두 개. 한쪽에만 Deny * 를 건다
+	open := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 107)
+	denied := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 107)
+	for _, bucket := range []string{open, denied} {
+		if err := putObjectErr(s.client, bucket, key, "content", func(input *s3.PutObjectInput) {
+			input.ACL = types.ObjectCannedACLPublicRead
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putPolicyStatements(t, s, denied, effectStatement(s, "Deny", "s3:GetObject", bucketARN(denied)+"/*", map[string]any{"Principal": "*"}))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	public := freshAnonymousClient(s)
+	checkAccess(&unexpected, "정책 없음 익명", true, func() error { return getObjectErr(public, open, key, "") })
+	// Deny * 는 public-read ACL, 서브 사용자, 소유자 모두를 막는다
+	deniedPublic := freshAnonymousClient(s)
+	checkAccess(&unexpected, "Deny * 익명", false, func() error { return getObjectErr(deniedPublic, denied, key, "") })
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "Deny * 서브 사용자", false, func() error { return getObjectErr(alt, denied, key, "") })
+	owner := s3Client(s.cfg, s.cfg.Main)
+	checkAccess(&unexpected, "Deny * 소유자", false, func() error { return getObjectErr(owner, denied, key, "") })
+	assertNoUnexpected(t, unexpected)
+}

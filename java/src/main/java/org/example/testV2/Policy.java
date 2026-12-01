@@ -12,6 +12,7 @@ package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -3206,6 +3207,124 @@ public class Policy extends TestBase {
 			unlockAll(client, noBypass);
 			unlockAll(client, bypass);
 		}
+	}
+	// endregion
+
+	// region ACL·익명 (AWS 실측 기준)
+
+	/** AWS 가 익명 요청자에게 쓰는 canonical ID */
+	static final String ANONYMOUS_CANONICAL_ID = "65a011a29cdf8ec533ec3d1ccaae921c";
+
+	@Test
+	@Tag("ACL")
+	public void testBucketPolicyDenyOverridesAclGrant() {
+		var key = "testBucketPolicyDenyOverridesAclGrant";
+		var client = getClient();
+		// ACL 을 쓸 수 있는 버킷에서 서브 사용자에게 버킷 WRITE, 오브젝트 FULL_CONTROL 을 준다
+		var bucketName = createBucketCannedAcl(client, 104);
+		client.putBucketAcl(p -> p.bucket(bucketName).grantFullControl("id=" + config.mainUser.id)
+				.grantWrite("id=" + config.altUser.id));
+		client.putObject(p -> p.bucket(bucketName).key(key).grantFullControl("id=" + config.altUser.id),
+				RequestBody.fromString("content"));
+		// 정책의 Deny 는 ACL 로 받은 권한보다 앞선다
+		putPolicy(client, bucketName,
+				statementOf("Deny", List.of("s3:GetObject", "s3:PutObject"), arnOf(bucketName + "/*")));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "GetObject", false, () -> altClient.getObject(g -> g.bucket(bucketName).key(key)));
+		checkAccess(unexpected, "PutObject", false,
+				() -> altClient.putObject(p -> p.bucket(bucketName).key("new"), RequestBody.fromString("x")));
+		// 거부하지 않은 액션은 ACL 로 된다
+		checkAccess(unexpected, "GetObjectAcl", true, () -> altClient.getObjectAcl(g -> g.bucket(bucketName).key(key)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Anonymous")
+	public void testBucketPolicyAnonymousWrite() {
+		var client = getClient();
+		// 소유권 설정별로 익명 업로드를 허용한다
+		var enforced = createBucket(client, 105, ObjectOwnership.BUCKET_OWNER_ENFORCED, null);
+		var writer = createBucketCannedAcl(client, 105);
+		for (var bucketName : List.of(enforced, writer))
+			putPolicy(client, bucketName, with(statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*")),
+					MainData.POLICY_PRINCIPAL, "*"));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var bucketName : List.of(enforced, writer)) {
+			var label = bucketName.equals(enforced) ? "BucketOwnerEnforced " : "ObjectWriter ";
+			var publicClient = getPublicClient();
+			checkAccess(unexpected, label + "익명 PutObject", true,
+					() -> publicClient.putObject(p -> p.bucket(bucketName).key("anonymous"), RequestBody.fromString("x")));
+			// ObjectWriter 면 익명 사용자가 오브젝트 소유자라서 정책 없이도 읽을 수 있다
+			checkAccess(unexpected, label + "익명 GetObject", bucketName.equals(writer),
+					() -> publicClient.getObject(g -> g.bucket(bucketName).key("anonymous")));
+		}
+		assertEquals(List.of(), unexpected);
+
+		// BucketOwnerEnforced 면 버킷 소유자의 오브젝트가 된다
+		var owner = client.listObjectsV2(l -> l.bucket(enforced).fetchOwner(true)).contents().get(0).owner();
+		assertEquals(config.mainUser.id, owner.id());
+		assertEquals("x", getBody(client.getObject(g -> g.bucket(enforced).key("anonymous"))));
+		// ObjectWriter 면 버킷 소유자가 아니라 익명 사용자의 오브젝트가 된다(AWS 는 익명 canonical ID)
+		var writerOwner = client.listObjectsV2(l -> l.bucket(writer).fetchOwner(true)).contents().get(0).owner();
+		assertNotEquals(config.mainUser.id, writerOwner.id());
+		if (config.isAWS())
+			assertEquals(ANONYMOUS_CANONICAL_ID, writerOwner.id());
+	}
+
+	@Test
+	@Tag("Anonymous")
+	public void testBucketPolicyAnonymousList() {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 106);
+		for (var key : List.of("public/a", "private/b"))
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("x"));
+		putPolicy(client, bucketName, with(with(statementOf("Allow", "s3:ListBucket", arnOf(bucketName)),
+				MainData.POLICY_PRINCIPAL, "*"), MainData.POLICY_CONDITION,
+				conditionOf("StringLike", "s3:prefix", "public/*")));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var publicClient = getPublicClient();
+		checkAccess(unexpected, "prefix=public/", true,
+				() -> publicClient.listObjectsV2(l -> l.bucket(bucketName).prefix("public/")));
+		checkAccess(unexpected, "prefix=private/", false,
+				() -> publicClient.listObjectsV2(l -> l.bucket(bucketName).prefix("private/")));
+		checkAccess(unexpected, "prefix 없음", false, () -> publicClient.listObjectsV2(l -> l.bucket(bucketName)));
+		assertEquals(List.of(), unexpected);
+		var keys = getKeys(publicClient.listObjectsV2(l -> l.bucket(bucketName).prefix("public/")).contents());
+		assertEquals(List.of("public/a"), keys);
+	}
+
+	@Test
+	@Tag("Anonymous")
+	public void testBucketPolicyDenyAnonymousPublicAcl() {
+		var key = "testBucketPolicyDenyAnonymousPublicAcl";
+		var client = getClient();
+		// public-read 오브젝트를 둔 버킷 두 개. 한쪽에만 Deny * 를 건다
+		var open = createBucketCannedAcl(client, 107);
+		var denied = createBucketCannedAcl(client, 107);
+		for (var bucketName : List.of(open, denied))
+			client.putObject(p -> p.bucket(bucketName).key(key).acl(ObjectCannedACL.PUBLIC_READ),
+					RequestBody.fromString("content"));
+		putPolicy(client, denied, with(statementOf("Deny", "s3:GetObject", arnOf(denied + "/*")),
+				MainData.POLICY_PRINCIPAL, "*"));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var publicClient = getPublicClient();
+		checkAccess(unexpected, "정책 없음 익명", true, () -> publicClient.getObject(g -> g.bucket(open).key(key)));
+		// Deny * 는 public-read ACL, 서브 사용자, 소유자 모두를 막는다
+		var deniedPublic = getPublicClient();
+		checkAccess(unexpected, "Deny * 익명", false, () -> deniedPublic.getObject(g -> g.bucket(denied).key(key)));
+		checkAccess(unexpected, "Deny * 서브 사용자", false,
+				() -> getAltClient().getObject(g -> g.bucket(denied).key(key)));
+		checkAccess(unexpected, "Deny * 소유자", false, () -> getClient().getObject(g -> g.bucket(denied).key(key)));
+		assertEquals(List.of(), unexpected);
 	}
 	// endregion
 }

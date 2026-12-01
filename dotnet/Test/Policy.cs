@@ -3733,5 +3733,135 @@ namespace s3tests.Test
 			}
 		}
 		#endregion
+
+		#region ACL·익명 (AWS 실측 기준)
+
+		/// <summary>AWS 가 익명 요청자에게 쓰는 canonical ID</summary>
+		private const string AnonymousCanonicalId = "65a011a29cdf8ec533ec3d1ccaae921c";
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "ACL")]
+		[Trait(MainData.Explanation, "정책의 Deny 가 ACL 로 받은 권한보다 앞서고, 거부하지 않은 액션은 ACL 로 되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyDenyOverridesAclGrant()
+		{
+			TestId = 104;
+			var key = "TestBucketPolicyDenyOverridesAclGrant";
+			var client = GetClient();
+			// ACL 을 쓸 수 있는 버킷에서 서브 사용자에게 버킷 WRITE, 오브젝트 FULL_CONTROL 을 준다
+			var bucketName = GetNewBucketCannedAcl(client);
+			client.PutBucketACL(bucketName, grantFullControl: "id=" + Config.MainUser.UserId, grantWrite: "id=" + Config.AltUser.UserId);
+			client.PutObject(bucketName, key, body: "content",
+				headerList: [new("x-amz-grant-full-control", "id=" + Config.AltUser.UserId)]);
+			// 정책의 Deny 는 ACL 로 받은 권한보다 앞선다
+			PutPolicy(client, bucketName, Statement("Deny", new JArray() { "s3:GetObject", "s3:PutObject" }, ObjectArn(bucketName)));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "GetObject", false, () => altClient.GetObject(bucketName, key).Dispose());
+			CheckAccess(unexpected, "PutObject", false, () => altClient.PutObject(bucketName, "new", body: "x"));
+			// 거부하지 않은 액션은 ACL 로 된다
+			CheckAccess(unexpected, "GetObjectAcl", true, () => altClient.GetObjectACL(bucketName, key));
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Anonymous")]
+		[Trait(MainData.Explanation, "익명 업로드를 허용하면 BucketOwnerEnforced 는 버킷 소유자, ObjectWriter 는 익명 사용자의 오브젝트가 되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyAnonymousWrite()
+		{
+			TestId = 105;
+			var client = GetClient();
+			// 소유권 설정별로 익명 업로드를 허용한다
+			var enforced = CreateBucketWithAcl(client, ObjectOwnership.BucketOwnerEnforced);
+			var writer = GetNewBucketCannedAcl(client);
+			foreach (var bucketName in new[] { enforced, writer })
+				PutPolicy(client, bucketName, Statement("Allow", "s3:PutObject", ObjectArn(bucketName), principal: "*"));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var bucketName in new[] { enforced, writer })
+			{
+				var label = bucketName == enforced ? "BucketOwnerEnforced " : "ObjectWriter ";
+				var publicClient = GetPublicClient();
+				CheckAccess(unexpected, label + "익명 PutObject", true, () => publicClient.PutObject(bucketName, "anonymous", body: "x"));
+				// ObjectWriter 면 익명 사용자가 오브젝트 소유자라서 정책 없이도 읽을 수 있다
+				CheckAccess(unexpected, label + "익명 GetObject", bucketName == writer,
+					() => publicClient.GetObject(bucketName, "anonymous").Dispose());
+			}
+			Assert.Empty(unexpected);
+
+			// BucketOwnerEnforced 면 버킷 소유자의 오브젝트가 된다
+			var owner = client.ListObjectsV2(enforced, fetchOwner: true).S3Objects[0].Owner;
+			Assert.Equal(Config.MainUser.UserId, owner.Id);
+			using (var response = client.GetObject(enforced, "anonymous"))
+				Assert.Equal("x", GetBody(response));
+			// ObjectWriter 면 버킷 소유자가 아니라 익명 사용자의 오브젝트가 된다(AWS 는 익명 canonical ID)
+			var writerOwner = client.ListObjectsV2(writer, fetchOwner: true).S3Objects[0].Owner;
+			Assert.NotEqual(Config.MainUser.UserId, writerOwner?.Id);
+			if (Config.S3.IsAWS)
+				Assert.Equal(AnonymousCanonicalId, writerOwner?.Id);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Anonymous")]
+		[Trait(MainData.Explanation, "익명 사용자에게 s3:prefix 조건으로 ListBucket 을 허용하면 그 prefix 목록만 볼 수 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyAnonymousList()
+		{
+			TestId = 106;
+			var client = GetClient();
+			var bucketName = GetNewBucketCannedAcl(client);
+			foreach (var key in new[] { "public/a", "private/b" })
+				client.PutObject(bucketName, key, body: "x");
+			PutPolicy(client, bucketName, Statement("Allow", "s3:ListBucket", S3Utils.MakeArnResource(bucketName), principal: "*",
+				condition: Condition("StringLike", "s3:prefix", "public/*")));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var publicClient = GetPublicClient();
+			CheckAccess(unexpected, "prefix=public/", true, () => publicClient.ListObjectsV2(bucketName, prefix: "public/"));
+			CheckAccess(unexpected, "prefix=private/", false, () => publicClient.ListObjectsV2(bucketName, prefix: "private/"));
+			CheckAccess(unexpected, "prefix 없음", false, () => publicClient.ListObjectsV2(bucketName));
+			Assert.Empty(unexpected);
+			// SDK v4 는 빈 목록을 null 로 돌려줄 수 있다
+			var keys = GetKeys(publicClient.ListObjectsV2(bucketName, prefix: "public/")) ?? [];
+			Assert.Equal(["public/a"], keys);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Anonymous")]
+		[Trait(MainData.Explanation, "모든 주체에 대한 Deny 가 public-read ACL, 서브 사용자, 소유자의 읽기를 모두 막는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyDenyAnonymousPublicAcl()
+		{
+			TestId = 107;
+			var key = "TestBucketPolicyDenyAnonymousPublicAcl";
+			var client = GetClient();
+			// public-read 오브젝트를 둔 버킷 두 개. 한쪽에만 Deny * 를 건다
+			var open = GetNewBucketCannedAcl(client);
+			var denied = GetNewBucketCannedAcl(client);
+			foreach (var bucketName in new[] { open, denied })
+				client.PutObject(bucketName, key, body: "content", acl: S3CannedACL.PublicRead);
+			PutPolicy(client, denied, Statement("Deny", "s3:GetObject", ObjectArn(denied), principal: "*"));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var publicClient = GetPublicClient();
+			CheckAccess(unexpected, "정책 없음 익명", true, () => publicClient.GetObject(open, key).Dispose());
+			// Deny * 는 public-read ACL, 서브 사용자, 소유자 모두를 막는다
+			var deniedPublic = GetPublicClient();
+			CheckAccess(unexpected, "Deny * 익명", false, () => deniedPublic.GetObject(denied, key).Dispose());
+			CheckAccess(unexpected, "Deny * 서브 사용자", false, () => GetAltClient().GetObject(denied, key).Dispose());
+			CheckAccess(unexpected, "Deny * 소유자", false, () => GetClient().GetObject(denied, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+		#endregion
 	}
 }

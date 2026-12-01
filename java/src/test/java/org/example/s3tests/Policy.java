@@ -1083,4 +1083,44 @@ class Policy {
 		test.testBucketPolicyBypassGovernance();
 		testV2.testBucketPolicyBypassGovernance();
 	}
+
+	/**
+	 * ACL 로 받은 권한보다 정책의 Deny 가 앞서는지 확인
+	 */
+	@Test
+	@Tag("ACL")
+	void testBucketPolicyDenyOverridesAclGrant() {
+		test.testBucketPolicyDenyOverridesAclGrant();
+		testV2.testBucketPolicyDenyOverridesAclGrant();
+	}
+
+	/**
+	 * 익명 업로드를 허용했을 때 소유권 설정별로 오브젝트 소유자가 누구인지 확인
+	 */
+	@Test
+	@Tag("Anonymous")
+	void testBucketPolicyAnonymousWrite() {
+		test.testBucketPolicyAnonymousWrite();
+		testV2.testBucketPolicyAnonymousWrite();
+	}
+
+	/**
+	 * 익명 목록 조회를 prefix 조건으로 제한할 수 있는지 확인
+	 */
+	@Test
+	@Tag("Anonymous")
+	void testBucketPolicyAnonymousList() {
+		test.testBucketPolicyAnonymousList();
+		testV2.testBucketPolicyAnonymousList();
+	}
+
+	/**
+	 * public-read 오브젝트도 Deny * 정책이 막는지 확인
+	 */
+	@Test
+	@Tag("Anonymous")
+	void testBucketPolicyDenyAnonymousPublicAcl() {
+		test.testBucketPolicyDenyAnonymousPublicAcl();
+		testV2.testBucketPolicyDenyAnonymousPublicAcl();
+	}
 }

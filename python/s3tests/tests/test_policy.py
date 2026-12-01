@@ -3504,3 +3504,157 @@ class TestPolicy(S3TestBase):
             self._unlock_all(client, bypass)
 
     # endregion
+
+    # region ACL·익명 (AWS 실측 기준)
+
+    # AWS 가 익명 요청자에게 쓰는 canonical ID
+    ANONYMOUS_CANONICAL_ID = "65a011a29cdf8ec533ec3d1ccaae921c"
+
+    @pytest.mark.tag("ACL")
+    def test_bucket_policy_deny_overrides_acl_grant(self):
+        key = "testBucketPolicyDenyOverridesAclGrant"
+        client = self.get_client()
+        # ACL 을 쓸 수 있는 버킷에서 서브 사용자에게 버킷 WRITE, 오브젝트 FULL_CONTROL 을 준다
+        bucket_name = self.create_bucket_canned_acl(client, 104)
+        client.put_bucket_acl(
+            Bucket=bucket_name,
+            GrantFullControl=f"id={self.config.main_user.id}",
+            GrantWrite=f"id={self.config.alt_user.id}",
+        )
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content", GrantFullControl=f"id={self.config.alt_user.id}")
+        # 정책의 Deny 는 ACL 로 받은 권한보다 앞선다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Deny", ["s3:GetObject", "s3:PutObject"], utils.make_arn_resource(f"{bucket_name}/*")),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        alt_client = self.get_alt_client()
+        self._check_access(unexpected, "GetObject", False, lambda: alt_client.get_object(Bucket=bucket_name, Key=key))
+        self._check_access(
+            unexpected, "PutObject", False, lambda: alt_client.put_object(Bucket=bucket_name, Key="new", Body=b"x")
+        )
+        # 거부하지 않은 액션은 ACL 로 된다
+        self._check_access(
+            unexpected, "GetObjectAcl", True, lambda: alt_client.get_object_acl(Bucket=bucket_name, Key=key)
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Anonymous")
+    def test_bucket_policy_anonymous_write(self):
+        client = self.get_client()
+        # 소유권 설정별로 익명 업로드를 허용한다
+        enforced = self.create_bucket(client, 105, "BucketOwnerEnforced", None)
+        writer = self.create_bucket_canned_acl(client, 105)
+        for bucket_name in [enforced, writer]:
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement("Allow", "s3:PutObject", utils.make_arn_resource(f"{bucket_name}/*"), principal="*"),
+            )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for bucket_name in [enforced, writer]:
+            label = "BucketOwnerEnforced " if bucket_name == enforced else "ObjectWriter "
+            public_client = self.get_public_client()
+            self._check_access(
+                unexpected,
+                label + "익명 PutObject",
+                True,
+                lambda b=bucket_name, c=public_client: c.put_object(Bucket=b, Key="anonymous", Body=b"x"),
+            )
+            # ObjectWriter 면 익명 사용자가 오브젝트 소유자라서 정책 없이도 읽을 수 있다
+            self._check_access(
+                unexpected,
+                label + "익명 GetObject",
+                bucket_name == writer,
+                lambda b=bucket_name, c=public_client: c.get_object(Bucket=b, Key="anonymous"),
+            )
+        assert unexpected == []
+
+        # BucketOwnerEnforced 면 버킷 소유자의 오브젝트가 된다
+        owner = client.list_objects_v2(Bucket=enforced, FetchOwner=True)["Contents"][0]["Owner"]
+        assert owner["ID"] == self.config.main_user.id
+        assert self.get_body(client.get_object(Bucket=enforced, Key="anonymous")) == "x"
+        # ObjectWriter 면 버킷 소유자가 아니라 익명 사용자의 오브젝트가 된다(AWS 는 익명 canonical ID)
+        writer_owner = client.list_objects_v2(Bucket=writer, FetchOwner=True)["Contents"][0]["Owner"]
+        assert writer_owner["ID"] != self.config.main_user.id
+        if self.config.is_aws():
+            assert writer_owner["ID"] == self.ANONYMOUS_CANONICAL_ID
+
+    @pytest.mark.tag("Anonymous")
+    def test_bucket_policy_anonymous_list(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 106)
+        for key in ["public/a", "private/b"]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"x")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow",
+                "s3:ListBucket",
+                utils.make_arn_resource(bucket_name),
+                principal="*",
+                condition={"StringLike": {"s3:prefix": "public/*"}},
+            ),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        public_client = self.get_public_client()
+        self._check_access(
+            unexpected,
+            "prefix=public/",
+            True,
+            lambda: public_client.list_objects_v2(Bucket=bucket_name, Prefix="public/"),
+        )
+        self._check_access(
+            unexpected,
+            "prefix=private/",
+            False,
+            lambda: public_client.list_objects_v2(Bucket=bucket_name, Prefix="private/"),
+        )
+        self._check_access(unexpected, "prefix 없음", False, lambda: public_client.list_objects_v2(Bucket=bucket_name))
+        assert unexpected == []
+        keys = self.get_keys(public_client.list_objects_v2(Bucket=bucket_name, Prefix="public/").get("Contents"))
+        assert keys == ["public/a"]
+
+    @pytest.mark.tag("Anonymous")
+    def test_bucket_policy_deny_anonymous_public_acl(self):
+        key = "testBucketPolicyDenyAnonymousPublicAcl"
+        client = self.get_client()
+        # public-read 오브젝트를 둔 버킷 두 개. 한쪽에만 Deny * 를 건다
+        open_bucket = self.create_bucket_canned_acl(client, 107)
+        denied = self.create_bucket_canned_acl(client, 107)
+        for bucket_name in [open_bucket, denied]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content", ACL="public-read")
+        self._put_policy(
+            client,
+            denied,
+            self._statement("Deny", "s3:GetObject", utils.make_arn_resource(f"{denied}/*"), principal="*"),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        public_client = self.get_public_client()
+        self._check_access(
+            unexpected, "정책 없음 익명", True, lambda: public_client.get_object(Bucket=open_bucket, Key=key)
+        )
+        # Deny * 는 public-read ACL, 서브 사용자, 소유자 모두를 막는다
+        denied_public = self.get_public_client()
+        self._check_access(
+            unexpected, "Deny * 익명", False, lambda: denied_public.get_object(Bucket=denied, Key=key)
+        )
+        self._check_access(
+            unexpected, "Deny * 서브 사용자", False, lambda: self.get_alt_client().get_object(Bucket=denied, Key=key)
+        )
+        self._check_access(
+            unexpected, "Deny * 소유자", False, lambda: self.get_client().get_object(Bucket=denied, Key=key)
+        )
+        assert unexpected == []
+
+    # endregion
