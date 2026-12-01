@@ -11,7 +11,6 @@
 package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
@@ -1924,8 +1923,9 @@ public class Backend extends TestBase {
 		var key = "testBackendHeaderAuthentication";
 		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("test content"));
 
-		// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
-		for (var header : List.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND)) {
+		// 일반 사용자 키 + 백엔드 헤더(backend·admin 네 가지, GW 모드와 무관): 백엔드 키 목록에 없는 키라 거부
+		for (var header : List.of(BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND,
+				BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN)) {
 			var userClient = createHeaderClient(config.mainUser, Map.of(header, BackendHeaders.HEADER_DATA));
 			var e = assertThrows(AwsServiceException.class,
 					() -> userClient.getObject(g -> g.bucket(bucketName).key(key)), header);
@@ -1936,21 +1936,6 @@ public class Backend extends TestBase {
 			assertEquals(403, e.statusCode(), header);
 			assertEquals(MainData.INVALID_ACCESS_KEY_ID, e.awsErrorDetails().errorCode(), header);
 		}
-
-		// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
-		// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
-		var rejected = new ArrayList<String>();
-		for (var header : List.of(BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN)) {
-			var userClient = createHeaderClient(config.mainUser, Map.of(header, BackendHeaders.HEADER_DATA));
-			try {
-				assertEquals("test content", getBody(userClient.getObject(g -> g.bucket(bucketName).key(key))), header);
-			} catch (AwsServiceException ex) {
-				assertEquals(403, ex.statusCode(), header);
-				assertEquals(MainData.INVALID_ACCESS_KEY_ID, ex.awsErrorDetails().errorCode(), header);
-				rejected.add(header);
-			}
-		}
-		assertFalse(rejected.isEmpty(), "x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다");
 
 		// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
 		var noHeaderClient = createHeaderClient(config.backendUser, Map.of());

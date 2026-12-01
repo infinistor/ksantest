@@ -1415,26 +1415,12 @@ func TestBackendHeaderAuthentication(t *testing.T) {
 		return err
 	}
 
-	// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
+	// 일반 사용자 키 + 백엔드 헤더(backend·admin 네 가지, GW 모드와 무관): 백엔드 키 목록에 없는 키라 거부
 	user := s3Client(s.cfg, s.cfg.Main)
-	for _, header := range []string{backendKSANHeader, backendIFSHeader} {
+	for _, header := range []string{backendKSANHeader, backendIFSHeader, backendKSANAdminHeader, backendIFSAdminHeader} {
 		option := headersOption("backend-auth-headers", map[string]string{header: backendHeaderData})
 		assertS3Error(t, getObject(user, option), 403, "InvalidAccessKeyId")
 		assertS3Error(t, putObject(user, "changed", option), 403, "InvalidAccessKeyId")
-	}
-
-	// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
-	// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
-	rejected := 0
-	for _, header := range []string{backendKSANAdminHeader, backendIFSAdminHeader} {
-		option := headersOption("backend-auth-headers", map[string]string{header: backendHeaderData})
-		if err := getObject(user, option); err != nil {
-			assertS3Error(t, err, 403, "InvalidAccessKeyId")
-			rejected++
-		}
-	}
-	if rejected == 0 {
-		t.Errorf("x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다")
 	}
 
 	// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부

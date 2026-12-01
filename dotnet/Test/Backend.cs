@@ -1999,8 +1999,9 @@ namespace s3tests.Test
 			var key = "TestBackendHeaderAuthentication";
 			client.PutObject(bucketName, key, body: "test content");
 
-			// 일반 사용자 키 + 백엔드 헤더: 백엔드 키 목록에 없는 키라 거부
-			foreach (var header in new[] { BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND })
+			// 일반 사용자 키 + 백엔드 헤더(backend·admin 네 가지, GW 모드와 무관): 백엔드 키 목록에 없는 키라 거부
+			foreach (var header in new[] { BackendHeaders.KSAN_BACKEND, BackendHeaders.IFS_BACKEND,
+				BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN })
 			{
 				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
 					clientHeaders: [new(header, BackendHeaders.HEADER_DATA)]);
@@ -2009,26 +2010,6 @@ namespace s3tests.Test
 				Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
 				Assert.Equal(MainData.INVALID_ACCESS_KEY_ID, GetErrorCode(e));
 			}
-
-			// admin 헤더는 GW 종류에 따라 통하는 이름이 다르다(ksan GW 는 x-ksan-admin, ifs GW 는 x-ifs-admin).
-			// 통하는 쪽은 백엔드 헤더처럼 거부되고, 다른 쪽은 무시되어 일반 요청으로 처리된다. 적어도 하나는 거부되어야 한다
-			var rejected = new List<string>();
-			foreach (var header in new[] { BackendHeaders.KSAN_ADMIN, BackendHeaders.IFS_ADMIN })
-			{
-				var userClient = new S3Client(Config.S3, Config.IsSecure, Config.MainUser, Output,
-					clientHeaders: [new(header, BackendHeaders.HEADER_DATA)]);
-				try
-				{
-					Assert.Equal("test content", GetBody(userClient.GetObject(bucketName, key)));
-				}
-				catch (AggregateException e)
-				{
-					Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
-					Assert.Equal(MainData.INVALID_ACCESS_KEY_ID, GetErrorCode(e));
-					rejected.Add(header);
-				}
-			}
-			Assert.True(rejected.Count > 0, "x-ksan-admin, x-ifs-admin 가운데 하나는 백엔드 전용 헤더로 거부되어야 한다");
 
 			// 백엔드 키 + 백엔드 헤더 없음: 일반 사용자 키 목록에 없는 키라 거부
 			var noHeaderClient = new S3Client(Config.S3, Config.IsSecure, Config.BackendUser, Output);
