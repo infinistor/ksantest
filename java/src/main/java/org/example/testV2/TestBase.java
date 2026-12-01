@@ -41,6 +41,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.apache.http.HttpResponse;
@@ -391,6 +393,68 @@ public class TestBase {
 	public S3AsyncClient getAsyncClient(boolean useChunkEncoding, RequestChecksumCalculation request,
 			ResponseChecksumValidation response) {
 		return createAsyncClient(config.isSecure, config.mainUser, useChunkEncoding, request, response);
+	}
+
+	/**
+	 * CRT 기반 S3 클라이언트를 만든다 (S3AsyncClient.crtBuilder()).
+	 * PutObject 는 thresholdInBytes 이상이면 partSize 단위 멀티파트 업로드로, GetObject 는 partSize 단위
+	 * Range 요청으로 나뉜다. 나머지 API 도 CRT native 가 서명·전송한다.
+	 * chunked encoding·payload signing 설정과 클라이언트 단위 ExecutionInterceptor(X-Auth-Token)는
+	 * CRT 빌더에 없어서 넣지 않는다. 다 쓴 클라이언트는 native 자원을 놓도록 close 한다.
+	 */
+	public S3AsyncClient createCrtClient(boolean isSecure, UserData user, long thresholdInBytes, long partSize,
+			RequestChecksumCalculation request, ResponseChecksumValidation response) {
+		String address;
+		if (isSecure)
+			address = config.url.isEmpty() ? NetUtils.createRegion2Https(config.regionName)
+					: NetUtils.createURLToHTTPS(config.url, config.sslPort);
+		else
+			address = config.url.isEmpty() ? NetUtils.createRegion2Http(config.regionName)
+					: NetUtils.createURLToHTTP(config.url, config.port);
+
+		AwsCredentialsProvider awsCred = user == null ? AnonymousCredentialsProvider.create()
+				: StaticCredentialsProvider.create(AwsBasicCredentials.create(user.accessKey, user.secretKey));
+
+		return S3AsyncClient.crtBuilder()
+				.region(config.regionName != null ? Region.of(config.regionName) : Region.AP_NORTHEAST_2)
+				.credentialsProvider(awsCred)
+				.endpointOverride(URI.create(address))
+				.forcePathStyle(true)
+				.thresholdInBytes(thresholdInBytes)
+				.minimumPartSizeInBytes(partSize)
+				.requestChecksumCalculation(request)
+				.responseChecksumValidation(response)
+				.httpConfiguration(h -> h.trustAllCertificatesEnabled(isSecure && !config.url.isEmpty()))
+				.retryConfiguration(r -> r.numRetries(0))
+				.build();
+	}
+
+	public S3AsyncClient getCrtClient(long thresholdInBytes, long partSize) {
+		return createCrtClient(config.isSecure, config.mainUser, thresholdInBytes, partSize,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED);
+	}
+
+	public S3AsyncClient getCrtClient(long thresholdInBytes, long partSize, RequestChecksumCalculation request,
+			ResponseChecksumValidation response) {
+		return createCrtClient(config.isSecure, config.mainUser, thresholdInBytes, partSize, request, response);
+	}
+
+	public S3AsyncClient getCrtClientHttps(long thresholdInBytes, long partSize) {
+		return createCrtClient(true, config.mainUser, thresholdInBytes, partSize,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED);
+	}
+
+	/**
+	 * 비동기 호출 결과를 기다린다. 실패하면 CompletionException 을 벗겨 원래 예외(S3Exception 등)를 던진다.
+	 */
+	public static <T> T crtJoin(CompletableFuture<T> future) {
+		try {
+			return future.join();
+		} catch (CompletionException e) {
+			if (e.getCause() instanceof RuntimeException cause)
+				throw cause;
+			throw e;
+		}
 	}
 
 	public S3Presigner getS3Presigner() {
