@@ -43,6 +43,9 @@ namespace s3tests.Test
 		/// <summary>5 + 5 + 2 MiB 로 나뉘어 마지막 파트가 짧은 크기</summary>
 		const int MULTIPART_SIZE = 12 * MainData.MB;
 
+		/// <summary>어떤 오브젝트와도 맞지 않는 ETag</summary>
+		const string WRONG_ETAG = "\"00000000000000000000000000000000\"";
+
 		const string ALL_USERS = "http://acs.amazonaws.com/groups/global/AllUsers";
 
 		static readonly SSECustomerKey SSE_C = new(ServerSideEncryptionCustomerMethod.AES256,
@@ -277,6 +280,76 @@ namespace s3tests.Test
 				var count = (int)Math.Min(buffer.Length, failAt - Position);
 				return base.ReadAsync(buffer[..count], cancellationToken);
 			}
+		}
+
+		/// <summary>정해진 위치에 처음 닿으면 hook 을 실행하고 그 뒤로는 그대로 읽히는 스트림</summary>
+		sealed class HookStream(byte[] data, int at, Action hook) : MemoryStream(data)
+		{
+			bool fired;
+
+			void Fire()
+			{
+				if (fired || Position < at) return;
+				fired = true;
+				hook();
+			}
+
+			int Limit(int count) => fired ? count : (int)Math.Min(count, at - Position);
+
+			public override int Read(byte[] buffer, int offset, int count)
+			{
+				Fire();
+				return base.Read(buffer, offset, Limit(count));
+			}
+
+			public override Task<int> ReadAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken)
+				=> Task.FromResult(Read(buffer, offset, count));
+
+			public override ValueTask<int> ReadAsync(Memory<byte> buffer, System.Threading.CancellationToken cancellationToken = default)
+			{
+				Fire();
+				return base.ReadAsync(buffer[..Limit(buffer.Length)], cancellationToken);
+			}
+		}
+
+		/// <summary>key 의 멀티파트 업로드가 보일 때까지 기다려 업로드 ID 를 돌려준다 (최대 10초)</summary>
+		static string WaitUploadId(S3Client client, string bucketName, string key)
+		{
+			for (var i = 0; i < 100; i++)
+			{
+				var uploads = Sync(client.Client.ListMultipartUploadsAsync(
+					new ListMultipartUploadsRequest() { BucketName = bucketName, Prefix = key })).MultipartUploads ?? [];
+				if (uploads.Count > 0) return uploads[0].UploadId;
+				System.Threading.Thread.Sleep(100);
+			}
+			throw new InvalidOperationException($"multipart upload not found: {key}");
+		}
+
+		/// <summary>업로드에 파트가 count 개 올라갈 때까지 기다린다 (최대 30초)</summary>
+		static void WaitParts(S3Client client, string bucketName, string key, string uploadId, int count)
+		{
+			for (var i = 0; i < 300; i++)
+			{
+				var parts = Sync(client.Client.ListPartsAsync(
+					new ListPartsRequest() { BucketName = bucketName, Key = key, UploadId = uploadId })).Parts ?? [];
+				if (parts.Count >= count) return;
+				System.Threading.Thread.Sleep(100);
+			}
+			throw new InvalidOperationException($"parts not uploaded: {key}");
+		}
+
+		/// <summary>남은 멀티파트 업로드 수. 비동기로 정리하는 SDK 가 있어 기대값이 될 때까지 잠시 기다리며 센다</summary>
+		static int RemainingUploads(S3Client client, string bucketName, int expected)
+		{
+			var count = 0;
+			for (var i = 0; i < 20; i++)
+			{
+				count = (Sync(client.Client.ListMultipartUploadsAsync(
+					new ListMultipartUploadsRequest() { BucketName = bucketName })).MultipartUploads ?? []).Count;
+				if (count == expected) break;
+				System.Threading.Thread.Sleep(500);
+			}
+			return count;
 		}
 
 		#endregion
@@ -862,6 +935,304 @@ namespace s3tests.Test
 			var uploads = Sync(client.Client.ListMultipartUploadsAsync(
 				new ListMultipartUploadsRequest() { BucketName = bucketName })).MultipartUploads ?? [];
 			Assert.Empty(uploads);
+			AssertS3Error(HttpStatusCode.NotFound, null, () => Head(client, bucketName, key));
+		}
+
+		#endregion
+
+		#region 조건부 쓰기
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "If-None-Match:* 멀티파트 업로드는 없는 키에만 올라가고 있으면 412 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferUploadIfNoneMatch()
+		{
+			TestId = 24;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "if-none-match";
+			var data = RandomBytes(MULTIPART_SIZE);
+
+			using var tm = GetTransfer();
+			// 없는 키에는 올라간다
+			var response = Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfNoneMatch = "*" }, data);
+			Assert.Equal(3, EtagParts(response.ETag));
+
+			// 같은 키가 있으면 CompleteMultipartUpload 가 412 로 실패하고 기존 내용이 남는다
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED, () => Upload(tm,
+				new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfNoneMatch = "*" }, RandomBytes(MULTIPART_SIZE)));
+			CheckContent(client, bucketName, key, data);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "If-Match 멀티파트 업로드는 ETag 가 맞을 때만 덮어쓰고 틀리면 412 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferUploadIfMatch()
+		{
+			TestId = 25;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "if-match";
+			var etag = Sync(client.Client.PutObjectAsync(new PutObjectRequest() { BucketName = bucketName, Key = key, ContentBody = "old" })).ETag;
+			var data = RandomBytes(MULTIPART_SIZE);
+
+			using var tm = GetTransfer();
+			// ETag 가 맞으면 덮어쓴다
+			var response = Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfMatch = etag }, data);
+			Assert.Equal(3, EtagParts(response.ETag));
+			CheckContent(client, bucketName, key, data);
+
+			// 바뀌기 전 ETag 로는 412
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED, () => Upload(tm,
+				new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfMatch = etag }, RandomBytes(MULTIPART_SIZE)));
+			CheckContent(client, bucketName, key, data);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "기준값보다 작은 단일 PutObject 에도 If-None-Match 가 적용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferUploadIfNoneMatchSingle()
+		{
+			TestId = 26;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "if-none-match-single";
+			var data = RandomBytes(THRESHOLD - 1);
+
+			using var tm = GetTransfer();
+			// 기준값보다 작으면 단일 PutObject 에 If-None-Match 가 붙는다
+			var response = Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfNoneMatch = "*" }, data);
+			Assert.Equal(0, EtagParts(response.ETag));
+
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED, () => Upload(tm,
+				new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, IfNoneMatch = "*" }, RandomBytes(100)));
+			CheckContent(client, bucketName, key, data);
+		}
+
+		#endregion
+
+		#region 전체 객체 체크섬
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Checksum")]
+		[Trait(MainData.Explanation, "미리 계산한 전체 CRC32 로 멀티파트를 FULL_OBJECT 로 완료하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestTransferUploadChecksumFullObject()
+		{
+			TestId = 27;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "full-object";
+			var data = RandomBytes(MULTIPART_SIZE);
+			var crc32 = ChecksumOf(ChecksumAlgorithm.CRC32, data);
+
+			using var tm = GetTransfer();
+			// 미리 계산한 전체 CRC32 를 주면 FULL_OBJECT 로 완료한다
+			var response = Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, ChecksumCRC32 = crc32 }, data);
+			Assert.Equal(3, EtagParts(response.ETag));
+
+			var head = Head(client, bucketName, key, checksum: true);
+			Assert.Equal(ChecksumType.FULL_OBJECT, head.ChecksumType);
+			Assert.Equal(crc32, head.ChecksumCRC32);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Checksum")]
+		[Trait(MainData.Explanation, "틀린 전체 CRC32 로 올린 멀티파트가 400 으로 실패하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferUploadChecksumMismatch()
+		{
+			TestId = 28;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "mismatch";
+			var data = RandomBytes(MULTIPART_SIZE);
+			var wrong = ChecksumOf(ChecksumAlgorithm.CRC32, RandomBytes(100));
+
+			using var tm = GetTransfer();
+			// 틀린 전체 CRC32 는 CompleteMultipartUpload 에서 400 이고 오브젝트가 생기지 않는다
+			AssertS3Error(HttpStatusCode.BadRequest, null, () => Upload(tm,
+				new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, ChecksumCRC32 = wrong }, data));
+			AssertS3Error(HttpStatusCode.NotFound, null, () => Head(client, bucketName, key));
+		}
+
+		#endregion
+
+		#region 다운로드 옵션
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Download")]
+		[Trait(MainData.Explanation, "If-Match 다운로드는 ETag 가 맞을 때만 받고 틀리면 412 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferDownloadIfMatch()
+		{
+			TestId = 29;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "if-match";
+			var data = RandomBytes(MULTIPART_SIZE);
+			PutMultipart(client, bucketName, key, data, false);
+			var etag = Head(client, bucketName, key).ETag;
+
+			using var tm = GetTransfer();
+			// ETag 가 맞으면 받고, 틀리면 412
+			Assert.Equal(data, Download(tm, new TransferUtilityDownloadRequest()
+			{
+				BucketName = bucketName,
+				Key = key,
+				MultipartDownloadType = MultipartDownloadType.PART,
+				IfMatch = etag,
+			}));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED, () => Download(tm, new TransferUtilityDownloadRequest()
+			{
+				BucketName = bucketName,
+				Key = key,
+				MultipartDownloadType = MultipartDownloadType.PART,
+				IfMatch = WRONG_ETAG,
+			}));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Download")]
+		[Trait(MainData.Explanation, "버전을 지정한 다운로드가 이전 버전을 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestTransferDownloadVersion()
+		{
+			TestId = 30;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var key = "version";
+			var first = RandomBytes(MULTIPART_SIZE);
+			PutMultipart(client, bucketName, key, first, false);
+			var versionId = Head(client, bucketName, key).VersionId;
+			var second = RandomBytes(PART_SIZE + 1);
+			Sync(client.Client.PutObjectAsync(new PutObjectRequest() { BucketName = bucketName, Key = key, InputStream = new MemoryStream(second) }));
+
+			using var tm = GetTransfer();
+			// 버전을 지정하면 이전 버전(멀티파트)을, 안 하면 최신 버전을 받는다
+			Assert.Equal(first, Download(tm, new TransferUtilityDownloadRequest()
+			{
+				BucketName = bucketName,
+				Key = key,
+				MultipartDownloadType = MultipartDownloadType.PART,
+				VersionId = versionId,
+			}));
+			Assert.Equal(second, Download(tm, bucketName, key));
+		}
+
+		[Fact(Skip = "TransferUtilityDownloadRequest 에 Range 가 없어 사용자 범위를 지정할 수 없다")]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Download")]
+		[Trait(MainData.Explanation, "사용자가 지정한 Range 만 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestTransferDownloadUserRange()
+		{
+			TestId = 31;
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Download")]
+		[Trait(MainData.Explanation, "응답 체크섬 검증을 켜고 단일·멀티파트 오브젝트를 받을 수 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestTransferDownloadChecksumValidation()
+		{
+			TestId = 32;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var single = RandomBytes(THRESHOLD - 1);
+			var multipart = RandomBytes(MULTIPART_SIZE);
+
+			using var tm = GetTransfer();
+			// CRC32 로 올린 단일·멀티파트 오브젝트를 응답 체크섬 검증을 켜고 받는다
+			Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = "single", ChecksumAlgorithm = ChecksumAlgorithm.CRC32 }, single);
+			Upload(tm, new TransferUtilityUploadRequest() { BucketName = bucketName, Key = "multipart", ChecksumAlgorithm = ChecksumAlgorithm.CRC32 }, multipart);
+			foreach (var (key, data) in new[] { ("single", single), ("multipart", multipart) })
+			{
+				Assert.Equal(data, Download(tm, new TransferUtilityDownloadRequest()
+				{
+					BucketName = bucketName,
+					Key = key,
+					MultipartDownloadType = MultipartDownloadType.PART,
+					ChecksumMode = ChecksumMode.ENABLED,
+				}));
+			}
+		}
+
+		#endregion
+
+		#region 취소·외부 중단
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Abort")]
+		[Trait(MainData.Explanation, "업로드를 취소하면 오브젝트와 멀티파트 업로드가 남지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestTransferUploadCancel()
+		{
+			TestId = 33;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "cancel";
+			var data = RandomBytes(MULTIPART_SIZE);
+
+			using (var tm = GetTransfer())
+			using (var cts = new System.Threading.CancellationTokenSource())
+			{
+				// 두 번째 파트를 읽는 중(7 MiB)에 사용자가 업로드를 취소한다
+				var body = new HookStream(data, 7 * MainData.MB, () =>
+				{
+					WaitUploadId(client, bucketName, key);
+					cts.Cancel();
+				});
+				var request = new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key, InputStream = body, PartSize = PART_SIZE };
+				Assert.ThrowsAny<Exception>(() => Sync(tm.Utility.UploadWithResponseAsync(request, cts.Token)));
+			}
+
+			// 취소하면 오브젝트는 생기지 않고 진행 중인 멀티파트 업로드도 지운다
+			Assert.Equal(0, RemainingUploads(client, bucketName, 0));
+			AssertS3Error(HttpStatusCode.NotFound, null, () => Head(client, bucketName, key));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Transfer")]
+		[Trait(MainData.Minor, "Abort")]
+		[Trait(MainData.Explanation, "진행 중인 업로드를 다른 클라이언트가 중단하면 404 NoSuchUpload 로 실패하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestTransferUploadAbortedExternally()
+		{
+			TestId = 34;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "aborted";
+			var data = RandomBytes(MULTIPART_SIZE);
+
+			using (var tm = GetTransfer())
+			{
+				// 세 번째 파트를 읽기 전(10 MiB)에 앞의 두 파트가 다 올라가기를 기다렸다가 다른 클라이언트가 업로드를 중단한다.
+				// 보내는 중인 파트가 없어야 연결이 끊기지 않고, 세 번째 UploadPart 가 404 NoSuchUpload 로 실패한다
+				var body = new HookStream(data, 2 * PART_SIZE, () =>
+				{
+					var uploadId = WaitUploadId(client, bucketName, key);
+					WaitParts(client, bucketName, key, uploadId, 2);
+					Sync(client.Client.AbortMultipartUploadAsync(new AbortMultipartUploadRequest() { BucketName = bucketName, Key = key, UploadId = uploadId }));
+				});
+				AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_UPLOAD, () => Upload(tm,
+					new TransferUtilityUploadRequest() { BucketName = bucketName, Key = key }, body));
+			}
+
+			Assert.Equal(0, RemainingUploads(client, bucketName, 0));
 			AssertS3Error(HttpStatusCode.NotFound, null, () => Head(client, bucketName, key));
 		}
 

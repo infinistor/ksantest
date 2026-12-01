@@ -29,6 +29,7 @@ import (
 	tmtypes "github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const (
@@ -774,6 +775,367 @@ func TestTransferUploadAbortOnFailure(t *testing.T) {
 	if err == nil {
 		t.Fatal("HeadObject succeeded, want 404")
 	}
+}
+
+// endregion
+
+// region 추가 helpers
+
+// 어떤 오브젝트와도 맞지 않는 ETag
+const transferWrongETag = `"00000000000000000000000000000000"`
+
+// transferHookReader 는 정해진 위치를 걸치는 읽기가 처음 올 때 hook 을 실행하고, 그 뒤로는 그대로 읽힌다
+type transferHookReader struct {
+	data  []byte
+	at    int
+	hook  func()
+	pos   int
+	fired bool
+}
+
+func (h *transferHookReader) Read(p []byte) (int, error) {
+	if h.pos >= len(h.data) {
+		return 0, io.EOF
+	}
+	if !h.fired && h.pos+len(p) > h.at {
+		h.fired = true
+		h.hook()
+	}
+	n := copy(p, h.data[h.pos:])
+	h.pos += n
+	return n, nil
+}
+
+// transferWaitUploadID 는 key 의 멀티파트 업로드가 보일 때까지 기다려 업로드 ID 를 돌려준다 (최대 10초)
+func transferWaitUploadID(t *testing.T, client *s3.Client, bucket, key string) string {
+	for range 100 {
+		out, err := client.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket), Prefix: aws.String(key)})
+		if err == nil && len(out.Uploads) > 0 {
+			return aws.ToString(out.Uploads[0].UploadId)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Errorf("multipart upload not found: %s", key)
+	return ""
+}
+
+// transferWaitParts 는 업로드에 파트가 count 개 올라갈 때까지 기다린다 (최대 30초)
+func transferWaitParts(t *testing.T, client *s3.Client, bucket, key, uploadID string, count int) {
+	for range 300 {
+		out, err := client.ListParts(context.Background(), &s3.ListPartsInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: aws.String(uploadID)})
+		if err == nil && len(out.Parts) >= count {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Errorf("parts not uploaded: %s", key)
+}
+
+// transferRemainingUploads 는 남은 멀티파트 업로드 수다. 비동기로 정리하는 SDK 가 있어 기대값이 될 때까지 잠시 기다리며 센다
+func transferRemainingUploads(t *testing.T, client *s3.Client, bucket string, expected int) int {
+	t.Helper()
+	count := -1
+	for range 20 {
+		out, err := client.ListMultipartUploads(context.Background(), &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		count = len(out.Uploads)
+		if count == expected {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return count
+}
+
+func transferAssertNoObject(t *testing.T, client *s3.Client, bucket, key string) {
+	t.Helper()
+	if _, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); err == nil {
+		t.Fatalf("HeadObject %s succeeded, want 404", key)
+	}
+}
+
+// endregion
+
+// region 조건부 쓰기
+
+// If-None-Match:* 멀티파트 업로드는 없는 키에만 올라가고 있으면 412 인지 확인
+func TestTransferUploadIfNoneMatch(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 24)
+	key := "if-none-match"
+	data := randomTextToLong(transferMultipartSize)
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// 없는 키에는 올라간다
+	out := mustTransferUpload(t, tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfNoneMatch: aws.String("*")}, data)
+	if got := transferEtagParts(aws.ToString(out.ETag)); got != 3 {
+		t.Fatalf("parts = %d, want 3", got)
+	}
+
+	// 같은 키가 있으면 CompleteMultipartUpload 가 412 로 실패하고 기존 내용이 남는다
+	_, err := transferUpload(tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfNoneMatch: aws.String("*")},
+		bytes.NewReader(randomTextToLong(transferMultipartSize)))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	transferCheckContent(t, s.client, bucket, key, data)
+}
+
+// If-Match 멀티파트 업로드는 ETag 가 맞을 때만 덮어쓰고 틀리면 412 인지 확인
+func TestTransferUploadIfMatch(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 25)
+	key := "if-match"
+	put, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("old")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := randomTextToLong(transferMultipartSize)
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// ETag 가 맞으면 덮어쓴다
+	out := mustTransferUpload(t, tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: put.ETag}, data)
+	if got := transferEtagParts(aws.ToString(out.ETag)); got != 3 {
+		t.Fatalf("parts = %d, want 3", got)
+	}
+	transferCheckContent(t, s.client, bucket, key, data)
+
+	// 바뀌기 전 ETag 로는 412
+	_, err = transferUpload(tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: put.ETag},
+		bytes.NewReader(randomTextToLong(transferMultipartSize)))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	transferCheckContent(t, s.client, bucket, key, data)
+}
+
+// 기준값보다 작은 단일 PutObject 에도 If-None-Match 가 적용되는지 확인
+func TestTransferUploadIfNoneMatchSingle(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 26)
+	key := "if-none-match-single"
+	data := randomTextToLong(transferThreshold - 1)
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// 기준값보다 작으면 단일 PutObject 에 If-None-Match 가 붙는다
+	out := mustTransferUpload(t, tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfNoneMatch: aws.String("*")}, data)
+	if got := transferEtagParts(aws.ToString(out.ETag)); got != 0 {
+		t.Fatalf("parts = %d, want 0", got)
+	}
+
+	_, err := transferUpload(tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), IfNoneMatch: aws.String("*")},
+		bytes.NewReader(randomTextToLong(100)))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	transferCheckContent(t, s.client, bucket, key, data)
+}
+
+// endregion
+
+// region 전체 객체 체크섬
+
+// 미리 계산한 전체 CRC32 로 멀티파트를 FULL_OBJECT 로 완료하는지 확인
+func TestTransferUploadChecksumFullObject(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 27)
+	key := "full-object"
+	data := randomTextToLong(transferMultipartSize)
+	crc := transferChecksumOf("CRC32", data)
+
+	// 미리 계산한 전체 CRC32 를 주면 FULL_OBJECT 로 완료한다 (Go 는 ChecksumType 도 함께 준다)
+	out := mustTransferUpload(t, transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts), &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		ChecksumCRC32: aws.String(crc), ChecksumType: tmtypes.ChecksumTypeFullObject}, data)
+	if got := transferEtagParts(aws.ToString(out.ETag)); got != 3 {
+		t.Fatalf("parts = %d, want 3", got)
+	}
+
+	head := transferHead(t, s.client, bucket, key, 0, true)
+	if head.ChecksumType != types.ChecksumTypeFullObject || aws.ToString(head.ChecksumCRC32) != crc {
+		t.Fatalf("ChecksumType=%q CRC32=%q, want FULL_OBJECT %q", head.ChecksumType, aws.ToString(head.ChecksumCRC32), crc)
+	}
+}
+
+// 틀린 전체 CRC32 로 올린 멀티파트가 400 으로 실패하는지 확인
+func TestTransferUploadChecksumMismatch(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 28)
+	key := "mismatch"
+	data := randomTextToLong(transferMultipartSize)
+	wrong := transferChecksumOf("CRC32", randomTextToLong(100))
+
+	// 틀린 전체 CRC32 는 CompleteMultipartUpload 에서 400 이고 오브젝트가 생기지 않는다
+	_, err := transferUpload(transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts), &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		ChecksumCRC32: aws.String(wrong), ChecksumType: tmtypes.ChecksumTypeFullObject}, bytes.NewReader(data))
+	var responseErr *smithyhttp.ResponseError
+	if !errors.As(err, &responseErr) || responseErr.HTTPStatusCode() != 400 {
+		t.Fatalf("UploadObject err = %v, want HTTP 400", err)
+	}
+	transferAssertNoObject(t, s.client, bucket, key)
+}
+
+// endregion
+
+// region 다운로드 옵션
+
+// If-Match 다운로드는 ETag 가 맞을 때만 받고 틀리면 412 인지 확인
+func TestTransferDownloadIfMatch(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 29)
+	key := "if-match"
+	data := randomTextToLong(transferMultipartSize)
+	transferPutMultipart(t, s.client, bucket, key, data, false)
+	etag := transferHead(t, s.client, bucket, key, 0, false).ETag
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// ETag 가 맞으면 받고, 틀리면 412
+	if got := mustTransferDownload(t, tm, &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: etag}); !bytes.Equal(got, data) {
+		t.Fatalf("content differs (len %d, want %d)", len(got), len(data))
+	}
+	_, err := transferDownload(t, tm, &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key), IfMatch: aws.String(transferWrongETag)})
+	assertS3Error(t, err, 412, "PreconditionFailed")
+}
+
+// 버전을 지정한 다운로드가 이전 버전을 받는지 확인
+func TestTransferDownloadVersion(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 30)
+	ctx := context.Background()
+	if _, err := s.client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: aws.String(bucket),
+		VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}}); err != nil {
+		t.Fatal(err)
+	}
+	key := "version"
+	first := randomTextToLong(transferMultipartSize)
+	transferPutMultipart(t, s.client, bucket, key, first, false)
+	versionID := transferHead(t, s.client, bucket, key, 0, false).VersionId
+	second := randomTextToLong(transferPartSize + 1)
+	if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(second)}); err != nil {
+		t.Fatal(err)
+	}
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// 버전을 지정하면 이전 버전(멀티파트)을, 안 하면 최신 버전을 받는다
+	if got := mustTransferDownload(t, tm, &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionID: versionID}); !bytes.Equal(got, first) {
+		t.Fatalf("version content differs (len %d, want %d)", len(got), len(first))
+	}
+	if got := mustTransferDownload(t, tm, &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key)}); !bytes.Equal(got, second) {
+		t.Fatalf("latest content differs (len %d, want %d)", len(got), len(second))
+	}
+}
+
+// 사용자가 지정한 Range 만 받는지 확인
+func TestTransferDownloadUserRange(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 31)
+	key := "range"
+	data := randomTextToLong(transferMultipartSize)
+	if _, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(data)}); err != nil {
+		t.Fatal(err)
+	}
+	start, end := 4*1024*1024, 6*1024*1024-1
+
+	// 파트 경계(5 MiB)를 걸친 범위만 받는다. transfermanager 는 RANGE 모드에서만 Range 를 쓰고 PART 모드에서는 무시한다
+	got := mustTransferDownload(t, transferManager(s, s.cfg.Secure, tmtypes.GetObjectRanges), &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		Range: aws.String("bytes=" + strconv.Itoa(start) + "-" + strconv.Itoa(end))})
+	if !bytes.Equal(got, data[start:end+1]) {
+		t.Fatalf("range content differs (len %d, want %d)", len(got), end-start+1)
+	}
+}
+
+// 응답 체크섬 검증을 켜고 단일·멀티파트 오브젝트를 받을 수 있는지 확인
+func TestTransferDownloadChecksumValidation(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 32)
+	single := randomTextToLong(transferThreshold - 1)
+	multipart := randomTextToLong(transferMultipartSize)
+	tm := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts)
+
+	// CRC32 로 올린 단일·멀티파트 오브젝트를 응답 체크섬 검증을 켜고 받는다
+	mustTransferUpload(t, tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String("single"), ChecksumAlgorithm: tmtypes.ChecksumAlgorithmCrc32}, single)
+	mustTransferUpload(t, tm, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String("multipart"), ChecksumAlgorithm: tmtypes.ChecksumAlgorithmCrc32}, multipart)
+	for key, data := range map[string][]byte{"single": single, "multipart": multipart} {
+		got := mustTransferDownload(t, tm, &transfermanager.DownloadFileInput{Bucket: aws.String(bucket), Key: aws.String(key), ChecksumMode: tmtypes.ChecksumModeEnabled})
+		if !bytes.Equal(got, data) {
+			t.Fatalf("%s content differs (len %d, want %d)", key, len(got), len(data))
+		}
+	}
+}
+
+// endregion
+
+// region 취소·외부 중단
+
+// 업로드를 취소하면 오브젝트와 멀티파트 업로드가 남지 않는지 확인
+func TestTransferUploadCancel(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 33)
+	key := "cancel"
+	data := randomTextToLong(transferMultipartSize)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 업로드 중에 사용자가 취소한다. transfermanager 는 기준값(8 MiB)까지 먼저 읽은 뒤 CreateMultipartUpload 를 보내므로
+	// 다른 언어(7 MiB)와 달리 세 번째 파트를 읽을 때(10 MiB 를 걸친 읽기) 취소한다
+	body := &transferHookReader{data: data, at: 2 * transferPartSize, hook: func() {
+		transferWaitUploadID(t, s.client, bucket, key)
+		cancel()
+	}}
+	_, err := transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts).UploadObject(ctx, &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		ContentLength: aws.Int64(int64(len(data))), Body: body})
+	if err == nil {
+		t.Fatal("UploadObject succeeded, want cancel error")
+	}
+
+	// 취소하면 오브젝트는 생기지 않고 진행 중인 멀티파트 업로드도 지운다 (FailTimeout 으로 새 컨텍스트에서 Abort)
+	if got := transferRemainingUploads(t, s.client, bucket, 0); got != 0 {
+		t.Fatalf("multipart uploads left: %d", got)
+	}
+	transferAssertNoObject(t, s.client, bucket, key)
+}
+
+// 진행 중인 업로드를 다른 클라이언트가 중단하면 404 NoSuchUpload 로 실패하는지 확인
+func TestTransferUploadAbortedExternally(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 34)
+	key := "aborted"
+	data := randomTextToLong(transferMultipartSize)
+
+	// 세 번째 파트를 읽기 전(10 MiB)에 앞의 두 파트가 다 올라가기를 기다렸다가 다른 클라이언트가 업로드를 중단한다.
+	// 보내는 중인 파트가 없어야 연결이 끊기지 않고, 세 번째 UploadPart 가 404 NoSuchUpload 로 실패한다
+	body := &transferHookReader{data: data, at: 2 * transferPartSize, hook: func() {
+		uploadID := transferWaitUploadID(t, s.client, bucket, key)
+		transferWaitParts(t, s.client, bucket, key, uploadID, 2)
+		if _, err := s.client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: aws.String(uploadID)}); err != nil {
+			t.Errorf("AbortMultipartUpload: %v", err)
+		}
+	}}
+	_, err := transferUpload(transferManager(s, s.cfg.Secure, tmtypes.GetObjectParts), &transfermanager.UploadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key),
+		ContentLength: aws.Int64(int64(len(data)))}, body)
+	assertS3Error(t, err, 404, "NoSuchUpload")
+
+	if got := transferRemainingUploads(t, s.client, bucket, 0); got != 0 {
+		t.Fatalf("multipart uploads left: %d", got)
+	}
+	transferAssertNoObject(t, s.client, bucket, key)
 }
 
 // endregion

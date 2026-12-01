@@ -238,4 +238,103 @@ class Transfer {
 	void testTransferUploadAbortOnFailure() {
 		testV2.testTransferUploadAbortOnFailure();
 	}
+
+	/**
+	 * If-None-Match:* 멀티파트 업로드는 없는 키에만 올라가고 있으면 412 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testTransferUploadIfNoneMatch() {
+		testV2.testTransferUploadIfNoneMatch();
+	}
+
+	/**
+	 * If-Match 멀티파트 업로드는 ETag 가 맞을 때만 덮어쓰고 틀리면 412 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testTransferUploadIfMatch() {
+		testV2.testTransferUploadIfMatch();
+	}
+
+	/**
+	 * 기준값보다 작은 단일 PutObject 에도 If-None-Match 가 적용되는지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testTransferUploadIfNoneMatchSingle() {
+		testV2.testTransferUploadIfNoneMatchSingle();
+	}
+
+	/**
+	 * 미리 계산한 전체 CRC32 로 멀티파트를 FULL_OBJECT 로 완료하는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testTransferUploadChecksumFullObject() {
+		testV2.testTransferUploadChecksumFullObject();
+	}
+
+	/**
+	 * 틀린 전체 CRC32 로 올린 멀티파트가 400 으로 실패하는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testTransferUploadChecksumMismatch() {
+		testV2.testTransferUploadChecksumMismatch();
+	}
+
+	/**
+	 * If-Match 다운로드는 ETag 가 맞을 때만 받고 틀리면 412 인지 확인
+	 */
+	@Test
+	@Tag("Download")
+	void testTransferDownloadIfMatch() {
+		testV2.testTransferDownloadIfMatch();
+	}
+
+	/**
+	 * 버전을 지정한 다운로드가 이전 버전을 받는지 확인
+	 */
+	@Test
+	@Tag("Download")
+	void testTransferDownloadVersion() {
+		testV2.testTransferDownloadVersion();
+	}
+
+	/**
+	 * 사용자가 지정한 Range 만 받는지 확인
+	 */
+	@Test
+	@Tag("Download")
+	void testTransferDownloadUserRange() {
+		testV2.testTransferDownloadUserRange();
+	}
+
+	/**
+	 * 응답 체크섬 검증을 켜고 단일·멀티파트 오브젝트를 받을 수 있는지 확인
+	 */
+	@Test
+	@Tag("Download")
+	void testTransferDownloadChecksumValidation() {
+		testV2.testTransferDownloadChecksumValidation();
+	}
+
+	/**
+	 * 업로드를 취소하면 오브젝트가 생기지 않는지 확인 (Java 는 멀티파트 업로드가 남음)
+	 */
+	@Test
+	@Tag("Abort")
+	void testTransferUploadCancel() {
+		testV2.testTransferUploadCancel();
+	}
+
+	/**
+	 * 진행 중인 업로드를 다른 클라이언트가 중단하면 404 NoSuchUpload 로 실패하는지 확인
+	 */
+	@Test
+	@Tag("Abort")
+	void testTransferUploadAbortedExternally() {
+		testV2.testTransferUploadAbortedExternally();
+	}
 }

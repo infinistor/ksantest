@@ -23,7 +23,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import org.apache.hc.core5.http.HttpStatus;
@@ -39,6 +41,7 @@ import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
@@ -75,6 +78,8 @@ public class Transfer extends TestBase {
 	static final int CONCURRENCY = 4;
 	/** 5 + 5 + 2 MiB 로 나뉘어 마지막 파트가 짧은 크기 */
 	static final int MULTIPART_SIZE = 12 * MainData.MB;
+	/** 어떤 오브젝트와도 맞지 않는 ETag */
+	static final String WRONG_ETAG = "\"00000000000000000000000000000000\"";
 
 	// region helpers
 
@@ -201,6 +206,88 @@ public class Transfer extends TestBase {
 			if (pos >= failAt)
 				throw new IOException("upload source failed at " + pos);
 			return data[pos++] & 0xff;
+		}
+	}
+
+	/** 정해진 위치에 처음 닿으면 hook 을 실행하고 그 뒤로는 그대로 읽히는 입력 스트림 */
+	static class HookInputStream extends InputStream {
+		final byte[] data;
+		final int at;
+		final Runnable hook;
+		int pos;
+		boolean fired;
+
+		HookInputStream(byte[] data, int at, Runnable hook) {
+			this.data = data;
+			this.at = at;
+			this.hook = hook;
+		}
+
+		void fire() {
+			if (!fired && pos >= at) {
+				fired = true;
+				hook.run();
+			}
+		}
+
+		@Override
+		public int read(byte[] b, int off, int len) {
+			fire();
+			if (pos >= data.length)
+				return -1;
+			var limit = fired ? data.length : at;
+			var count = Math.min(len, limit - pos);
+			System.arraycopy(data, pos, b, off, count);
+			pos += count;
+			return count;
+		}
+
+		@Override
+		public int read() {
+			fire();
+			return pos < data.length ? data[pos++] & 0xff : -1;
+		}
+	}
+
+	/** key 의 멀티파트 업로드가 보일 때까지 기다려 업로드 ID 를 돌려준다 (최대 10초) */
+	static String waitUploadId(S3Client client, String bucketName, String key) {
+		for (var i = 0; i < 100; i++) {
+			var uploads = client.listMultipartUploads(l -> l.bucket(bucketName).prefix(key)).uploads();
+			if (!uploads.isEmpty())
+				return uploads.get(0).uploadId();
+			sleep(100);
+		}
+		throw new AssertionError("multipart upload not found: " + key);
+	}
+
+	/** 업로드에 파트가 count 개 올라갈 때까지 기다린다 (최대 30초) */
+	static void waitParts(S3Client client, String bucketName, String key, String uploadId, int count) {
+		for (var i = 0; i < 300; i++) {
+			if (client.listParts(l -> l.bucket(bucketName).key(key).uploadId(uploadId)).parts().size() >= count)
+				return;
+			sleep(100);
+		}
+		throw new AssertionError("parts not uploaded: " + key);
+	}
+
+	/** 남은 멀티파트 업로드 수. 비동기로 정리하는 SDK 가 있어 기대값이 될 때까지 잠시 기다리며 센다 */
+	static int remainingUploads(S3Client client, String bucketName, int expected) {
+		var count = 0;
+		for (var i = 0; i < 20; i++) {
+			count = client.listMultipartUploads(l -> l.bucket(bucketName)).uploads().size();
+			if (count == expected)
+				break;
+			sleep(500);
+		}
+		return count;
+	}
+
+	static void sleep(long millis) {
+		try {
+			Thread.sleep(millis);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IllegalStateException(e);
 		}
 	}
 
@@ -631,6 +718,259 @@ public class Transfer extends TestBase {
 		var uploads = client.listMultipartUploads(l -> l.bucket(bucketName)).uploads();
 		assertEquals(1, uploads.size());
 		assertEquals(key, uploads.get(0).key());
+		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
+	}
+
+	// endregion
+
+	// region 조건부 쓰기
+
+	@Test
+	@Tag("Conditional")
+	public void testTransferUploadIfNoneMatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 24);
+		var key = "if-none-match";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+
+		try (var tm = getTransfer()) {
+			// 없는 키에는 올라간다
+			var response = upload(tm, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"), data);
+			assertEquals(3, Crt.etagParts(response.eTag()));
+
+			// 같은 키가 있으면 CompleteMultipartUpload 가 412 로 실패하고 기존 내용이 남는다
+			assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+					() -> upload(tm, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"),
+							Crt.randomBytes(MULTIPART_SIZE)));
+			checkContent(client, bucketName, key, data);
+		}
+	}
+
+	@Test
+	@Tag("Conditional")
+	public void testTransferUploadIfMatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 25);
+		var key = "if-match";
+		var etag = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("old")).eTag();
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+
+		try (var tm = getTransfer()) {
+			// ETag 가 맞으면 덮어쓴다
+			var response = upload(tm, p -> p.bucket(bucketName).key(key).ifMatch(etag), data);
+			assertEquals(3, Crt.etagParts(response.eTag()));
+			checkContent(client, bucketName, key, data);
+
+			// 바뀌기 전 ETag 로는 412
+			assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+					() -> upload(tm, p -> p.bucket(bucketName).key(key).ifMatch(etag),
+							Crt.randomBytes(MULTIPART_SIZE)));
+			checkContent(client, bucketName, key, data);
+		}
+	}
+
+	@Test
+	@Tag("Conditional")
+	public void testTransferUploadIfNoneMatchSingle() {
+		var client = getClient();
+		var bucketName = createBucket(client, 26);
+		var key = "if-none-match-single";
+		var data = Crt.randomBytes(THRESHOLD - 1);
+
+		try (var tm = getTransfer()) {
+			// 기준값보다 작으면 단일 PutObject 에 If-None-Match 가 붙는다
+			var response = upload(tm, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"), data);
+			assertEquals(0, Crt.etagParts(response.eTag()));
+
+			assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+					() -> upload(tm, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"), Crt.randomBytes(100)));
+			checkContent(client, bucketName, key, data);
+		}
+	}
+
+	// endregion
+
+	// region 전체 객체 체크섬
+
+	@Test
+	@Tag("Checksum")
+	public void testTransferUploadChecksumFullObject() {
+		var client = getClient();
+		var bucketName = createBucket(client, 27);
+		var key = "full-object";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		var crc32 = Crt.checksumOf(ChecksumAlgorithm.CRC32, data);
+
+		try (var tm = getTransfer()) {
+			// 미리 계산한 전체 CRC32 를 주면 FULL_OBJECT 로 완료한다
+			var response = upload(tm, p -> p.bucket(bucketName).key(key).checksumCRC32(crc32), data);
+			assertEquals(3, Crt.etagParts(response.eTag()));
+
+			var head = client.headObject(h -> h.bucket(bucketName).key(key).checksumMode(ChecksumMode.ENABLED));
+			assertEquals(ChecksumType.FULL_OBJECT, head.checksumType());
+			assertEquals(crc32, head.checksumCRC32());
+		}
+	}
+
+	@Test
+	@Tag("Checksum")
+	public void testTransferUploadChecksumMismatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 28);
+		var key = "mismatch";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		var wrong = Crt.checksumOf(ChecksumAlgorithm.CRC32, Crt.randomBytes(100));
+
+		try (var tm = getTransfer()) {
+			// 틀린 전체 CRC32 는 CompleteMultipartUpload 에서 400 이고 오브젝트가 생기지 않는다
+			assertS3Error(HttpStatus.SC_BAD_REQUEST, null,
+					() -> upload(tm, p -> p.bucket(bucketName).key(key).checksumCRC32(wrong), data));
+			assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
+		}
+	}
+
+	// endregion
+
+	// region 다운로드 옵션
+
+	@Test
+	@Tag("Download")
+	public void testTransferDownloadIfMatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 29);
+		var key = "if-match";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		putMultipart(client, bucketName, key, data, false);
+		var etag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+
+		try (var tm = getTransfer()) {
+			// ETag 가 맞으면 받고, 틀리면 412
+			assertArrayEquals(data, download(tm, g -> g.bucket(bucketName).key(key).ifMatch(etag)));
+			assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+					() -> download(tm, g -> g.bucket(bucketName).key(key).ifMatch(WRONG_ETAG)));
+		}
+	}
+
+	@Test
+	@Tag("Download")
+	public void testTransferDownloadVersion() {
+		var client = getClient();
+		var bucketName = createBucket(client, 30);
+		client.putBucketVersioning(p -> p.bucket(bucketName)
+				.versioningConfiguration(v -> v.status(BucketVersioningStatus.ENABLED)));
+		var key = "version";
+		var first = Crt.randomBytes(MULTIPART_SIZE);
+		putMultipart(client, bucketName, key, first, false);
+		var versionId = client.headObject(h -> h.bucket(bucketName).key(key)).versionId();
+		var second = Crt.randomBytes(PART_SIZE + 1);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromBytes(second));
+
+		try (var tm = getTransfer()) {
+			// 버전을 지정하면 이전 버전(멀티파트)을, 안 하면 최신 버전을 받는다
+			assertArrayEquals(first, download(tm, g -> g.bucket(bucketName).key(key).versionId(versionId)));
+			assertArrayEquals(second, download(tm, bucketName, key));
+		}
+	}
+
+	@Test
+	@Tag("Download")
+	public void testTransferDownloadUserRange() {
+		var client = getClient();
+		var bucketName = createBucket(client, 31);
+		var key = "range";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromBytes(data));
+		var start = 4 * MainData.MB;
+		var end = 6 * MainData.MB - 1;
+
+		try (var tm = getTransfer()) {
+			// 파트 경계(5 MiB)를 걸친 범위만 받는다
+			assertArrayEquals(Arrays.copyOfRange(data, start, end + 1),
+					download(tm, g -> g.bucket(bucketName).key(key).range("bytes=" + start + "-" + end)));
+		}
+	}
+
+	@Test
+	@Tag("Download")
+	public void testTransferDownloadChecksumValidation() {
+		var client = getClient();
+		var bucketName = createBucket(client, 32);
+		var single = Crt.randomBytes(THRESHOLD - 1);
+		var multipart = Crt.randomBytes(MULTIPART_SIZE);
+
+		try (var tm = getTransfer()) {
+			// CRC32 로 올린 단일(FULL_OBJECT)·멀티파트(COMPOSITE) 오브젝트를 응답 체크섬 검증을 켜고 받는다
+			upload(tm, p -> p.bucket(bucketName).key("single").checksumAlgorithm(ChecksumAlgorithm.CRC32), single);
+			upload(tm, p -> p.bucket(bucketName).key("multipart").checksumAlgorithm(ChecksumAlgorithm.CRC32),
+					multipart);
+			assertArrayEquals(single,
+					download(tm, g -> g.bucket(bucketName).key("single").checksumMode(ChecksumMode.ENABLED)));
+			assertArrayEquals(multipart,
+					download(tm, g -> g.bucket(bucketName).key("multipart").checksumMode(ChecksumMode.ENABLED)));
+		}
+	}
+
+	// endregion
+
+	// region 취소·외부 중단
+
+	@Test
+	@Tag("Abort")
+	public void testTransferUploadCancel() {
+		var client = getClient();
+		var bucketName = createBucket(client, 33);
+		var key = "cancel";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		var executor = Executors.newSingleThreadExecutor();
+		var future = new AtomicReference<CompletableFuture<?>>();
+
+		try (var tm = getTransfer()) {
+			// 두 번째 파트를 읽는 중(7 MiB)에 사용자가 업로드를 취소한다
+			var body = AsyncRequestBody.fromInputStream(new HookInputStream(data, 7 * MainData.MB, () -> {
+				waitUploadId(client, bucketName, key);
+				while (future.get() == null)
+					sleep(10);
+				future.get().cancel(true);
+			}), (long) data.length, executor);
+			var upload = tm.manager()
+					.upload(u -> u.putObjectRequest(p -> p.bucket(bucketName).key(key)).requestBody(body));
+			future.set(upload.completionFuture());
+			assertThrows(Exception.class, () -> upload.completionFuture().join());
+		} finally {
+			executor.shutdownNow();
+		}
+
+		// 취소하면 오브젝트는 생기지 않는다.
+		// Java 멀티파트 클라이언트는 취소해도 AbortMultipartUpload 를 보내지 않아 업로드가 남는다 (AWS 실측).
+		// .NET·Python·Go 는 중단한다. 남은 업로드는 정리 단계에서 지운다
+		assertEquals(1, remainingUploads(client, bucketName, 1));
+		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
+	}
+
+	@Test
+	@Tag("Abort")
+	public void testTransferUploadAbortedExternally() {
+		var client = getClient();
+		var bucketName = createBucket(client, 34);
+		var key = "aborted";
+		var data = Crt.randomBytes(MULTIPART_SIZE);
+		var executor = Executors.newSingleThreadExecutor();
+
+		try (var tm = getTransfer()) {
+			// 세 번째 파트를 읽기 전(10 MiB)에 앞의 두 파트가 다 올라가기를 기다렸다가 다른 클라이언트가 업로드를 중단한다.
+			// 보내는 중인 파트가 없어야 연결이 끊기지 않고, 세 번째 UploadPart 가 404 NoSuchUpload 로 실패한다
+			var body = AsyncRequestBody.fromInputStream(new HookInputStream(data, 2 * PART_SIZE, () -> {
+				var uploadId = waitUploadId(client, bucketName, key);
+				waitParts(client, bucketName, key, uploadId, 2);
+				client.abortMultipartUpload(a -> a.bucket(bucketName).key(key).uploadId(uploadId));
+			}), (long) data.length, executor);
+			assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_UPLOAD,
+					() -> upload(tm, p -> p.bucket(bucketName).key(key), body));
+		} finally {
+			executor.shutdownNow();
+		}
+
+		assertEquals(0, remainingUploads(client, bucketName, 0));
 		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
 	}
 

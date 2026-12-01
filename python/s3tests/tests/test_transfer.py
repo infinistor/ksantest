@@ -11,12 +11,14 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import pytest
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError
+from s3transfer.manager import TransferManager
 
 from s3tests.data import main_data as md
 from s3tests.test_base import SSE_CUSTOMER_ALGORITHM, SSE_KEY, SSE_KEY_MD5, S3TestBase
@@ -102,6 +104,55 @@ class FailingStream(io.BytesIO):
         if size is None or size < 0:
             size = self._fail_at - position
         return super().read(min(size, self._fail_at - position))
+
+
+class HookStream(io.BytesIO):
+    """정해진 위치를 걸치는 읽기가 처음 올 때 hook 을 실행하고, 그 뒤로는 그대로 읽히는 스트림"""
+
+    def __init__(self, data: bytes, at: int, hook) -> None:
+        super().__init__(data)
+        self._at = at
+        self._hook = hook
+        self._fired = False
+
+    def read(self, size: Optional[int] = -1) -> bytes:
+        position = self.tell()
+        end = len(self.getbuffer()) if size is None or size < 0 else position + size
+        if not self._fired and end > self._at:
+            self._fired = True
+            self._hook()
+        return super().read(size)
+
+
+def wait_upload_id(client: Any, bucket_name: str, key: str) -> str:
+    """key 의 멀티파트 업로드가 보일 때까지 기다려 업로드 ID 를 돌려준다 (최대 10초)"""
+    for _ in range(100):
+        uploads = client.list_multipart_uploads(Bucket=bucket_name, Prefix=key).get("Uploads", [])
+        if uploads:
+            return uploads[0]["UploadId"]
+        time.sleep(0.1)
+    raise AssertionError(f"multipart upload not found: {key}")
+
+
+def wait_parts(client: Any, bucket_name: str, key: str, upload_id: str, count: int) -> None:
+    """업로드에 파트가 count 개 올라갈 때까지 기다린다 (최대 30초)"""
+    for _ in range(300):
+        parts = client.list_parts(Bucket=bucket_name, Key=key, UploadId=upload_id).get("Parts", [])
+        if len(parts) >= count:
+            return
+        time.sleep(0.1)
+    raise AssertionError(f"parts not uploaded: {key}")
+
+
+def remaining_uploads(client: Any, bucket_name: str, expected: int) -> int:
+    """남은 멀티파트 업로드 수. 비동기로 정리하는 SDK 가 있어 기대값이 될 때까지 잠시 기다리며 센다"""
+    count = 0
+    for _ in range(20):
+        count = len(client.list_multipart_uploads(Bucket=bucket_name).get("Uploads", []))
+        if count == expected:
+            break
+        time.sleep(0.5)
+    return count
 
 
 class TestTransfer(S3TestBase):
@@ -551,6 +602,158 @@ class TestTransfer(S3TestBase):
 
         # 실패하면 AbortMultipartUpload 로 진행 중인 업로드를 지운다
         assert client.list_multipart_uploads(Bucket=bucket_name).get("Uploads", []) == []
+        self.assert_s3_error(404, None, lambda: client.head_object(Bucket=bucket_name, Key=key))
+
+    # endregion
+
+    # region 조건부 쓰기
+
+    @pytest.mark.tag("Conditional")
+    @pytest.mark.skip(reason="s3transfer 0.19.0 은 업로드 ExtraArgs 에 IfNoneMatch 를 허용하지 않는다")
+    def test_transfer_upload_if_none_match(self):
+        pass
+
+    @pytest.mark.tag("Conditional")
+    @pytest.mark.skip(reason="s3transfer 0.19.0 은 업로드 ExtraArgs 에 IfMatch 를 허용하지 않는다")
+    def test_transfer_upload_if_match(self):
+        pass
+
+    @pytest.mark.tag("Conditional")
+    @pytest.mark.skip(reason="s3transfer 0.19.0 은 업로드 ExtraArgs 에 IfNoneMatch 를 허용하지 않는다")
+    def test_transfer_upload_if_none_match_single(self):
+        pass
+
+    # endregion
+
+    # region 전체 객체 체크섬
+
+    @pytest.mark.tag("Checksum")
+    def test_transfer_upload_checksum_full_object(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 27)
+        key = "full-object"
+        data = random_bytes(MULTIPART_SIZE)
+        crc32 = checksum_of("CRC32", data)
+
+        # 미리 계산한 전체 CRC32 를 주면 FULL_OBJECT 로 완료한다 (s3transfer 가 ChecksumType 을 붙인다)
+        self.upload(self.get_transfer_client(), bucket_name, key, data, {"ChecksumCRC32": crc32})
+
+        head = client.head_object(Bucket=bucket_name, Key=key, ChecksumMode="ENABLED")
+        assert etag_parts(head["ETag"]) == 3
+        assert head["ChecksumType"] == "FULL_OBJECT"
+        assert head["ChecksumCRC32"] == crc32
+
+    @pytest.mark.tag("Checksum")
+    def test_transfer_upload_checksum_mismatch(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 28)
+        key = "mismatch"
+        data = random_bytes(MULTIPART_SIZE)
+        wrong = checksum_of("CRC32", random_bytes(100))
+
+        # 틀린 전체 CRC32 는 CompleteMultipartUpload 에서 400 이고 오브젝트가 생기지 않는다
+        self.assert_s3_error(
+            400,
+            None,
+            lambda: self.upload(self.get_transfer_client(), bucket_name, key, data, {"ChecksumCRC32": wrong}),
+        )
+        self.assert_s3_error(404, None, lambda: client.head_object(Bucket=bucket_name, Key=key))
+
+    # endregion
+
+    # region 다운로드 옵션
+
+    @pytest.mark.tag("Download")
+    @pytest.mark.skip(reason="s3transfer 0.19.0 은 다운로드 ExtraArgs 에 IfMatch 를 허용하지 않는다")
+    def test_transfer_download_if_match(self):
+        pass
+
+    @pytest.mark.tag("Download")
+    def test_transfer_download_version(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 30)
+        client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={"Status": "Enabled"})
+        key = "version"
+        first = random_bytes(MULTIPART_SIZE)
+        self.put_multipart(client, bucket_name, key, first, False)
+        version_id = client.head_object(Bucket=bucket_name, Key=key)["VersionId"]
+        second = random_bytes(PART_SIZE + 1)
+        client.put_object(Bucket=bucket_name, Key=key, Body=second)
+        tm = self.get_transfer_client()
+
+        # 버전을 지정하면 이전 버전(멀티파트)을, 안 하면 최신 버전을 받는다
+        assert self.download(tm, bucket_name, key, {"VersionId": version_id}) == first
+        assert self.download(tm, bucket_name, key) == second
+
+    @pytest.mark.tag("Download")
+    @pytest.mark.skip(reason="s3transfer 0.19.0 다운로드는 전체 오브젝트만 받고 Range 를 허용하지 않는다")
+    def test_transfer_download_user_range(self):
+        pass
+
+    @pytest.mark.tag("Download")
+    def test_transfer_download_checksum_validation(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 32)
+        single = random_bytes(THRESHOLD - 1)
+        multipart = random_bytes(MULTIPART_SIZE)
+        tm = self.get_transfer_client()
+
+        # CRC32 로 올린 단일·멀티파트 오브젝트를 응답 체크섬 검증을 켜고 받는다
+        self.upload(tm, bucket_name, "single", single, {"ChecksumAlgorithm": "CRC32"})
+        self.upload(tm, bucket_name, "multipart", multipart, {"ChecksumAlgorithm": "CRC32"})
+        assert self.download(tm, bucket_name, "single", {"ChecksumMode": "ENABLED"}) == single
+        assert self.download(tm, bucket_name, "multipart", {"ChecksumMode": "ENABLED"}) == multipart
+
+    # endregion
+
+    # region 취소·외부 중단
+
+    @pytest.mark.tag("Abort")
+    def test_transfer_upload_cancel(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 33)
+        key = "cancel"
+        data = random_bytes(MULTIPART_SIZE)
+        future_box: List[Any] = []
+
+        def cancel() -> None:
+            wait_upload_id(client, bucket_name, key)
+            while not future_box:
+                time.sleep(0.01)
+            future_box[0].cancel()
+
+        # 두 번째 파트를 읽을 때(7 MiB 를 걸친 읽기) 사용자가 업로드를 취소한다
+        with TransferManager(self.get_transfer_client(), TRANSFER_CONFIG) as manager:
+            future = manager.upload(HookStream(data, 7 * md.MB, cancel), bucket_name, key)
+            future_box.append(future)
+            with pytest.raises(Exception):
+                future.result()
+
+        # 취소하면 오브젝트는 생기지 않고 진행 중인 멀티파트 업로드도 지운다
+        assert remaining_uploads(client, bucket_name, 0) == 0
+        self.assert_s3_error(404, None, lambda: client.head_object(Bucket=bucket_name, Key=key))
+
+    @pytest.mark.tag("Abort")
+    def test_transfer_upload_aborted_externally(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 34)
+        key = "aborted"
+        data = random_bytes(MULTIPART_SIZE)
+
+        def abort() -> None:
+            upload_id = wait_upload_id(client, bucket_name, key)
+            wait_parts(client, bucket_name, key, upload_id, 2)
+            client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id)
+
+        # 세 번째 파트를 읽기 전(10 MiB)에 앞의 두 파트가 다 올라가기를 기다렸다가 다른 클라이언트가 업로드를 중단한다.
+        # 보내는 중인 파트가 없어야 연결이 끊기지 않고, 세 번째 UploadPart 가 404 NoSuchUpload 로 실패한다
+        self.assert_s3_error(
+            404,
+            md.NO_SUCH_UPLOAD,
+            lambda: self.upload(self.get_transfer_client(), bucket_name, key, HookStream(data, 2 * PART_SIZE, abort)),
+        )
+
+        assert remaining_uploads(client, bucket_name, 0) == 0
         self.assert_s3_error(404, None, lambda: client.head_object(Bucket=bucket_name, Key=key))
 
     # endregion
