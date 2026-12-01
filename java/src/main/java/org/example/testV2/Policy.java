@@ -931,9 +931,8 @@ public class Policy extends TestBase {
 		statement.addProperty("Sid", "deny-get");
 		var policy = policyDocumentOf(statement);
 		client.putBucketPolicy(p -> p.bucket(bucketName).policy(policy));
-		var stored = client.getBucketPolicy(g -> g.bucket(bucketName)).policy();
 
-		assertEquals(JsonParser.parseString(stored),
+		assertEquals(JsonParser.parseString(policy),
 				JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy()));
 		assertFalse(client.getBucketPolicyStatus(g -> g.bucket(bucketName)).policyStatus().isPublic());
 
@@ -973,7 +972,7 @@ public class Policy extends TestBase {
 		assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED,
 				() -> altClient.deleteBucketPolicy(d -> d.bucket(bucketName)));
 		// 정책은 그대로 남아 있다
-		assertEquals(JsonParser.parseString(stored),
+		assertEquals(JsonParser.parseString(policy),
 				JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy()));
 	}
 
