@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -30,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
 
+import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
 import org.example.Data.UserData;
@@ -43,6 +45,7 @@ import org.reactivestreams.Subscription;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
@@ -87,6 +90,18 @@ public class Crt extends TestBase {
 			ChecksumAlgorithm.SHA256);
 
 	// region helpers
+
+	/**
+	 * CRT 빌더에는 ExecutionInterceptor 를 넣을 수 없어 X-Auth-Token 헤더를 붙이지 못한다.
+	 * 토큰을 쓰는 서버에서는 인증이 실패하므로 CRT 테스트를 건너뛴다.
+	 */
+	@Override
+	public S3AsyncClient createCrtClient(boolean isSecure, UserData user, long thresholdInBytes, long partSize,
+			RequestChecksumCalculation request, ResponseChecksumValidation response) {
+		assumeTrue(StringUtils.isBlank(config.mainUser.xAuthToken),
+				"X-Auth-Token 을 쓰는 서버는 CRT 클라이언트로 인증할 수 없다");
+		return super.createCrtClient(isSecure, user, thresholdInBytes, partSize, request, response);
+	}
 
 	static byte[] randomBytes(int size) {
 		return Utils.randomTextToLong(size).getBytes(StandardCharsets.US_ASCII);
@@ -1246,8 +1261,11 @@ public class Crt extends TestBase {
 
 		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
 			// 12 MiB 라고 알리고 7 MiB 지점에서 본문이 실패하면 업로드가 실패한다
-			assertThrows(Exception.class, () -> crtJoin(crt.putObject(p -> p.bucket(bucketName).key(key),
+			// 서버 거부가 아니라 본문 실패로 끝나야 한다. CRT 는 본문 실패를 원인 없이
+			// "A callback has reported failure" 클라이언트 예외로 알린다 (AWS 실측)
+			var e = assertThrows(SdkClientException.class, () -> crtJoin(crt.putObject(p -> p.bucket(bucketName).key(key),
 					failingBody(2L * PART_SIZE + 2 * MainData.MB, PART_SIZE + 2L * MainData.MB))));
+			assertTrue(e.getMessage().contains("A callback has reported failure"), e.toString());
 		}
 
 		// CRT 가 AbortMultipartUpload 로 정리해 남은 업로드와 오브젝트가 없다
