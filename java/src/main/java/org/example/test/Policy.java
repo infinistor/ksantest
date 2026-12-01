@@ -30,6 +30,7 @@ import com.amazonaws.services.s3.model.GetObjectTaggingRequest;
 import com.amazonaws.services.s3.model.MetadataDirective;
 import com.amazonaws.services.s3.model.ObjectMetadata;
 import com.amazonaws.services.s3.model.ObjectTagging;
+import com.amazonaws.services.s3.model.SetBucketPolicyRequest;
 import com.amazonaws.services.s3.model.SetObjectTaggingRequest;
 
 import org.apache.hc.core5.http.HttpStatus;
@@ -3480,6 +3481,155 @@ public class Policy extends TestBase {
 		checkAccess(unexpected, "Deny * 서브 사용자", false, () -> getAltClient().getObject(denied, key));
 		checkAccess(unexpected, "Deny * 소유자", false, () -> getClient().getObject(denied, key));
 		assertEquals(List.of(), unexpected);
+	}
+	// endregion
+
+	// region API 동작·경계값 (AWS 실측 기준)
+
+	/** 정책 문서 크기 상한(바이트) */
+	static final int POLICY_SIZE_LIMIT = 20480;
+
+	/** aws:Referer 조건 값 길이를 조절해 정확히 length 바이트인 정책 문서를 만든다 */
+	static String policyOfLength(String bucketName, int length) {
+		var base = policyOfReferer(bucketName, "").length();
+		var policy = policyOfReferer(bucketName, "x".repeat(length - base));
+		assertEquals(length, policy.length());
+		return policy;
+	}
+
+	static String policyOfReferer(String bucketName, String referer) {
+		return policyDocumentOf(with(denyStatement(bucketName), MainData.POLICY_CONDITION,
+				conditionOf("StringEquals", "aws:Referer", referer)));
+	}
+
+	/** header 를 직접 덧붙인 PutBucketPolicy 요청. SDK 가 붙이는 같은 이름의 헤더보다 앞선다 */
+	static SetBucketPolicyRequest setPolicyRequestOf(String bucketName, String policy, String header, String value) {
+		var request = new SetBucketPolicyRequest(bucketName, policy);
+		request.putCustomRequestHeader(header, value);
+		return request;
+	}
+
+	@Test
+	@Tag("Overwrite")
+	public void testBucketPolicyOverwrite() {
+		var key = "testBucketPolicyOverwrite";
+		var client = getClient();
+		var bucketName = createBucket(client, 108);
+		client.putObject(bucketName, key, "content");
+		putPolicy(client, bucketName, statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var firstClient = getAltClient();
+		checkAccess(unexpected, "첫 정책 GetObject", true, () -> firstClient.getObject(bucketName, key).close());
+
+		// 다시 넣으면 문장을 더하는 것이 아니라 정책 전체가 바뀐다
+		var second = policyDocumentOf(statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*")));
+		client.setBucketPolicy(bucketName, second);
+		waitPolicyPropagation();
+
+		var stored = JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()).getAsJsonObject()
+				.getAsJsonArray(MainData.POLICY_STATEMENT);
+		assertEquals(1, stored.size());
+		assertEquals("s3:PutObject", stored.get(0).getAsJsonObject().get(MainData.POLICY_ACTION).getAsString());
+
+		var secondClient = getAltClient();
+		checkAccess(unexpected, "두 번째 정책 PutObject", true, () -> secondClient.putObject(bucketName, "new", "x"));
+		checkAccess(unexpected, "두 번째 정책 GetObject", false,
+				() -> secondClient.getObject(bucketName, key).close());
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("ContentMD5")
+	public void testBucketPolicyContentMd5() {
+		var client = getClient();
+		var bucketName = createBucket(client, 109);
+		var policy = policyDocumentOf(denyStatement(bucketName));
+
+		// 본문과 다른 MD5. SDK V1 은 Content-MD5 를 스스로 계산해 붙이므로 사용자 헤더로 덮어쓴다
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.BAD_DIGEST, () -> client
+				.setBucketPolicy(setPolicyRequestOf(bucketName, policy, "Content-MD5", Utils.getMD5("other"))));
+		// MD5 형식이 아닌 값
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_DIGEST,
+				() -> client.setBucketPolicy(setPolicyRequestOf(bucketName, policy, "Content-MD5", "YWJj")));
+		// SDK V1 의 getBucketPolicy 는 NoSuchBucketPolicy 를 삼키고 빈 정책을 돌려준다
+		assertNull(client.getBucketPolicy(bucketName).getPolicyText());
+
+		// 맞는 MD5 면 저장된다
+		client.setBucketPolicy(setPolicyRequestOf(bucketName, policy, "Content-MD5", Utils.getMD5(policy)));
+		assertEquals(JsonParser.parseString(policy),
+				JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
+	}
+
+	@Test
+	@Tag("Header")
+	public void testBucketPolicyConfirmRemoveSelf() {
+		var client = getClient();
+		var bucketName = createBucket(client, 110);
+
+		// x-amz-confirm-remove-self-bucket-access 를 붙여도 버킷 소유자는 정책을 넣고 바꿀 수 있다.
+		// SDK V1 은 true 일 때만 헤더를 붙이므로 직접 넣는다
+		for (var confirm : List.of(true, false)) {
+			var statement = denyStatement(bucketName);
+			statement.addProperty("Sid", "confirm-" + confirm);
+			var policy = policyDocumentOf(statement);
+			client.setBucketPolicy(setPolicyRequestOf(bucketName, policy, "x-amz-confirm-remove-self-bucket-access",
+					String.valueOf(confirm)));
+			assertEquals(JsonParser.parseString(policy),
+					JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
+		}
+		client.deleteBucketPolicy(bucketName);
+	}
+
+	@Test
+	@Tag("Bucket")
+	public void testBucketPolicyRecreateBucket() {
+		var client = getClient();
+		var bucketName = createBucket(client, 111);
+		putPolicy(client, bucketName, denyStatement(bucketName));
+		client.deleteBucket(bucketName);
+
+		// 같은 이름으로 다시 만든 버킷에는 정책이 없다. AWS 는 지운 직후 잠시 409 를 줄 수 있다
+		for (int attempt = 0;; attempt++) {
+			try {
+				client.createBucket(bucketName);
+				break;
+			} catch (AmazonServiceException e) {
+				if (e.getStatusCode() != HttpStatus.SC_CONFLICT || attempt >= 30)
+					throw e;
+				sleep(ACCESS_RETRY_DELAY_MS);
+			}
+		}
+		// SDK V1 의 getBucketPolicy 는 NoSuchBucketPolicy 를 삼키고 빈 정책을 돌려준다
+		assertNull(client.getBucketPolicy(bucketName).getPolicyText());
+	}
+
+	@Test
+	@Tag("Max")
+	public void testBucketPolicySizeBoundary() {
+		var client = getClient();
+		var bucketName = createBucket(client, 112);
+
+		// 20480 바이트까지 저장된다
+		var limit = policyOfLength(bucketName, POLICY_SIZE_LIMIT);
+		client.setBucketPolicy(bucketName, limit);
+		assertEquals(JsonParser.parseString(limit),
+				JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
+
+		// 1 바이트 넘으면 거부된다
+		assertMalformedPolicy(client, bucketName, policyOfLength(bucketName, POLICY_SIZE_LIMIT + 1));
+
+		// 크기는 공백을 뺀 정규화 문서로 잰다. 안쪽·뒤쪽 공백으로 20480 바이트를 넘겨도 저장된다
+		var spaced = "{" + " ".repeat(500) + limit.substring(1) + " ".repeat(200);
+		client.setBucketPolicy(bucketName, spaced);
+		assertEquals(JsonParser.parseString(limit),
+				JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
+
+		// 첫 바이트가 '{' 가 아니면 크기와 상관없이 거부된다
+		assertMalformedPolicy(client, bucketName, " " + policyDocumentOf(denyStatement(bucketName)));
+		assertEquals(JsonParser.parseString(limit),
+				JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
 	}
 	// endregion
 }

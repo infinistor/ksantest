@@ -3856,3 +3856,177 @@ func TestBucketPolicyDenyAnonymousPublicAcl(t *testing.T) {
 	checkAccess(&unexpected, "Deny * 소유자", false, func() error { return getObjectErr(owner, denied, key, "") })
 	assertNoUnexpected(t, unexpected)
 }
+
+// API 동작·경계값 (AWS 실측 기준)
+
+// 정책 문서 크기 상한(바이트)
+const policySizeLimit = 20480
+
+// aws:Referer 조건 값 길이를 조절해 정확히 length 바이트인 정책 문서를 만든다
+func policyOfLength(t *testing.T, bucket string, length int) string {
+	t.Helper()
+	base := len(policyOfReferer(bucket, ""))
+	policy := policyOfReferer(bucket, strings.Repeat("x", length-base))
+	if len(policy) != length {
+		t.Fatalf("policy length = %d, want %d", len(policy), length)
+	}
+	return policy
+}
+
+func policyOfReferer(bucket, referer string) string {
+	return policyDocumentVersion("2012-10-17", denyGetObjectStatement(bucket, map[string]any{
+		"Condition": map[string]any{"StringEquals": map[string]any{"aws:Referer": referer}},
+	}))
+}
+
+// 저장된 정책이 policy 와 같은지 확인한다
+func assertStoredPolicy(t *testing.T, s *suite, bucket, policy string) {
+	t.Helper()
+	got, err := s.client.GetBucketPolicy(context.Background(), &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalJSONPolicy(aws.ToString(got.Policy), policy) {
+		t.Fatalf("policy mismatch: %s", aws.ToString(got.Policy))
+	}
+}
+
+func TestBucketPolicyOverwrite(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "testBucketPolicyOverwrite"
+	bucket := s.bucket(t, 108)
+	put(t, s, bucket, key, "content", nil)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", nil))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	first := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "첫 정책 GetObject", true, func() error { return getObjectErr(first, bucket, key, "") })
+
+	// 다시 넣으면 문장을 더하는 것이 아니라 정책 전체가 바뀐다
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/*", nil))
+	waitPolicyPropagation(s)
+
+	got, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored struct {
+		Statement []struct {
+			Action any
+		}
+	}
+	if err := json.Unmarshal([]byte(aws.ToString(got.Policy)), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Statement) != 1 || stored.Statement[0].Action != "s3:PutObject" {
+		t.Fatalf("stored policy = %s, want one s3:PutObject statement", aws.ToString(got.Policy))
+	}
+
+	second := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "두 번째 정책 PutObject", true, func() error { return putObjectErr(second, bucket, "new", "x", nil) })
+	checkAccess(&unexpected, "두 번째 정책 GetObject", false, func() error { return getObjectErr(second, bucket, key, "") })
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyContentMd5(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	ctx := context.Background()
+	bucket := s.bucket(t, 109)
+	policy := policyDocumentVersion("2012-10-17", denyGetObjectStatement(bucket, nil))
+	putWithMD5 := func(contentMD5 string) error {
+		_, err := s.client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policy), ContentMD5: aws.String(contentMD5)})
+		return err
+	}
+
+	// 본문과 다른 MD5
+	assertS3Error(t, putWithMD5(md5Base64("other")), 400, "BadDigest")
+	// MD5 형식이 아닌 값
+	assertS3Error(t, putWithMD5("YWJj"), 400, "InvalidDigest")
+	_, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchBucketPolicy")
+
+	// 맞는 MD5 면 저장된다
+	if err := putWithMD5(md5Base64(policy)); err != nil {
+		t.Fatalf("PutBucketPolicy: %v", err)
+	}
+	assertStoredPolicy(t, s, bucket, policy)
+}
+
+func TestBucketPolicyConfirmRemoveSelf(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	ctx := context.Background()
+	bucket := s.bucket(t, 110)
+
+	// x-amz-confirm-remove-self-bucket-access 를 붙여도 버킷 소유자는 정책을 넣고 바꿀 수 있다
+	for _, confirm := range []bool{true, false} {
+		policy := policyDocumentVersion("2012-10-17", denyGetObjectStatement(bucket, map[string]any{"Sid": fmt.Sprintf("confirm-%t", confirm)}))
+		if _, err := s.client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policy),
+			ConfirmRemoveSelfBucketAccess: aws.Bool(confirm)}); err != nil {
+			t.Fatalf("PutBucketPolicy(confirm=%t): %v", confirm, err)
+		}
+		assertStoredPolicy(t, s, bucket, policy)
+	}
+	if _, err := s.client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBucketPolicyRecreateBucket(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	ctx := context.Background()
+	bucket := s.bucket(t, 111)
+	putPolicyStatements(t, s, bucket, denyGetObjectStatement(bucket, nil))
+	if _, err := s.client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 같은 이름으로 다시 만든 버킷에는 정책이 없다. AWS 는 지운 직후 잠시 409 를 줄 수 있다
+	// 다시 만든 버킷은 s.bucket 이 등록한 정리 단계에서 지운다
+	for attempt := 0; ; attempt++ {
+		_, err := s.client.CreateBucket(ctx, createBucketInput(s.cfg, bucket))
+		if err == nil {
+			break
+		}
+		if status, _, _ := policyErrorLabel(err); status != 409 || attempt >= 30 {
+			t.Fatalf("CreateBucket: %v", err)
+		}
+		time.Sleep(accessRetryDelay)
+	}
+	_, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchBucketPolicy")
+}
+
+func TestBucketPolicySizeBoundary(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 112)
+
+	// 20480 바이트까지 저장된다
+	limit := policyOfLength(t, bucket, policySizeLimit)
+	putPolicyDocument(t, s, bucket, limit)
+	assertStoredPolicy(t, s, bucket, limit)
+
+	// 1 바이트 넘으면 거부된다
+	assertMalformedPolicy(t, s, bucket, policyOfLength(t, bucket, policySizeLimit+1))
+
+	// 크기는 공백을 뺀 정규화 문서로 잰다. 안쪽·뒤쪽 공백으로 20480 바이트를 넘겨도 저장된다
+	spaced := "{" + strings.Repeat(" ", 500) + limit[1:] + strings.Repeat(" ", 200)
+	putPolicyDocument(t, s, bucket, spaced)
+	assertStoredPolicy(t, s, bucket, limit)
+
+	// 첫 바이트가 '{' 가 아니면 크기와 상관없이 거부된다
+	assertMalformedPolicy(t, s, bucket, " "+policyOfLength(t, bucket, 400))
+	assertStoredPolicy(t, s, bucket, limit)
+}

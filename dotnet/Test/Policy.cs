@@ -3863,5 +3863,192 @@ namespace s3tests.Test
 			Assert.Empty(unexpected);
 		}
 		#endregion
+
+		#region API 동작·경계값 (AWS 실측 기준)
+
+		/// <summary>정책 문서 크기 상한(바이트)</summary>
+		private const int PolicySizeLimit = 20480;
+
+		/// <summary>aws:Referer 조건 값 길이를 조절해 정확히 length 바이트인 정책 문서를 만든다</summary>
+		private static string PolicyOfLength(string bucketName, int length)
+		{
+			var baseLength = Encoding.UTF8.GetByteCount(PolicyOfReferer(bucketName, ""));
+			var policy = PolicyOfReferer(bucketName, new string('x', length - baseLength));
+			Assert.Equal(length, Encoding.UTF8.GetByteCount(policy));
+			return policy;
+		}
+
+		private static string PolicyOfReferer(string bucketName, string referer)
+			=> MakePolicyDocument(DenyStatement(bucketName, MainData.PolicyCondition, Condition("StringEquals", "aws:Referer", referer)));
+
+		/// <summary>
+		/// 정책이 없으면 404 NoSuchBucketPolicy 인지 확인한다.
+		/// SDK v4 는 이 에러를 예외로 던지지 않고 응답의 Policy 에 에러 XML 을 담아 돌려줄 수 있다.
+		/// </summary>
+		private static void AssertNoBucketPolicy(S3Client client, string bucketName)
+		{
+			try
+			{
+				var response = client.GetBucketPolicy(bucketName);
+				Assert.Equal(HttpStatusCode.NotFound, response.HttpStatusCode);
+				Assert.Contains($"<Code>{MainData.NO_SUCH_BUCKET_POLICY}</Code>", response.Policy);
+			}
+			catch (AggregateException e)
+			{
+				Assert.Equal(HttpStatusCode.NotFound, GetStatus(e));
+				Assert.Equal(MainData.NO_SUCH_BUCKET_POLICY, GetErrorCode(e));
+			}
+		}
+
+		/// <summary>요청 객체를 그대로 보낸다(Content-MD5, x-amz-confirm-remove-self-bucket-access 를 넣을 때)</summary>
+		private static void PutBucketPolicyRaw(S3Client client, PutBucketPolicyRequest request)
+			=> client.Client.PutBucketPolicyAsync(request).Wait();
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Overwrite")]
+		[Trait(MainData.Explanation, "정책을 다시 넣으면 문장이 더해지지 않고 정책 전체가 바뀌는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyOverwrite()
+		{
+			TestId = 108;
+			var key = "TestBucketPolicyOverwrite";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+			PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName)));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var firstClient = GetAltClient();
+			CheckAccess(unexpected, "첫 정책 GetObject", true, () => firstClient.GetObject(bucketName, key).Dispose());
+
+			// 다시 넣으면 문장을 더하는 것이 아니라 정책 전체가 바뀐다
+			PutPolicy(client, bucketName, Statement("Allow", "s3:PutObject", ObjectArn(bucketName)));
+			WaitPolicyPropagation();
+
+			var stored = (JArray)JObject.Parse(client.GetBucketPolicy(bucketName).Policy)[MainData.PolicyStatement];
+			Assert.Single(stored);
+			Assert.Equal("s3:PutObject", stored[0][MainData.PolicyAction].ToString());
+
+			var secondClient = GetAltClient();
+			CheckAccess(unexpected, "두 번째 정책 PutObject", true, () => secondClient.PutObject(bucketName, "new", body: "x"));
+			CheckAccess(unexpected, "두 번째 정책 GetObject", false, () => secondClient.GetObject(bucketName, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "ContentMD5")]
+		[Trait(MainData.Explanation, "PutBucketPolicy 의 Content-MD5 가 본문과 다르면 BadDigest, 형식이 틀리면 InvalidDigest, 맞으면 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyContentMd5()
+		{
+			TestId = 109;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var policy = MakePolicyDocument(DenyStatement(bucketName));
+
+			// 본문과 다른 MD5
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.BAD_DIGEST, () => PutBucketPolicyRaw(client,
+				new PutBucketPolicyRequest() { BucketName = bucketName, Policy = policy, ContentMD5 = S3Utils.GetMD5("other") }));
+			// MD5 형식이 아닌 값
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_DIGEST, () => PutBucketPolicyRaw(client,
+				new PutBucketPolicyRequest() { BucketName = bucketName, Policy = policy, ContentMD5 = "YWJj" }));
+			AssertNoBucketPolicy(client, bucketName);
+
+			// 맞는 MD5 면 저장된다
+			PutBucketPolicyRaw(client,
+				new PutBucketPolicyRequest() { BucketName = bucketName, Policy = policy, ContentMD5 = S3Utils.GetMD5(policy) });
+			AssertSamePolicy(policy, client.GetBucketPolicy(bucketName).Policy);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Header")]
+		[Trait(MainData.Explanation, "x-amz-confirm-remove-self-bucket-access 를 붙여도 버킷 소유자가 정책을 넣고 바꿀 수 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyConfirmRemoveSelf()
+		{
+			TestId = 110;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			// x-amz-confirm-remove-self-bucket-access 를 붙여도 버킷 소유자는 정책을 넣고 바꿀 수 있다
+			foreach (var confirm in new[] { true, false })
+			{
+				var statement = DenyStatement(bucketName);
+				statement["Sid"] = "confirm-" + (confirm ? "true" : "false");
+				var policy = MakePolicyDocument(statement);
+				PutBucketPolicyRaw(client, new PutBucketPolicyRequest()
+				{
+					BucketName = bucketName,
+					Policy = policy,
+					ConfirmRemoveSelfBucketAccess = confirm,
+				});
+				AssertSamePolicy(policy, client.GetBucketPolicy(bucketName).Policy);
+			}
+			client.DeleteBucketPolicy(bucketName);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Bucket")]
+		[Trait(MainData.Explanation, "버킷을 지우고 같은 이름으로 다시 만들면 정책이 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyRecreateBucket()
+		{
+			TestId = 111;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			PutPolicy(client, bucketName, DenyStatement(bucketName));
+			client.DeleteBucket(bucketName);
+
+			// 같은 이름으로 다시 만든 버킷에는 정책이 없다. AWS 는 지운 직후 잠시 409 를 줄 수 있다
+			// 다시 만든 버킷은 이미 정리 목록에 있는 이름이라 테스트가 끝나면 지워진다
+			for (int attempt = 0; ; attempt++)
+			{
+				try
+				{
+					client.PutBucket(bucketName);
+					break;
+				}
+				catch (AggregateException e) when (GetStatus(e) == HttpStatusCode.Conflict && attempt < 30)
+				{
+					System.Threading.Thread.Sleep(AccessRetryDelayMs);
+				}
+			}
+			AssertNoBucketPolicy(client, bucketName);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Max")]
+		[Trait(MainData.Explanation, "정책 문서는 공백을 뺀 크기로 20480 바이트까지 저장되고, 넘거나 첫 바이트가 { 가 아니면 MalformedPolicy 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicySizeBoundary()
+		{
+			TestId = 112;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			// 20480 바이트까지 저장된다
+			var limit = PolicyOfLength(bucketName, PolicySizeLimit);
+			client.PutBucketPolicy(bucketName, limit);
+			AssertSamePolicy(limit, client.GetBucketPolicy(bucketName).Policy);
+
+			// 1 바이트 넘으면 거부된다
+			AssertMalformedPolicy(client, bucketName, PolicyOfLength(bucketName, PolicySizeLimit + 1));
+
+			// 크기는 공백을 뺀 정규화 문서로 잰다. 안쪽·뒤쪽 공백으로 20480 바이트를 넘겨도 저장된다
+			var spaced = "{" + new string(' ', 500) + limit[1..] + new string(' ', 200);
+			client.PutBucketPolicy(bucketName, spaced);
+			AssertSamePolicy(limit, client.GetBucketPolicy(bucketName).Policy);
+
+			// 첫 바이트가 '{' 가 아니면 크기와 상관없이 거부된다
+			AssertMalformedPolicy(client, bucketName, " " + PolicyOfLength(bucketName, 400));
+			AssertSamePolicy(limit, client.GetBucketPolicy(bucketName).Policy);
+		}
+		#endregion
 	}
 }

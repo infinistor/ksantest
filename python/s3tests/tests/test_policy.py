@@ -3658,3 +3658,154 @@ class TestPolicy(S3TestBase):
         assert unexpected == []
 
     # endregion
+
+    # region API 동작·경계값 (AWS 실측 기준)
+
+    POLICY_SIZE_LIMIT = 20480
+    """정책 문서 크기 상한(바이트)"""
+
+    def _policy_of_referer(self, bucket_name: str, referer: str) -> str:
+        # Java Gson 과 같이 공백 없이 직렬화한다. AWS 는 공백을 뺀 정규화 문서로 크기를 잰다
+        statement = self._deny_statement(bucket_name, Condition={"StringEquals": {"aws:Referer": referer}})
+        return json.dumps({"Version": "2012-10-17", "Statement": [statement]}, separators=(",", ":"))
+
+    def _policy_of_length(self, bucket_name: str, length: int) -> str:
+        """aws:Referer 조건 값 길이를 조절해 정확히 length 바이트인 정책 문서를 만든다"""
+        base = len(self._policy_of_referer(bucket_name, "").encode("utf-8"))
+        policy = self._policy_of_referer(bucket_name, "x" * (length - base))
+        assert len(policy.encode("utf-8")) == length
+        return policy
+
+    @staticmethod
+    def _stored_policy(client, bucket_name: str):
+        return json.loads(client.get_bucket_policy(Bucket=bucket_name)["Policy"])
+
+    @pytest.mark.tag("Overwrite")
+    def test_bucket_policy_overwrite(self):
+        key = "testBucketPolicyOverwrite"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 108)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*")),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        first_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "첫 정책 GetObject", True, lambda: first_client.get_object(Bucket=bucket_name, Key=key)
+        )
+
+        # 다시 넣으면 문장을 더하는 것이 아니라 정책 전체가 바뀐다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:PutObject", utils.make_arn_resource(f"{bucket_name}/*")),
+        )
+        self._wait_policy_propagation()
+
+        stored = self._stored_policy(client, bucket_name)["Statement"]
+        assert len(stored) == 1
+        assert stored[0]["Action"] == "s3:PutObject"
+
+        second_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "두 번째 정책 PutObject",
+            True,
+            lambda: second_client.put_object(Bucket=bucket_name, Key="new", Body=b"x"),
+        )
+        self._check_access(
+            unexpected, "두 번째 정책 GetObject", False, lambda: second_client.get_object(Bucket=bucket_name, Key=key)
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("ContentMD5")
+    def test_bucket_policy_content_md5(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 109)
+        policy = self._policy_document(self._deny_statement(bucket_name))
+
+        # botocore 가 Content-MD5 를 바꾸거나 빼지 않았는지 보낸 값을 기록해 확인한다
+        sent = []
+        client.meta.events.register(
+            "before-send.s3.PutBucketPolicy", lambda request, **kwargs: sent.append(request.headers.get("Content-MD5"))
+        )
+
+        def _put(md5: str):
+            return lambda: client.put_bucket_policy(Bucket=bucket_name, Policy=policy, ContentMD5=md5)
+
+        # 본문과 다른 MD5
+        other = utils.get_md5("other")
+        self.assert_client_error(_put(other), 400, md.BAD_DIGEST)
+        # MD5 형식이 아닌 값
+        self.assert_client_error(_put("YWJj"), 400, md.INVALID_DIGEST)
+        self.assert_client_error(lambda: client.get_bucket_policy(Bucket=bucket_name), 404, md.NO_SUCH_BUCKET_POLICY)
+
+        # 맞는 MD5 면 저장된다
+        correct = utils.get_md5(policy)
+        _put(correct)()
+        assert self._stored_policy(client, bucket_name) == json.loads(policy)
+        # botocore 는 BadDigest 를 재시도해 같은 값을 한 번 더 보낼 수 있으므로 연속 중복은 하나로 본다
+        values = [v.decode() if isinstance(v, bytes) else v for v in sent]
+        assert [v for i, v in enumerate(values) if i == 0 or v != values[i - 1]] == [other, "YWJj", correct]
+
+    @pytest.mark.tag("Header")
+    def test_bucket_policy_confirm_remove_self(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 110)
+
+        # x-amz-confirm-remove-self-bucket-access 를 붙여도 버킷 소유자는 정책을 넣고 바꿀 수 있다
+        for confirm in [True, False]:
+            policy = self._policy_document(self._deny_statement(bucket_name, Sid=f"confirm-{str(confirm).lower()}"))
+            client.put_bucket_policy(Bucket=bucket_name, Policy=policy, ConfirmRemoveSelfBucketAccess=confirm)
+            assert self._stored_policy(client, bucket_name) == json.loads(policy)
+        client.delete_bucket_policy(Bucket=bucket_name)
+
+    @pytest.mark.tag("Bucket")
+    def test_bucket_policy_recreate_bucket(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 111)
+        self._put_policy(client, bucket_name, self._deny_statement(bucket_name))
+        client.delete_bucket(Bucket=bucket_name)
+
+        # 같은 이름으로 다시 만든 버킷에는 정책이 없다. AWS 는 지운 직후 잠시 409 를 줄 수 있다
+        # 다시 만든 버킷은 이미 정리 목록에 있는 이름이라 테스트 뒤에 지워진다
+        attempt = 0
+        while True:
+            try:
+                self._do_create_bucket(client, bucket_name)
+                break
+            except ClientError as e:
+                if e.response["ResponseMetadata"]["HTTPStatusCode"] != 409 or attempt >= 30:
+                    raise
+                attempt += 1
+                time.sleep(ACCESS_RETRY_DELAY_SECONDS)
+        self.assert_client_error(lambda: client.get_bucket_policy(Bucket=bucket_name), 404, md.NO_SUCH_BUCKET_POLICY)
+
+    @pytest.mark.tag("Max")
+    def test_bucket_policy_size_boundary(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 112)
+
+        # 20480 바이트까지 저장된다
+        limit = self._policy_of_length(bucket_name, self.POLICY_SIZE_LIMIT)
+        client.put_bucket_policy(Bucket=bucket_name, Policy=limit)
+        assert self._stored_policy(client, bucket_name) == json.loads(limit)
+
+        # 1 바이트 넘으면 거부된다
+        self._assert_malformed_policy(client, bucket_name, self._policy_of_length(bucket_name, self.POLICY_SIZE_LIMIT + 1))
+
+        # 크기는 공백을 뺀 정규화 문서로 잰다. 안쪽·뒤쪽 공백으로 20480 바이트를 넘겨도 저장된다
+        spaced = "{" + " " * 500 + limit[1:] + " " * 200
+        client.put_bucket_policy(Bucket=bucket_name, Policy=spaced)
+        assert self._stored_policy(client, bucket_name) == json.loads(limit)
+
+        # 첫 바이트가 '{' 가 아니면 크기와 상관없이 거부된다
+        self._assert_malformed_policy(client, bucket_name, " " + self._policy_of_length(bucket_name, 400))
+        assert self._stored_policy(client, bucket_name) == json.loads(limit)
+
+    # endregion

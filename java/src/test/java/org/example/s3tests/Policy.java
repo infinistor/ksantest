@@ -1123,4 +1123,54 @@ class Policy {
 		test.testBucketPolicyDenyAnonymousPublicAcl();
 		testV2.testBucketPolicyDenyAnonymousPublicAcl();
 	}
+
+	/**
+	 * 정책을 다시 넣으면 전체가 바뀌는지 확인
+	 */
+	@Test
+	@Tag("Overwrite")
+	void testBucketPolicyOverwrite() {
+		test.testBucketPolicyOverwrite();
+		testV2.testBucketPolicyOverwrite();
+	}
+
+	/**
+	 * 정책 업로드의 Content-MD5 검사 확인
+	 */
+	@Test
+	@Tag("ContentMD5")
+	void testBucketPolicyContentMd5() {
+		test.testBucketPolicyContentMd5();
+		testV2.testBucketPolicyContentMd5();
+	}
+
+	/**
+	 * x-amz-confirm-remove-self-bucket-access 헤더를 붙여도 정책을 넣을 수 있는지 확인
+	 */
+	@Test
+	@Tag("Header")
+	void testBucketPolicyConfirmRemoveSelf() {
+		test.testBucketPolicyConfirmRemoveSelf();
+		testV2.testBucketPolicyConfirmRemoveSelf();
+	}
+
+	/**
+	 * 버킷을 지우고 다시 만들면 정책이 없는지 확인
+	 */
+	@Test
+	@Tag("Bucket")
+	void testBucketPolicyRecreateBucket() {
+		test.testBucketPolicyRecreateBucket();
+		testV2.testBucketPolicyRecreateBucket();
+	}
+
+	/**
+	 * 정책 크기 20KB 경계(공백 제외)와 첫 바이트 검사 확인
+	 */
+	@Test
+	@Tag("Max")
+	void testBucketPolicySizeBoundary() {
+		test.testBucketPolicySizeBoundary();
+		testV2.testBucketPolicySizeBoundary();
+	}
 }
