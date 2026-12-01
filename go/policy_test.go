@@ -2211,17 +2211,39 @@ func policyErrorLabel(err error) (int, string, string) {
 	return responseErr.HTTPStatusCode(), apiErr.ErrorCode(), fmt.Sprintf("%d %s", responseErr.HTTPStatusCode(), apiErr.ErrorCode())
 }
 
-// allowed 면 err 가 없어야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다
-func checkAccess(unexpected *[]string, label string, allowed bool, err error) {
-	if err == nil {
-		if !allowed {
-			*unexpected = append(*unexpected, label+" => 200")
+// 허용을 기대한 요청이 403 AccessDenied 이면 다시 보내는 횟수와 간격(AWS 는 넣은 정책이 늦게 반영될 수 있다)
+const (
+	accessRetryCount = 5
+	accessRetryDelay = 2 * time.Second
+)
+
+// 정책이 반영되기 전에 거부된 연결은 AWS 가 한동안 거부 판정을 유지해 재시도로 풀리지 않으므로 먼저 기다린다
+func waitPolicyPropagation(s *suite) {
+	if s.cfg.Endpoint() == "" {
+		time.Sleep(5 * time.Second)
+	}
+}
+
+// allowed 면 call 이 오류 없이 끝나야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다
+func checkAccess(unexpected *[]string, label string, allowed bool, call func() error) {
+	for attempt := 0; ; attempt++ {
+		err := call()
+		if err == nil {
+			if !allowed {
+				*unexpected = append(*unexpected, label+" => 200")
+			}
+			return
+		}
+		status, code, text := policyErrorLabel(err)
+		denied := status == 403 && code == "AccessDenied"
+		if allowed && denied && attempt < accessRetryCount {
+			time.Sleep(accessRetryDelay)
+			continue
+		}
+		if allowed || !denied {
+			*unexpected = append(*unexpected, label+" => "+text)
 		}
 		return
-	}
-	status, code, text := policyErrorLabel(err)
-	if allowed || status != 403 || code != "AccessDenied" {
-		*unexpected = append(*unexpected, label+" => "+text)
 	}
 }
 
@@ -2248,13 +2270,17 @@ func checkListPrefix(unexpected *[]string, s *suite, bucket, label string, prefi
 	if prefix != nil {
 		shown = *prefix
 	}
-	checkAccess(unexpected, label+" prefix="+shown, allowed, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: prefix}))
+	checkAccess(unexpected, label+" prefix="+shown, allowed, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: prefix})
+	})
 }
 
 // 서브 사용자가 max-keys 로 목록을 볼 수 있는지 확인한다
 func checkListMaxKeys(unexpected *[]string, s *suite, bucket, label string, maxKeys int32, allowed bool) {
 	alt := s3Client(s.cfg, s.cfg.Alt)
-	checkAccess(unexpected, fmt.Sprintf("%s max-keys=%d", label, maxKeys), allowed, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(maxKeys)}))
+	checkAccess(unexpected, fmt.Sprintf("%s max-keys=%d", label, maxKeys), allowed, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(maxKeys)})
+	})
 }
 
 // 문자열 조건 연산자의 대소문자 구분, 부정 연산자, 와일드카드
@@ -2353,12 +2379,13 @@ func TestBucketPolicyDateCondition(t *testing.T) {
 		// 날짜가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
 		{policyConditionOf("DateLessThan", "aws:CurrentTime", "not-a-date"), false},
 	}
+	alt := s3Client(s.cfg, s.cfg.Alt)
 	for _, c := range cases {
 		bucket := s.bucket(t, 76)
 		put(t, s, bucket, key, "content", nil)
 		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Condition": c.condition}))
 		conditionJSON, _ := json.Marshal(c.condition)
-		checkAccess(&unexpected, string(conditionJSON), c.allowed, getObjectErr(s3Client(s.cfg, s.cfg.Alt), bucket, key, ""))
+		checkAccess(&unexpected, string(conditionJSON), c.allowed, func() error { return getObjectErr(alt, bucket, key, "") })
 	}
 	assertNoUnexpected(t, unexpected)
 }
@@ -2376,9 +2403,10 @@ func TestBucketPolicyIfExists(t *testing.T) {
 	checkListPrefix(&unexpected, s, bucket, "StringEqualsIfExists", aws.String("public/"), true)
 	checkListPrefix(&unexpected, s, bucket, "StringEqualsIfExists", aws.String("private/"), false)
 
+	alt := s3Client(s.cfg, s.cfg.Alt)
 	numeric := createListBucketWith(t, s, 77, policyConditionOf("NumericLessThanEqualsIfExists", "s3:max-keys", "10"))
 	checkAccess(&unexpected, "NumericLessThanEqualsIfExists no max-keys", true,
-		listV2Err(s3Client(s.cfg, s.cfg.Alt), &s3.ListObjectsV2Input{Bucket: aws.String(numeric)}))
+		func() error { return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(numeric)}) })
 	checkListMaxKeys(&unexpected, s, numeric, "NumericLessThanEqualsIfExists", 10, true)
 	checkListMaxKeys(&unexpected, s, numeric, "NumericLessThanEqualsIfExists", 11, false)
 	assertNoUnexpected(t, unexpected)
@@ -2402,11 +2430,11 @@ func TestBucketPolicyForAnyValue(t *testing.T) {
 		return func(input *s3.PutObjectInput) { input.Tagging = aws.String(tagging) }
 	}
 	var unexpected []string
-	checkAccess(&unexpected, "project", true, putObjectErr(alt, bucket, "one", "x", withTagging("project=a")))
-	checkAccess(&unexpected, "project&owner", true, putObjectErr(alt, bucket, "two", "x", withTagging("project=a&owner=b")))
-	checkAccess(&unexpected, "owner", false, putObjectErr(alt, bucket, "other", "x", withTagging("owner=b")))
+	checkAccess(&unexpected, "project", true, func() error { return putObjectErr(alt, bucket, "one", "x", withTagging("project=a")) })
+	checkAccess(&unexpected, "project&owner", true, func() error { return putObjectErr(alt, bucket, "two", "x", withTagging("project=a&owner=b")) })
+	checkAccess(&unexpected, "owner", false, func() error { return putObjectErr(alt, bucket, "other", "x", withTagging("owner=b")) })
 	// 태그가 없으면 ForAnyValue 는 거짓이다
-	checkAccess(&unexpected, "no tag", false, putObjectErr(alt, bucket, "no-tag", "x", nil))
+	checkAccess(&unexpected, "no tag", false, func() error { return putObjectErr(alt, bucket, "no-tag", "x", nil) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2427,9 +2455,15 @@ func TestBucketPolicyConditionValuesOr(t *testing.T) {
 	condition := map[string]any{"StringEquals": map[string]any{"s3:prefix": "a/", "s3:delimiter": "/"}}
 	both := createListBucketWith(t, s, 79, condition)
 	alt := s3Client(s.cfg, s.cfg.Alt)
-	checkAccess(&unexpected, "prefix&delimiter", true, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/"), Delimiter: aws.String("/")}))
-	checkAccess(&unexpected, "prefix only", false, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/")}))
-	checkAccess(&unexpected, "delimiter only", false, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Delimiter: aws.String("/")}))
+	checkAccess(&unexpected, "prefix&delimiter", true, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/"), Delimiter: aws.String("/")})
+	})
+	checkAccess(&unexpected, "prefix only", false, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/")})
+	})
+	checkAccess(&unexpected, "delimiter only", false, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Delimiter: aws.String("/")})
+	})
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2591,7 +2625,12 @@ func createObjectBucketWith(t *testing.T, s *suite, testID int, key string, acti
 	t.Helper()
 	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, testID)
 	put(t, s, bucket, key, "content", nil)
-	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", action, bucketARN(bucket)+"/*", map[string]any{"Condition": condition}))
+	// condition 이 nil 이면 Condition 을 넣지 않는다(nil map 은 any 로 넘기면 nil 이 아니다)
+	var overrides map[string]any
+	if condition != nil {
+		overrides = map[string]any{"Condition": condition}
+	}
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", action, bucketARN(bucket)+"/*", overrides))
 	return bucket
 }
 
@@ -2649,9 +2688,9 @@ func TestBucketPolicyReferer(t *testing.T) {
 	alt := s3Client(s.cfg, s.cfg.Alt)
 	for _, referer := range []string{"https://www.example.com/", "https://www.example.com/page.html", "https://example.com/", "http://www.example.com/"} {
 		checkAccess(&unexpected, "Referer="+referer, strings.HasPrefix(referer, "https://www.example.com/"),
-			getObjectWithErr(alt, bucket, key, withRequestHeader("Referer", referer)))
+			func() error { return getObjectWithErr(alt, bucket, key, withRequestHeader("Referer", referer)) })
 	}
-	checkAccess(&unexpected, "Referer 없음", false, getObjectWithErr(alt, bucket, key))
+	checkAccess(&unexpected, "Referer 없음", false, func() error { return getObjectWithErr(alt, bucket, key) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2665,9 +2704,13 @@ func TestBucketPolicyUserAgent(t *testing.T) {
 	bucket := createObjectBucketWith(t, s, 83, key, "s3:GetObject", policyConditionOf("StringLike", "aws:UserAgent", "*policy-test-agent*"))
 	var unexpected []string
 	alt := s3Client(s.cfg, s.cfg.Alt)
-	checkAccess(&unexpected, "UserAgent=policy-test-agent/1.0", true, getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "policy-test-agent/1.0")))
-	checkAccess(&unexpected, "UserAgent=other-agent/1.0", false, getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "other-agent/1.0")))
-	checkAccess(&unexpected, "UserAgent 기본값", false, getObjectWithErr(alt, bucket, key))
+	checkAccess(&unexpected, "UserAgent=policy-test-agent/1.0", true, func() error {
+		return getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "policy-test-agent/1.0"))
+	})
+	checkAccess(&unexpected, "UserAgent=other-agent/1.0", false, func() error {
+		return getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "other-agent/1.0"))
+	})
+	checkAccess(&unexpected, "UserAgent 기본값", false, func() error { return getObjectWithErr(alt, bucket, key) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2680,22 +2723,23 @@ func TestBucketPolicyAuthType(t *testing.T) {
 	key := "TestBucketPolicyAuthType"
 	var unexpected []string
 	now := time.Now()
+	alt := s3Client(s.cfg, s.cfg.Alt)
 
 	query := createObjectBucketWith(t, s, 84, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:authType", "REST-QUERY-STRING"))
 	status, body := presignedGet(t, s, s.cfg.Alt, query, key, now)
 	checkResult(&unexpected, "REST-QUERY-STRING presigned", true, 200, status, body)
-	checkAccess(&unexpected, "REST-QUERY-STRING header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), query, key))
+	checkAccess(&unexpected, "REST-QUERY-STRING header", false, func() error { return getObjectWithErr(alt, query, key) })
 
 	header := createObjectBucketWith(t, s, 84, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:authType", "REST-HEADER"))
 	status, body = presignedGet(t, s, s.cfg.Alt, header, key, now)
 	checkResult(&unexpected, "REST-HEADER presigned", false, 200, status, body)
-	checkAccess(&unexpected, "REST-HEADER header", true, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), header, key))
+	checkAccess(&unexpected, "REST-HEADER header", true, func() error { return getObjectWithErr(alt, header, key) })
 
 	// 브라우저 POST 업로드는 POST 다
 	post := createObjectBucketWith(t, s, 84, key, "s3:PutObject", policyConditionOf("StringEquals", "s3:authType", "POST"))
 	result := postAs(t, s, s.cfg.Alt, post, "post")
 	checkResult(&unexpected, "POST post", true, 204, result.status, result.body)
-	checkAccess(&unexpected, "POST header", false, putObjectErr(s3Client(s.cfg, s.cfg.Alt), post, "header", "x", nil))
+	checkAccess(&unexpected, "POST header", false, func() error { return putObjectErr(alt, post, "header", "x", nil) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2707,15 +2751,16 @@ func TestBucketPolicySignatureVersion(t *testing.T) {
 	requireAltUser(t, s)
 	key := "TestBucketPolicySignatureVersion"
 	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
 
 	v4Bucket := createObjectBucketWith(t, s, 85, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:signatureversion", "AWS4-HMAC-SHA256"))
-	checkAccess(&unexpected, "AWS4-HMAC-SHA256 header", true, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), v4Bucket, key))
+	checkAccess(&unexpected, "AWS4-HMAC-SHA256 header", true, func() error { return getObjectWithErr(alt, v4Bucket, key) })
 	status, body := presignedGet(t, s, s.cfg.Alt, v4Bucket, key, time.Now())
 	checkResult(&unexpected, "AWS4-HMAC-SHA256 presigned", true, 200, status, body)
 
 	// SigV2 만 허용하면 SigV4 요청은 거부된다
 	v2Bucket := createObjectBucketWith(t, s, 85, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:signatureversion", "AWS"))
-	checkAccess(&unexpected, "AWS header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), v2Bucket, key))
+	checkAccess(&unexpected, "AWS header", false, func() error { return getObjectWithErr(alt, v2Bucket, key) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2736,7 +2781,8 @@ func TestBucketPolicySignatureAge(t *testing.T) {
 	status, body = presignedGet(t, s, s.cfg.Alt, bucket, key, now.Add(-20*time.Minute))
 	checkResult(&unexpected, "presigned 20분 전", false, 200, status, body)
 	// 헤더 서명 요청에는 s3:signatureAge 키가 없어 조건이 맞지 않는다
-	checkAccess(&unexpected, "header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), bucket, key))
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "header", false, func() error { return getObjectWithErr(alt, bucket, key) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2782,16 +2828,18 @@ func TestBucketPolicyTlsVersion(t *testing.T) {
 
 	// TLS 1.2 이상만 허용하면 http 요청은 맞지 않는다
 	allow := createObjectBucketWith(t, s, 88, key, "s3:GetObject", policyConditionOf("NumericGreaterThanEquals", "s3:TlsVersion", "1.2"))
-	checkAccess(&unexpected, "Allow >= 1.2 https", true, getObjectWithErr(altHTTPS, allow, key))
-	checkAccess(&unexpected, "Allow >= 1.2 http", false, getObjectWithErr(altHTTP, allow, key))
+	checkAccess(&unexpected, "Allow >= 1.2 https", true, func() error { return getObjectWithErr(altHTTPS, allow, key) })
+	checkAccess(&unexpected, "Allow >= 1.2 http", false, func() error { return getObjectWithErr(altHTTP, allow, key) })
 
 	// TLS 1.2 미만을 거부하면 https(1.2 이상)는 되고, http 는 1.2 미만으로 보아 막힌다
 	deny := s.bucket(t, 88)
 	put(t, s, deny, key, "content", nil)
 	putPolicyStatements(t, s, deny, effectStatement(s, "Deny", "s3:GetObject", bucketARN(deny)+"/*",
 		map[string]any{"Principal": "*", "Condition": policyConditionOf("NumericLessThan", "s3:TlsVersion", "1.2")}))
-	checkAccess(&unexpected, "Deny < 1.2 https", true, getObjectWithErr(policyHTTPSClient(s), deny, key))
-	checkAccess(&unexpected, "Deny < 1.2 http", false, getObjectWithErr(policyUserClient(s, s.cfg.Main, false), deny, key))
+	mainHTTPS := policyHTTPSClient(s)
+	mainHTTP := policyUserClient(s, s.cfg.Main, false)
+	checkAccess(&unexpected, "Deny < 1.2 https", true, func() error { return getObjectWithErr(mainHTTPS, deny, key) })
+	checkAccess(&unexpected, "Deny < 1.2 http", false, func() error { return getObjectWithErr(mainHTTP, deny, key) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2807,9 +2855,11 @@ func TestBucketPolicyRequestObjectTag(t *testing.T) {
 	alt := s3Client(s.cfg, s.cfg.Alt)
 	for _, tagging := range []string{"project=a", "project=a&team=x", "project=b", "team=a"} {
 		checkAccess(&unexpected, "PutObject "+tagging, strings.HasPrefix(tagging, "project=a"),
-			putObjectErr(alt, bucket, tagging, "x", func(input *s3.PutObjectInput) { input.Tagging = aws.String(tagging) }))
+			func() error {
+				return putObjectErr(alt, bucket, tagging, "x", func(input *s3.PutObjectInput) { input.Tagging = aws.String(tagging) })
+			})
 	}
-	checkAccess(&unexpected, "PutObject 태그 없음", false, putObjectErr(alt, bucket, "no-tag", "x", nil))
+	checkAccess(&unexpected, "PutObject 태그 없음", false, func() error { return putObjectErr(alt, bucket, "no-tag", "x", nil) })
 	putTagging := func(value string) error {
 		_, err := alt.PutObjectTagging(context.Background(), &s3.PutObjectTaggingInput{
 			Bucket: aws.String(bucket), Key: aws.String("existing"),
@@ -2817,8 +2867,8 @@ func TestBucketPolicyRequestObjectTag(t *testing.T) {
 		})
 		return err
 	}
-	checkAccess(&unexpected, "PutObjectTagging project=a", true, putTagging("a"))
-	checkAccess(&unexpected, "PutObjectTagging project=b", false, putTagging("b"))
+	checkAccess(&unexpected, "PutObjectTagging project=a", true, func() error { return putTagging("a") })
+	checkAccess(&unexpected, "PutObjectTagging project=b", false, func() error { return putTagging("b") })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2834,9 +2884,13 @@ func TestBucketPolicyStorageClass(t *testing.T) {
 	withStorageClass := func(class types.StorageClass) func(*s3.PutObjectInput) {
 		return func(input *s3.PutObjectInput) { input.StorageClass = class }
 	}
-	checkAccess(&unexpected, "STANDARD", true, putObjectErr(alt, bucket, "standard", "x", withStorageClass(types.StorageClassStandard)))
-	checkAccess(&unexpected, "STANDARD_IA", false, putObjectErr(alt, bucket, "ia", "x", withStorageClass(types.StorageClassStandardIa)))
-	checkAccess(&unexpected, "헤더 없음", false, putObjectErr(alt, bucket, "none", "x", nil))
+	checkAccess(&unexpected, "STANDARD", true, func() error {
+		return putObjectErr(alt, bucket, "standard", "x", withStorageClass(types.StorageClassStandard))
+	})
+	checkAccess(&unexpected, "STANDARD_IA", false, func() error {
+		return putObjectErr(alt, bucket, "ia", "x", withStorageClass(types.StorageClassStandardIa))
+	})
+	checkAccess(&unexpected, "헤더 없음", false, func() error { return putObjectErr(alt, bucket, "none", "x", nil) })
 	assertNoUnexpected(t, unexpected)
 }
 
@@ -2861,19 +2915,487 @@ func TestBucketPolicyExistingTagOtherActions(t *testing.T) {
 	alt := s3Client(s.cfg, s.cfg.Alt)
 	for _, key := range []string{"public", "private"} {
 		allowed := key == "public"
-		_, err := alt.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-		checkAccess(&unexpected, "GetObjectAcl "+key, allowed, err)
-		_, err = alt.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key)})
-		checkAccess(&unexpected, "GetObjectTagging "+key, allowed, err)
+		checkAccess(&unexpected, "GetObjectAcl "+key, allowed, func() error {
+			_, err := alt.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			return err
+		})
+		checkAccess(&unexpected, "GetObjectTagging "+key, allowed, func() error {
+			_, err := alt.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			return err
+		})
 	}
-	_, err := alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("private")})
-	checkAccess(&unexpected, "DeleteObjectTagging private", false, err)
-	_, err = alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("public")})
-	checkAccess(&unexpected, "DeleteObjectTagging public", true, err)
+	checkAccess(&unexpected, "DeleteObjectTagging private", false, func() error {
+		_, err := alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("private")})
+		return err
+	})
+	checkAccess(&unexpected, "DeleteObjectTagging public", true, func() error {
+		_, err := alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("public")})
+		return err
+	})
 	assertNoUnexpected(t, unexpected)
 	assertEmptyObjectTagging(t, s.client, bucket, "public")
 
 	// DeleteObject 에는 기존 태그 조건을 쓸 수 없다
 	assertMalformedPolicy(t, s, bucket, policyDocumentVersion("2012-10-17",
 		effectStatement(s, "Allow", "s3:DeleteObject", bucketARN(bucket)+"/*", map[string]any{"Condition": condition})))
+}
+
+// 액션 매핑 (AWS 실측 기준)
+
+// 서명 없이 POST 폼으로 key 를 올린다
+func postAnonymous(t *testing.T, s *suite, bucket, key string) postResult {
+	t.Helper()
+	return sendPostFields(t, postBucketURL(s, bucket), postFields{{"key", key}}, key, "text/plain", []byte("x"))
+}
+
+// ACL 이 grantee 하나의 FULL_CONTROL 인지 확인한다
+func assertSingleFullControl(t *testing.T, grants []types.Grant, granteeID string) {
+	t.Helper()
+	if len(grants) == 1 && grants[0].Grantee != nil && aws.ToString(grants[0].Grantee.ID) == granteeID && grants[0].Permission == types.PermissionFullControl {
+		return
+	}
+	var shown []string
+	for _, grant := range grants {
+		id := ""
+		if grant.Grantee != nil {
+			id = aws.ToString(grant.Grantee.ID)
+		}
+		shown = append(shown, id+":"+string(grant.Permission))
+	}
+	t.Fatalf("grants = %v, want [%s:FULL_CONTROL]", shown, granteeID)
+}
+
+// 버전을 지정한 태그·ACL 요청은 s3:GetObjectVersionTagging, s3:PutObjectVersionTagging, s3:GetObjectVersionAcl 로 판정한다
+func TestBucketPolicyVersionTaggingActions(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "TestBucketPolicyVersionTaggingActions"
+	var unexpected []string
+	// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+	// 버킷마다 버전이 둘인 오브젝트를 넣고 예전 버전 ID 를 모은다
+	var buckets []string
+	var versionIDs []*string
+	for _, actions := range [][]string{
+		{"s3:GetObjectTagging", "s3:PutObjectTagging", "s3:GetObjectAcl"},
+		{"s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:GetObjectVersionAcl"},
+	} {
+		bucket := s.bucket(t, 92)
+		enableVersioning(t, s, bucket)
+		first, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("1"), Tagging: aws.String("a=1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := putObjectErr(s.client, bucket, key, "2", func(input *s3.PutObjectInput) { input.Tagging = aws.String("a=2") }); err != nil {
+			t.Fatal(err)
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", actions, bucketARN(bucket)+"/*", nil))
+		buckets = append(buckets, bucket)
+		versionIDs = append(versionIDs, first.VersionId)
+	}
+	getTagging := func(client *s3.Client, bucket string, version *string) error {
+		_, err := client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: version})
+		return err
+	}
+	putTagging := func(client *s3.Client, bucket string, version *string) error {
+		_, err := client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: version,
+			Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("a"), Value: aws.String("x")}}}})
+		return err
+	}
+	getACL := func(client *s3.Client, bucket string, version *string) error {
+		_, err := client.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: version})
+		return err
+	}
+
+	waitPolicyPropagation(s)
+	// 버전을 지정하지 않은 태그 액션만 허용하면 버전 지정 요청은 거부된다
+	plain, plainVersion := buckets[0], versionIDs[0]
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "GetObjectTagging", true, func() error { return getTagging(alt, plain, nil) })
+	checkAccess(&unexpected, "GetObjectAcl", true, func() error { return getACL(alt, plain, nil) })
+	checkAccess(&unexpected, "GetObjectTagging version", false, func() error { return getTagging(alt, plain, plainVersion) })
+	checkAccess(&unexpected, "PutObjectTagging version", false, func() error { return putTagging(alt, plain, plainVersion) })
+	checkAccess(&unexpected, "GetObjectAcl version", false, func() error { return getACL(alt, plain, plainVersion) })
+
+	// 버전 액션만 허용하면 반대가 된다. AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 새 클라이언트로 본다
+	version, versionID := buckets[1], versionIDs[1]
+	versionClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "GetObjectVersionTagging", true, func() error { return getTagging(versionClient, version, versionID) })
+	checkAccess(&unexpected, "PutObjectVersionTagging", true, func() error { return putTagging(versionClient, version, versionID) })
+	checkAccess(&unexpected, "GetObjectVersionAcl", true, func() error { return getACL(versionClient, version, versionID) })
+	checkAccess(&unexpected, "GetObjectTagging (버전 액션만)", false, func() error { return getTagging(versionClient, version, nil) })
+	checkAccess(&unexpected, "GetObjectAcl (버전 액션만)", false, func() error { return getACL(versionClient, version, nil) })
+	assertNoUnexpected(t, unexpected)
+
+	versionTags, err := s.client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(version), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(versionTags.TagSet) != 1 || aws.ToString(versionTags.TagSet[0].Value) != "x" {
+		t.Fatalf("version TagSet = %v, want [a=x]", versionTags.TagSet)
+	}
+	latestTags, err := s.client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(version), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latestTags.TagSet) != 1 || aws.ToString(latestTags.TagSet[0].Value) != "2" {
+		t.Fatalf("latest TagSet = %v, want [a=2]", latestTags.TagSet)
+	}
+}
+
+// 오브젝트 ACL 액션. PutObject 만 있어도 ACL 헤더를 붙인 업로드는 되고, canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어진다
+func TestBucketPolicyObjectAclActions(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "TestBucketPolicyObjectAclActions"
+	var unexpected []string
+	// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+	var buckets []string
+	for _, actions := range [][]string{{"s3:PutObject"}, {"s3:GetObjectAcl", "s3:PutObjectAcl"}} {
+		bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerPreferred, 93)
+		put(t, s, bucket, key, "content", nil)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", actions, bucketARN(bucket)+"/*", nil))
+		buckets = append(buckets, bucket)
+	}
+	putACL := func(client *s3.Client, bucket string) error {
+		_, err := client.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key), ACL: types.ObjectCannedACLPrivate})
+		return err
+	}
+	getACL := func(client *s3.Client, bucket string) error {
+		_, err := client.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		return err
+	}
+
+	waitPolicyPropagation(s)
+	// PutObject 만 있어도 bucket-owner-full-control ACL 헤더를 붙인 업로드는 되고, ACL 액션은 거부된다
+	putBucket := buckets[0]
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "PutObject", true, func() error { return putObjectErr(alt, putBucket, "plain", "x", nil) })
+	checkAccess(&unexpected, "PutObject x-amz-acl", true, func() error {
+		return putObjectErr(alt, putBucket, "acl", "x", func(input *s3.PutObjectInput) {
+			input.ACL = types.ObjectCannedACLBucketOwnerFullControl
+		})
+	})
+	checkAccess(&unexpected, "PutObjectAcl", false, func() error { return putACL(alt, putBucket) })
+	checkAccess(&unexpected, "GetObjectAcl", false, func() error { return getACL(alt, putBucket) })
+
+	// ACL 액션만 허용. 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+	aclBucket := buckets[1]
+	aclClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "GetObject (ACL 액션만)", false, func() error { return getObjectErr(aclClient, aclBucket, key, "") })
+	checkAccess(&unexpected, "GetObjectAcl (ACL 액션만)", true, func() error { return getACL(aclClient, aclBucket) })
+	checkAccess(&unexpected, "PutObjectAcl (ACL 액션만)", true, func() error { return putACL(aclClient, aclBucket) })
+	assertNoUnexpected(t, unexpected)
+
+	// canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어지므로, 이제 ACL 로 읽을 수 있다
+	acl, err := s.client.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(aclBucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleFullControl(t, acl.Grants, s.cfg.Alt.ID)
+	assertClientObjectBody(t, s3Client(s.cfg, s.cfg.Alt), aclBucket, key, "content")
+}
+
+// UploadPartCopy 는 원본의 GetObject 와 대상의 PutObject 가 모두 있어야 한다
+func TestBucketPolicyUploadPartCopy(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "TestBucketPolicyUploadPartCopy"
+	source := s.bucket(t, 94)
+	noPolicySource := s.bucket(t, 94)
+	target := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 94)
+	for _, bucket := range []string{source, noPolicySource} {
+		put(t, s, bucket, key, "content", nil)
+	}
+	putPolicyStatements(t, s, source, effectStatement(s, "Allow", "s3:GetObject", bucketARN(source)+"/*", nil))
+	putPolicyStatements(t, s, target, effectStatement(s, "Allow", "s3:PutObject", bucketARN(target)+"/*", nil))
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	upload, err := alt.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(target), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 원본은 GetObject, 대상은 PutObject 가 있어야 한다
+	_, err = alt.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: aws.String(target), Key: aws.String(key), CopySource: copySource(noPolicySource, key, ""), UploadId: upload.UploadId, PartNumber: aws.Int32(1)})
+	assertPolicyDenied(t, err)
+	copied, err := alt.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: aws.String(target), Key: aws.String(key), CopySource: copySource(source, key, ""), UploadId: upload.UploadId, PartNumber: aws.Int32(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alt.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(target), Key: aws.String(key), UploadId: upload.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: copied.CopyPartResult.ETag}}}}); err != nil {
+		t.Fatal(err)
+	}
+	assertObjectBody(t, s, target, key, "content")
+
+	// 원본에 GetObject 가 있어도 대상에 PutObject 가 없으면 거부된다
+	other, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(source), Key: aws.String("target")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = alt.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: aws.String(source), Key: aws.String("target"), CopySource: copySource(source, key, ""), UploadId: other.UploadId, PartNumber: aws.Int32(1)})
+	assertPolicyDenied(t, err)
+	if _, err := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(source), Key: aws.String("target"), UploadId: other.UploadId}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 다른 사용자가 시작한 업로드도 PutObject 로 파트 업로드와 완료를 할 수 있고, 중단은 s3:AbortMultipartUpload 가 필요하다
+func TestBucketPolicyCompleteMultipart(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+	// 업로드는 모두 소유자가 시작한다
+	putBucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 95)
+	upload, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(putBucket), Key: aws.String("owner")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putPolicyStatements(t, s, putBucket, effectStatement(s, "Allow", "s3:PutObject", bucketARN(putBucket)+"/*", nil))
+	abortBucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 95)
+	abort, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(abortBucket), Key: aws.String("abort")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putPolicyStatements(t, s, abortBucket, effectStatement(s, "Allow", "s3:AbortMultipartUpload", bucketARN(abortBucket)+"/*", nil))
+
+	waitPolicyPropagation(s)
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	// 다른 사용자가 시작한 업로드도 PutObject 로 파트 업로드와 완료를 할 수 있다
+	part, err := alt.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(putBucket), Key: aws.String("owner"), UploadId: upload.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("x")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 중단은 s3:AbortMultipartUpload 가 필요하다
+	checkAccess(&unexpected, "AbortMultipartUpload (PutObject 만)", false, func() error {
+		_, err := alt.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(putBucket), Key: aws.String("owner"), UploadId: upload.UploadId})
+		return err
+	})
+	checkAccess(&unexpected, "CompleteMultipartUpload", true, func() error {
+		_, err := alt.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(putBucket), Key: aws.String("owner"), UploadId: upload.UploadId,
+			MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: part.ETag}}}})
+		return err
+	})
+
+	// 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+	abortClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "UploadPart (Abort 만)", false, func() error {
+		_, err := abortClient.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(abortBucket), Key: aws.String("abort"), UploadId: abort.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("x")})
+		return err
+	})
+	checkAccess(&unexpected, "AbortMultipartUpload", true, func() error {
+		_, err := abortClient.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(abortBucket), Key: aws.String("abort"), UploadId: abort.UploadId})
+		return err
+	})
+	assertNoUnexpected(t, unexpected)
+	assertObjectBody(t, s, putBucket, "owner", "x")
+}
+
+// GetObjectAttributes 는 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다
+func TestBucketPolicyGetObjectAttributes(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyGetObjectAttributes"
+	var unexpected []string
+	// 허용 액션과 GetObjectAttributes 가 되는지
+	cases := []struct {
+		actions []string
+		allowed bool
+	}{
+		{[]string{"s3:GetObject"}, false},
+		{[]string{"s3:GetObjectAttributes"}, false},
+		{[]string{"s3:GetObject", "s3:GetObjectAttributes"}, true},
+	}
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	for _, c := range cases {
+		bucket := createObjectBucketWith(t, s, 96, key, c.actions, nil)
+		checkAccess(&unexpected, fmt.Sprintf("GetObjectAttributes %v", c.actions), c.allowed, func() error {
+			_, err := alt.GetObjectAttributes(context.Background(), &s3.GetObjectAttributesInput{Bucket: aws.String(bucket), Key: aws.String(key),
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag, types.ObjectAttributesObjectSize}})
+			return err
+		})
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+// 수명주기, 암호화, Object Lock 설정과 버킷 ACL 액션
+func TestBucketPolicyBucketConfigActionsMore(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerPreferred, 97)
+	actions := []string{
+		"s3:GetLifecycleConfiguration",
+		"s3:PutLifecycleConfiguration",
+		"s3:GetEncryptionConfiguration",
+		"s3:PutEncryptionConfiguration",
+		"s3:GetBucketObjectLockConfiguration",
+		"s3:PutBucketAcl",
+	}
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", actions, bucketARN(bucket), nil))
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	_, err := alt.GetBucketLifecycleConfiguration(ctx, &s3.GetBucketLifecycleConfigurationInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "NoSuchLifecycleConfiguration")
+	lifecycle := &types.BucketLifecycleConfiguration{Rules: []types.LifecycleRule{{
+		ID: aws.String("expire"), Status: types.ExpirationStatusEnabled,
+		Filter:     &types.LifecycleRuleFilter{Prefix: aws.String("tmp/")},
+		Expiration: &types.LifecycleExpiration{Days: aws.Int32(1)},
+	}}}
+	if _, err := alt.PutBucketLifecycleConfiguration(ctx, &s3.PutBucketLifecycleConfigurationInput{Bucket: aws.String(bucket), LifecycleConfiguration: lifecycle}); err != nil {
+		t.Fatal(err)
+	}
+	// 수명주기 삭제는 PutLifecycleConfiguration 으로 판정한다
+	if _, err := alt.DeleteBucketLifecycle(ctx, &s3.DeleteBucketLifecycleInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatal(err)
+	}
+
+	encryption := &types.ServerSideEncryptionConfiguration{Rules: []types.ServerSideEncryptionRule{{
+		ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{SSEAlgorithm: types.ServerSideEncryptionAes256},
+	}}}
+	if _, err := alt.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{Bucket: aws.String(bucket), ServerSideEncryptionConfiguration: encryption}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := alt.GetBucketEncryption(ctx, &s3.GetBucketEncryptionInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ServerSideEncryptionConfiguration == nil || len(got.ServerSideEncryptionConfiguration.Rules) == 0 ||
+		got.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault == nil ||
+		got.ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm != types.ServerSideEncryptionAes256 {
+		t.Fatalf("encryption = %#v, want AES256", got.ServerSideEncryptionConfiguration)
+	}
+	if _, err := alt.DeleteBucketEncryption(ctx, &s3.DeleteBucketEncryptionInput{Bucket: aws.String(bucket)}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = alt.GetObjectLockConfiguration(ctx, &s3.GetObjectLockConfigurationInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 404, "ObjectLockConfigurationNotFoundError")
+
+	// 허용하지 않은 액션
+	_, err = alt.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: aws.String(bucket)})
+	assertPolicyDenied(t, err)
+	_, err = alt.PutObjectLockConfiguration(ctx, &s3.PutObjectLockConfigurationInput{Bucket: aws.String(bucket),
+		ObjectLockConfiguration: &types.ObjectLockConfiguration{ObjectLockEnabled: types.ObjectLockEnabledEnabled}})
+	assertPolicyDenied(t, err)
+	_, err = alt.GetBucketWebsite(ctx, &s3.GetBucketWebsiteInput{Bucket: aws.String(bucket)})
+	assertPolicyDenied(t, err)
+
+	// canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어진다
+	if _, err := alt.PutBucketAcl(ctx, &s3.PutBucketAclInput{Bucket: aws.String(bucket), ACL: types.BucketCannedACLPrivate}); err != nil {
+		t.Fatal(err)
+	}
+	acl, err := s.client.GetBucketAcl(ctx, &s3.GetBucketAclInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSingleFullControl(t, acl.Grants, s.cfg.Alt.ID)
+}
+
+// 버킷 소유자가 아닌 사용자는 정책 권한을 받아도 정책을 다룰 수 없다(405 MethodNotAllowed)
+func TestBucketPolicyManagePolicyByOther(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := s.bucket(t, 98)
+	policy := policyDocumentVersion("2012-10-17", effectStatement(s, "Allow", []string{"s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"}, bucketARN(bucket), nil))
+	putPolicyDocument(t, s, bucket, policy)
+	stored, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	_, err = alt.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 405, "MethodNotAllowed")
+	_, err = alt.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policy)})
+	assertS3Error(t, err, 405, "MethodNotAllowed")
+	_, err = alt.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(bucket)})
+	assertS3Error(t, err, 405, "MethodNotAllowed")
+	after, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !equalJSONPolicy(aws.ToString(after.Policy), aws.ToString(stored.Policy)) {
+		t.Fatalf("policy = %s, want %s", aws.ToString(after.Policy), aws.ToString(stored.Policy))
+	}
+}
+
+// presigned URL 에도 서명한 사용자 기준으로 정책이 적용된다
+func TestBucketPolicyPresigned(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 99)
+	for _, key := range []string{"allow/a", "deny/a"} {
+		put(t, s, bucket, key, "content", nil)
+	}
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", nil),
+		effectStatement(s, "Deny", "s3:GetObject", bucketARN(bucket)+"/deny/*", map[string]any{"Principal": "*"}),
+	)
+
+	var unexpected []string
+	now := time.Now()
+	cases := []struct {
+		label   string
+		user    testconfig.User
+		key     string
+		allowed bool
+	}{
+		{"alt allow/a", s.cfg.Alt, "allow/a", true},
+		{"alt deny/a", s.cfg.Alt, "deny/a", false},
+		{"owner deny/a", s.cfg.Main, "deny/a", false},
+		{"owner allow/a", s.cfg.Main, "allow/a", true},
+	}
+	for _, c := range cases {
+		status, body := presignedGet(t, s, c.user, bucket, c.key, now)
+		checkResult(&unexpected, c.label, c.allowed, 200, status, body)
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+// POST 업로드에도 정책이 적용된다
+func TestBucketPolicyPostObject(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 100)
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/public/*", map[string]any{"Principal": "*"}),
+		effectStatement(s, "Deny", "s3:PutObject", bucketARN(bucket)+"/deny/*", map[string]any{"Principal": "*"}),
+	)
+
+	var unexpected []string
+	result := postAs(t, s, s.cfg.Main, bucket, "allow/a")
+	checkResult(&unexpected, "owner allow/a", true, 204, result.status, result.body)
+	result = postAs(t, s, s.cfg.Main, bucket, "deny/a")
+	checkResult(&unexpected, "owner deny/a", false, 204, result.status, result.body)
+	result = postAnonymous(t, s, bucket, "public/a")
+	checkResult(&unexpected, "anonymous public/a", true, 204, result.status, result.body)
+	result = postAnonymous(t, s, bucket, "private/a")
+	checkResult(&unexpected, "anonymous private/a", false, 204, result.status, result.body)
+	result = postAs(t, s, s.cfg.Alt, bucket, "public/b")
+	checkResult(&unexpected, "alt public/a", true, 204, result.status, result.body)
+	assertNoUnexpected(t, unexpected)
 }

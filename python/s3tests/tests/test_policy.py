@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -17,6 +18,10 @@ from s3tests.data import main_data as md
 from s3tests.data.form_file import FormFile
 from s3tests.test_base import S3TestBase
 from s3tests.utils import net_utils, utils
+
+# 허용을 기대한 요청이 403 AccessDenied 이면 다시 보내는 횟수와 간격(AWS 는 넣은 정책이 늦게 반영될 수 있다)
+ACCESS_RETRY_COUNT = 5
+ACCESS_RETRY_DELAY_SECONDS = 2
 
 
 class TestPolicy(S3TestBase):
@@ -1917,20 +1922,35 @@ class TestPolicy(S3TestBase):
     # region 조건 연산자 (AWS 실측 기준)
     # 여러 경우를 한 테스트에서 확인할 때는 기대와 다른 결과를 모아 한 번에 보인다.
 
+    # 정책이 반영되기 전에 거부된 연결은 AWS 가 한동안 거부 판정을 유지해 재시도로 풀리지 않으므로 먼저 기다린다
+    def _wait_policy_propagation(self) -> None:
+        if self.config.is_aws():
+            time.sleep(5)
+
     @staticmethod
     def _check_access(unexpected: list, label: str, allowed: bool, func) -> None:
         """allowed 면 성공해야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다"""
-        try:
-            func()
-            if not allowed:
-                unexpected.append(f"{label} => 200")
-        except ClientError as e:
-            status = e.response["ResponseMetadata"]["HTTPStatusCode"]
-            code = e.response["Error"]["Code"]
-            if allowed or status != 403 or code != md.ACCESS_DENIED:
-                unexpected.append(f"{label} => {status} {code}")
-        except Exception as e:  # noqa: BLE001 - 예외 종류와 관계없이 결과로 모은다
-            unexpected.append(f"{label} => {e!r}")
+        attempt = 0
+        while True:
+            try:
+                func()
+                if not allowed:
+                    unexpected.append(f"{label} => 200")
+                return
+            except ClientError as e:
+                status = e.response["ResponseMetadata"]["HTTPStatusCode"]
+                code = e.response["Error"]["Code"]
+                denied = status == 403 and code == md.ACCESS_DENIED
+                if allowed and denied and attempt < ACCESS_RETRY_COUNT:
+                    attempt += 1
+                    time.sleep(ACCESS_RETRY_DELAY_SECONDS)
+                    continue
+                if allowed or not denied:
+                    unexpected.append(f"{label} => {status} {code}")
+                return
+            except Exception as e:  # noqa: BLE001 - 예외 종류와 관계없이 결과로 모은다
+                unexpected.append(f"{label} => {e!r}")
+                return
 
     def _create_list_bucket_with(self, client, test_id: int, condition: dict) -> str:
         """서브 사용자에게 condition 을 붙여 ListBucket 을 허용한 새 버킷"""
@@ -2694,5 +2714,445 @@ class TestPolicy(S3TestBase):
                 )
             ),
         )
+
+    # endregion
+
+    # region 액션 매핑 (AWS 실측 기준)
+
+    def _post_anonymous(self, bucket_name: str, key: str):
+        """서명 없이 POST 폼으로 key 를 올린다"""
+        return net_utils.post_upload(self.create_url(bucket_name), {"key": key}, FormFile(key, "text/plain", "x"))
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_version_tagging_actions(self):
+        key = "test_bucket_policy_version_tagging_actions"
+        client = self.get_client()
+        tagging = {"TagSet": [{"Key": "a", "Value": "x"}]}
+        unexpected = []
+        # 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+        # 버킷마다 버전이 둘인 오브젝트를 넣고 예전 버전 ID 를 모은다
+        buckets = []
+        version_ids = []
+        for actions in [
+            ["s3:GetObjectTagging", "s3:PutObjectTagging", "s3:GetObjectAcl"],
+            ["s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:GetObjectVersionAcl"],
+        ]:
+            bucket_name = self.create_bucket(client, 92)
+            self.check_configure_versioning_retry(bucket_name, "Enabled")
+            version_ids.append(client.put_object(Bucket=bucket_name, Key=key, Tagging="a=1", Body=b"1")["VersionId"])
+            client.put_object(Bucket=bucket_name, Key=key, Tagging="a=2", Body=b"2")
+            self._put_policy(
+                client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(f"{bucket_name}/*"))
+            )
+            buckets.append(bucket_name)
+
+        self._wait_policy_propagation()
+        # 버전을 지정하지 않은 태그 액션만 허용하면 버전 지정 요청은 거부된다
+        plain = buckets[0]
+        plain_version = version_ids[0]
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "GetObjectTagging", True, lambda: alt_client.get_object_tagging(Bucket=plain, Key=key)
+        )
+        self._check_access(unexpected, "GetObjectAcl", True, lambda: alt_client.get_object_acl(Bucket=plain, Key=key))
+        self._check_access(
+            unexpected,
+            "GetObjectTagging version",
+            False,
+            lambda: alt_client.get_object_tagging(Bucket=plain, Key=key, VersionId=plain_version),
+        )
+        self._check_access(
+            unexpected,
+            "PutObjectTagging version",
+            False,
+            lambda: alt_client.put_object_tagging(Bucket=plain, Key=key, VersionId=plain_version, Tagging=tagging),
+        )
+        self._check_access(
+            unexpected,
+            "GetObjectAcl version",
+            False,
+            lambda: alt_client.get_object_acl(Bucket=plain, Key=key, VersionId=plain_version),
+        )
+
+        # 버전 액션만 허용하면 반대가 된다. AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 새 클라이언트로 본다
+        version = buckets[1]
+        version_id = version_ids[1]
+        version_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "GetObjectVersionTagging",
+            True,
+            lambda: version_client.get_object_tagging(Bucket=version, Key=key, VersionId=version_id),
+        )
+        self._check_access(
+            unexpected,
+            "PutObjectVersionTagging",
+            True,
+            lambda: version_client.put_object_tagging(Bucket=version, Key=key, VersionId=version_id, Tagging=tagging),
+        )
+        self._check_access(
+            unexpected,
+            "GetObjectVersionAcl",
+            True,
+            lambda: version_client.get_object_acl(Bucket=version, Key=key, VersionId=version_id),
+        )
+        self._check_access(
+            unexpected,
+            "GetObjectTagging (버전 액션만)",
+            False,
+            lambda: version_client.get_object_tagging(Bucket=version, Key=key),
+        )
+        self._check_access(
+            unexpected,
+            "GetObjectAcl (버전 액션만)",
+            False,
+            lambda: version_client.get_object_acl(Bucket=version, Key=key),
+        )
+        assert unexpected == []
+
+        tag_set = client.get_object_tagging(Bucket=version, Key=key, VersionId=version_id)["TagSet"]
+        assert len(tag_set) == 1
+        assert tag_set[0]["Value"] == "x"
+        assert client.get_object_tagging(Bucket=version, Key=key)["TagSet"][0]["Value"] == "2"
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_object_acl_actions(self):
+        key = "test_bucket_policy_object_acl_actions"
+        client = self.get_client()
+        unexpected = []
+        # 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+        buckets = []
+        for actions in [["s3:PutObject"], ["s3:GetObjectAcl", "s3:PutObjectAcl"]]:
+            bucket_name = self.create_bucket(client, 93, "BucketOwnerPreferred")
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+            self._put_policy(
+                client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(f"{bucket_name}/*"))
+            )
+            buckets.append(bucket_name)
+
+        self._wait_policy_propagation()
+        # PutObject 만 있어도 bucket-owner-full-control ACL 헤더를 붙인 업로드는 되고, ACL 액션은 거부된다
+        put = buckets[0]
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "PutObject", True, lambda: alt_client.put_object(Bucket=put, Key="plain", Body=b"x")
+        )
+        self._check_access(
+            unexpected,
+            "PutObject x-amz-acl",
+            True,
+            lambda: alt_client.put_object(Bucket=put, Key="acl", ACL="bucket-owner-full-control", Body=b"x"),
+        )
+        self._check_access(
+            unexpected,
+            "PutObjectAcl",
+            False,
+            lambda: alt_client.put_object_acl(Bucket=put, Key=key, ACL="private"),
+        )
+        self._check_access(unexpected, "GetObjectAcl", False, lambda: alt_client.get_object_acl(Bucket=put, Key=key))
+
+        # ACL 액션만 허용. 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+        acl_bucket = buckets[1]
+        acl_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "GetObject (ACL 액션만)",
+            False,
+            lambda: acl_client.get_object(Bucket=acl_bucket, Key=key)["Body"].read(),
+        )
+        self._check_access(
+            unexpected,
+            "GetObjectAcl (ACL 액션만)",
+            True,
+            lambda: acl_client.get_object_acl(Bucket=acl_bucket, Key=key),
+        )
+        self._check_access(
+            unexpected,
+            "PutObjectAcl (ACL 액션만)",
+            True,
+            lambda: acl_client.put_object_acl(Bucket=acl_bucket, Key=key, ACL="private"),
+        )
+        assert unexpected == []
+
+        # canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어지므로, 이제 ACL 로 읽을 수 있다
+        grants = client.get_object_acl(Bucket=acl_bucket, Key=key)["Grants"]
+        assert len(grants) == 1
+        assert grants[0]["Grantee"]["ID"] == self.config.alt_user.id
+        assert grants[0]["Permission"] == "FULL_CONTROL"
+        assert self.get_body(self.get_alt_client().get_object(Bucket=acl_bucket, Key=key)) == "content"
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_upload_part_copy(self):
+        key = "test_bucket_policy_upload_part_copy"
+        client = self.get_client()
+        source = self.create_bucket(client, 94)
+        no_policy_source = self.create_bucket(client, 94)
+        target = self.create_bucket(client, 94, "BucketOwnerEnforced")
+        for bucket_name in [source, no_policy_source]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(
+            client, source, self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{source}/*"))
+        )
+        self._put_policy(
+            client, target, self._statement("Allow", "s3:PutObject", utils.make_arn_resource(f"{target}/*"))
+        )
+
+        alt_client = self.get_alt_client()
+        upload_id = alt_client.create_multipart_upload(Bucket=target, Key=key)["UploadId"]
+        # 원본은 GetObject, 대상은 PutObject 가 있어야 한다
+        self._assert_denied(
+            lambda: alt_client.upload_part_copy(
+                Bucket=target,
+                Key=key,
+                CopySource={"Bucket": no_policy_source, "Key": key},
+                UploadId=upload_id,
+                PartNumber=1,
+            )
+        )
+        e_tag = alt_client.upload_part_copy(
+            Bucket=target, Key=key, CopySource={"Bucket": source, "Key": key}, UploadId=upload_id, PartNumber=1
+        )["CopyPartResult"]["ETag"]
+        alt_client.complete_multipart_upload(
+            Bucket=target,
+            Key=key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": e_tag}]},
+        )
+        assert self.get_body(client.get_object(Bucket=target, Key=key)) == "content"
+
+        # 원본에 GetObject 가 있어도 대상에 PutObject 가 없으면 거부된다
+        other_upload_id = client.create_multipart_upload(Bucket=source, Key="target")["UploadId"]
+        self._assert_denied(
+            lambda: alt_client.upload_part_copy(
+                Bucket=source,
+                Key="target",
+                CopySource={"Bucket": source, "Key": key},
+                UploadId=other_upload_id,
+                PartNumber=1,
+            )
+        )
+        client.abort_multipart_upload(Bucket=source, Key="target", UploadId=other_upload_id)
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_complete_multipart(self):
+        client = self.get_client()
+        # 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+        # 업로드는 모두 소유자가 시작한다
+        put = self.create_bucket(client, 95, "BucketOwnerEnforced")
+        upload_id = client.create_multipart_upload(Bucket=put, Key="owner")["UploadId"]
+        self._put_policy(client, put, self._statement("Allow", "s3:PutObject", utils.make_arn_resource(f"{put}/*")))
+        abort = self.create_bucket(client, 95, "BucketOwnerEnforced")
+        abort_id = client.create_multipart_upload(Bucket=abort, Key="abort")["UploadId"]
+        self._put_policy(
+            client, abort, self._statement("Allow", "s3:AbortMultipartUpload", utils.make_arn_resource(f"{abort}/*"))
+        )
+
+        self._wait_policy_propagation()
+        unexpected = []
+        alt_client = self.get_alt_client()
+        # 다른 사용자가 시작한 업로드도 PutObject 로 파트 업로드와 완료를 할 수 있다
+        e_tag = alt_client.upload_part(Bucket=put, Key="owner", UploadId=upload_id, PartNumber=1, Body=b"x")["ETag"]
+        # 중단은 s3:AbortMultipartUpload 가 필요하다
+        self._check_access(
+            unexpected,
+            "AbortMultipartUpload (PutObject 만)",
+            False,
+            lambda: alt_client.abort_multipart_upload(Bucket=put, Key="owner", UploadId=upload_id),
+        )
+        self._check_access(
+            unexpected,
+            "CompleteMultipartUpload",
+            True,
+            lambda: alt_client.complete_multipart_upload(
+                Bucket=put,
+                Key="owner",
+                UploadId=upload_id,
+                MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": e_tag}]},
+            ),
+        )
+
+        # 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+        abort_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "UploadPart (Abort 만)",
+            False,
+            lambda: abort_client.upload_part(Bucket=abort, Key="abort", UploadId=abort_id, PartNumber=1, Body=b"x"),
+        )
+        self._check_access(
+            unexpected,
+            "AbortMultipartUpload",
+            True,
+            lambda: abort_client.abort_multipart_upload(Bucket=abort, Key="abort", UploadId=abort_id),
+        )
+        assert unexpected == []
+        assert self.get_body(client.get_object(Bucket=put, Key="owner")) == "x"
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_get_object_attributes(self):
+        key = "test_bucket_policy_get_object_attributes"
+        client = self.get_client()
+        unexpected = []
+        # 허용 액션과 GetObjectAttributes 가 되는지. s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다
+        for actions, allowed in [
+            (["s3:GetObject"], False),
+            (["s3:GetObjectAttributes"], False),
+            (["s3:GetObject", "s3:GetObjectAttributes"], True),
+        ]:
+            bucket_name = self._create_object_bucket_with(client, 96, key, actions, None)
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                f"GetObjectAttributes {actions}",
+                allowed,
+                lambda: alt_client.get_object_attributes(
+                    Bucket=bucket_name, Key=key, ObjectAttributes=["ETag", "ObjectSize"]
+                ),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_bucket_config_actions_more(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 97, "BucketOwnerPreferred")
+        actions = [
+            "s3:GetLifecycleConfiguration",
+            "s3:PutLifecycleConfiguration",
+            "s3:GetEncryptionConfiguration",
+            "s3:PutEncryptionConfiguration",
+            "s3:GetBucketObjectLockConfiguration",
+            "s3:PutBucketAcl",
+        ]
+        self._put_policy(client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(bucket_name)))
+
+        alt_client = self.get_alt_client()
+        self.assert_client_error(
+            lambda: alt_client.get_bucket_lifecycle_configuration(Bucket=bucket_name),
+            404,
+            md.NO_SUCH_LIFECYCLE_CONFIGURATION,
+        )
+        alt_client.put_bucket_lifecycle_configuration(
+            Bucket=bucket_name,
+            LifecycleConfiguration={
+                "Rules": [{"ID": "expire", "Filter": {"Prefix": "tmp/"}, "Status": "Enabled", "Expiration": {"Days": 1}}]
+            },
+        )
+        # 수명주기 삭제는 PutLifecycleConfiguration 으로 판정한다
+        alt_client.delete_bucket_lifecycle(Bucket=bucket_name)
+
+        alt_client.put_bucket_encryption(
+            Bucket=bucket_name,
+            ServerSideEncryptionConfiguration={
+                "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+            },
+        )
+        rules = alt_client.get_bucket_encryption(Bucket=bucket_name)["ServerSideEncryptionConfiguration"]["Rules"]
+        assert rules[0]["ApplyServerSideEncryptionByDefault"]["SSEAlgorithm"] == "AES256"
+        alt_client.delete_bucket_encryption(Bucket=bucket_name)
+
+        self.assert_client_error(
+            lambda: alt_client.get_object_lock_configuration(Bucket=bucket_name),
+            404,
+            md.OBJECT_LOCK_CONFIGURATION_NOT_FOUND_ERROR,
+        )
+
+        # 허용하지 않은 액션
+        self._assert_denied(lambda: alt_client.get_bucket_acl(Bucket=bucket_name))
+        self._assert_denied(
+            lambda: alt_client.put_object_lock_configuration(
+                Bucket=bucket_name, ObjectLockConfiguration={"ObjectLockEnabled": "Enabled"}
+            )
+        )
+        self._assert_denied(lambda: alt_client.get_bucket_website(Bucket=bucket_name))
+
+        # canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어진다
+        alt_client.put_bucket_acl(Bucket=bucket_name, ACL="private")
+        grants = client.get_bucket_acl(Bucket=bucket_name)["Grants"]
+        assert len(grants) == 1
+        assert grants[0]["Grantee"]["ID"] == self.config.alt_user.id
+        assert grants[0]["Permission"] == "FULL_CONTROL"
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_manage_policy_by_other(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 98)
+        policy = self._policy_document(
+            self._statement(
+                "Allow",
+                ["s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"],
+                utils.make_arn_resource(bucket_name),
+            )
+        )
+        client.put_bucket_policy(Bucket=bucket_name, Policy=policy)
+        stored = client.get_bucket_policy(Bucket=bucket_name)["Policy"]
+
+        # 버킷 소유자가 아닌 사용자는 정책 권한을 받아도 405 MethodNotAllowed 다
+        alt_client = self.get_alt_client()
+        self.assert_client_error(lambda: alt_client.get_bucket_policy(Bucket=bucket_name), 405, md.METHOD_NOT_ALLOWED)
+        self.assert_client_error(
+            lambda: alt_client.put_bucket_policy(Bucket=bucket_name, Policy=policy), 405, md.METHOD_NOT_ALLOWED
+        )
+        self.assert_client_error(
+            lambda: alt_client.delete_bucket_policy(Bucket=bucket_name), 405, md.METHOD_NOT_ALLOWED
+        )
+        assert json.loads(client.get_bucket_policy(Bucket=bucket_name)["Policy"]) == json.loads(stored)
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_presigned(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 99)
+        for key in ["allow/a", "deny/a"]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*")),
+            self._statement("Deny", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/deny/*"), principal="*"),
+        )
+
+        # presigned URL 에도 서명한 사용자 기준으로 정책이 적용된다
+        unexpected = []
+        now = datetime.now(timezone.utc)
+        alt_user = self.config.alt_user
+        main_user = self.config.main_user
+        self._check_result(
+            unexpected, "alt allow/a", True, 200, self._presigned_get(alt_user, bucket_name, "allow/a", now)
+        )
+        self._check_result(
+            unexpected, "alt deny/a", False, 200, self._presigned_get(alt_user, bucket_name, "deny/a", now)
+        )
+        self._check_result(
+            unexpected, "owner deny/a", False, 200, self._presigned_get(main_user, bucket_name, "deny/a", now)
+        )
+        self._check_result(
+            unexpected, "owner allow/a", True, 200, self._presigned_get(main_user, bucket_name, "allow/a", now)
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_post_object(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket_canned_acl(client, 100)
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:PutObject", utils.make_arn_resource(f"{bucket_name}/public/*"), principal="*"),
+            self._statement("Deny", "s3:PutObject", utils.make_arn_resource(f"{bucket_name}/deny/*"), principal="*"),
+        )
+
+        # POST 업로드에도 정책이 적용된다
+        unexpected = []
+        main_user = self.config.main_user
+        alt_user = self.config.alt_user
+        self._check_result(unexpected, "owner allow/a", True, 204, self._post_as(main_user, bucket_name, "allow/a"))
+        self._check_result(unexpected, "owner deny/a", False, 204, self._post_as(main_user, bucket_name, "deny/a"))
+        self._check_result(
+            unexpected, "anonymous public/a", True, 204, self._post_anonymous(bucket_name, "public/a")
+        )
+        self._check_result(
+            unexpected, "anonymous private/a", False, 204, self._post_anonymous(bucket_name, "private/a")
+        )
+        self._check_result(unexpected, "alt public/a", True, 204, self._post_as(alt_user, bucket_name, "public/b"))
+        assert unexpected == []
 
     # endregion

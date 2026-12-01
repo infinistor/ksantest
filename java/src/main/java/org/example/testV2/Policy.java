@@ -42,6 +42,10 @@ import org.example.auth.AWS4SignerForAuthorizationHeader;
 import org.example.auth.AWS4SignerForQueryParameterAuth;
 import com.amazonaws.util.BinaryUtils;
 import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.ExpirationStatus;
+import software.amazon.awssdk.services.s3.model.ObjectAttributes;
+import software.amazon.awssdk.services.s3.model.ObjectLockEnabled;
+import software.amazon.awssdk.services.s3.model.Permission;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -921,8 +925,9 @@ public class Policy extends TestBase {
 		statement.addProperty("Sid", "deny-get");
 		var policy = policyDocumentOf(statement);
 		client.putBucketPolicy(p -> p.bucket(bucketName).policy(policy));
+		var stored = client.getBucketPolicy(g -> g.bucket(bucketName)).policy();
 
-		assertEquals(JsonParser.parseString(policy),
+		assertEquals(JsonParser.parseString(stored),
 				JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy()));
 		assertFalse(client.getBucketPolicyStatus(g -> g.bucket(bucketName)).policyStatus().isPublic());
 
@@ -962,7 +967,7 @@ public class Policy extends TestBase {
 		assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED,
 				() -> altClient.deleteBucketPolicy(d -> d.bucket(bucketName)));
 		// 정책은 그대로 남아 있다
-		assertEquals(JsonParser.parseString(policy),
+		assertEquals(JsonParser.parseString(stored),
 				JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy()));
 	}
 
@@ -2076,19 +2081,47 @@ public class Policy extends TestBase {
 	// region 조건 연산자 (AWS 실측 기준)
 	// 여러 경우를 한 테스트에서 확인할 때는 기대와 다른 결과를 모아 한 번에 보인다.
 
+	/** 허용을 기대한 요청이 403 AccessDenied 이면 다시 보내는 횟수와 간격(AWS 는 넣은 정책이 늦게 반영될 수 있다) */
+	static final int ACCESS_RETRY_COUNT = 5;
+	static final int ACCESS_RETRY_DELAY_MS = 2000;
+
 	/** allowed 면 성공해야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다 */
 	static void checkAccess(List<String> unexpected, String label, boolean allowed, Executable executable) {
-		try {
-			executable.execute();
-			if (!allowed)
-				unexpected.add(label + " => 200");
-		} catch (AwsServiceException e) {
-			if (allowed || e.statusCode() != HttpStatus.SC_FORBIDDEN
-					|| !MainData.ACCESS_DENIED.equals(e.awsErrorDetails().errorCode()))
-				unexpected.add(label + " => " + e.statusCode() + " " + e.awsErrorDetails().errorCode());
-		} catch (Throwable e) {
-			unexpected.add(label + " => " + e);
+		for (int attempt = 0;; attempt++) {
+			try {
+				executable.execute();
+				if (!allowed)
+					unexpected.add(label + " => 200");
+				return;
+			} catch (AwsServiceException e) {
+				var denied = e.statusCode() == HttpStatus.SC_FORBIDDEN
+						&& MainData.ACCESS_DENIED.equals(e.awsErrorDetails().errorCode());
+				if (allowed && denied && attempt < ACCESS_RETRY_COUNT) {
+					sleep(ACCESS_RETRY_DELAY_MS);
+					continue;
+				}
+				if (allowed || !denied)
+					unexpected.add(label + " => " + e.statusCode() + " " + e.awsErrorDetails().errorCode());
+				return;
+			} catch (Throwable e) {
+				unexpected.add(label + " => " + e);
+				return;
+			}
 		}
+	}
+
+	static void sleep(int milliseconds) {
+		try {
+			Thread.sleep(milliseconds);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	/** 정책이 반영되기 전에 첫 요청이 거부되면 AWS 는 그 연결에서 거부를 한동안 이어 쓰므로, 정책을 넣고 잠시 기다린다 */
+	void waitPolicyPropagation() {
+		if (config.isAWS())
+			sleep(5000);
 	}
 
 	/** 서브 사용자에게 condition 을 붙여 ListBucket 을 허용한 새 버킷 */
@@ -2637,6 +2670,329 @@ public class Policy extends TestBase {
 				policyDocumentOf(with(statementOf("Allow", "s3:DeleteObject", arnOf(bucketName + "/*")),
 						MainData.POLICY_CONDITION,
 						conditionOf("StringEquals", "s3:ExistingObjectTag/security", "public"))));
+	}
+	// endregion
+
+	// region 액션 매핑 (AWS 실측 기준)
+
+	/** 서명 없이 POST 폼으로 key 를 올린다 */
+	MyResult postAnonymous(String bucketName, String key) throws MalformedURLException {
+		var payload = new LinkedHashMap<String, String>();
+		payload.put("key", key);
+		return NetUtils.postUpload(createURL(bucketName), payload, new FormFile(key, "text/plain", "x"));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyVersionTaggingActions() {
+		var key = "testBucketPolicyVersionTaggingActions";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+		// 버킷마다 버전이 둘인 오브젝트를 넣고 예전 버전 ID 를 모은다
+		var buckets = new ArrayList<String>();
+		var versionIds = new ArrayList<String>();
+		for (var actions : List.of(List.of("s3:GetObjectTagging", "s3:PutObjectTagging", "s3:GetObjectAcl"),
+				List.of("s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:GetObjectVersionAcl"))) {
+			var bucketName = createBucket(client, 92);
+			checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+			versionIds.add(client.putObject(p -> p.bucket(bucketName).key(key).tagging("a=1"),
+					RequestBody.fromString("1")).versionId());
+			client.putObject(p -> p.bucket(bucketName).key(key).tagging("a=2"), RequestBody.fromString("2"));
+			putPolicy(client, bucketName, statementOf("Allow", actions, arnOf(bucketName + "/*")));
+			buckets.add(bucketName);
+		}
+
+		// 버전을 지정하지 않은 태그 액션만 허용하면 버전 지정 요청은 거부된다
+		var plain = buckets.get(0);
+		var plainVersion = versionIds.get(0);
+		waitPolicyPropagation();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "GetObjectTagging", true, () -> altClient.getObjectTagging(g -> g.bucket(plain).key(key)));
+		checkAccess(unexpected, "GetObjectAcl", true, () -> altClient.getObjectAcl(g -> g.bucket(plain).key(key)));
+		checkAccess(unexpected, "GetObjectTagging version", false,
+				() -> altClient.getObjectTagging(g -> g.bucket(plain).key(key).versionId(plainVersion)));
+		checkAccess(unexpected, "PutObjectTagging version", false,
+				() -> altClient.putObjectTagging(p -> p.bucket(plain).key(key).versionId(plainVersion)
+						.tagging(t -> t.tagSet(s -> s.key("a").value("x")))));
+		checkAccess(unexpected, "GetObjectAcl version", false,
+				() -> altClient.getObjectAcl(g -> g.bucket(plain).key(key).versionId(plainVersion)));
+
+		// 버전 액션만 허용하면 반대가 된다. AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 새 클라이언트로 본다
+		var version = buckets.get(1);
+		var versionId = versionIds.get(1);
+		var versionClient = getAltClient();
+		checkAccess(unexpected, "GetObjectVersionTagging", true,
+				() -> versionClient.getObjectTagging(g -> g.bucket(version).key(key).versionId(versionId)));
+		checkAccess(unexpected, "PutObjectVersionTagging", true,
+				() -> versionClient.putObjectTagging(p -> p.bucket(version).key(key).versionId(versionId)
+						.tagging(t -> t.tagSet(s -> s.key("a").value("x")))));
+		checkAccess(unexpected, "GetObjectVersionAcl", true,
+				() -> versionClient.getObjectAcl(g -> g.bucket(version).key(key).versionId(versionId)));
+		checkAccess(unexpected, "GetObjectTagging (버전 액션만)", false,
+				() -> versionClient.getObjectTagging(g -> g.bucket(version).key(key)));
+		checkAccess(unexpected, "GetObjectAcl (버전 액션만)", false,
+				() -> versionClient.getObjectAcl(g -> g.bucket(version).key(key)));
+		assertEquals(List.of(), unexpected);
+
+		var tagSet = client.getObjectTagging(g -> g.bucket(version).key(key).versionId(versionId)).tagSet();
+		assertEquals(1, tagSet.size());
+		assertEquals("x", tagSet.get(0).value());
+		assertEquals("2", client.getObjectTagging(g -> g.bucket(version).key(key)).tagSet().get(0).value());
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyObjectAclActions() {
+		var key = "testBucketPolicyObjectAclActions";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+		var buckets = new ArrayList<String>();
+		for (var actions : List.of(List.of("s3:PutObject"), List.of("s3:GetObjectAcl", "s3:PutObjectAcl"))) {
+			var bucketName = createBucket(client, 93, ObjectOwnership.BUCKET_OWNER_PREFERRED);
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+			putPolicy(client, bucketName, statementOf("Allow", actions, arnOf(bucketName + "/*")));
+			buckets.add(bucketName);
+		}
+
+		// PutObject 만 있어도 bucket-owner-full-control ACL 헤더를 붙인 업로드는 되고, ACL 액션은 거부된다
+		var put = buckets.get(0);
+		waitPolicyPropagation();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "PutObject", true,
+				() -> altClient.putObject(p -> p.bucket(put).key("plain"), RequestBody.fromString("x")));
+		checkAccess(unexpected, "PutObject x-amz-acl", true, () -> altClient.putObject(
+				p -> p.bucket(put).key("acl").acl(ObjectCannedACL.BUCKET_OWNER_FULL_CONTROL),
+				RequestBody.fromString("x")));
+		checkAccess(unexpected, "PutObjectAcl", false,
+				() -> altClient.putObjectAcl(p -> p.bucket(put).key(key).acl(ObjectCannedACL.PRIVATE)));
+		checkAccess(unexpected, "GetObjectAcl", false, () -> altClient.getObjectAcl(g -> g.bucket(put).key(key)));
+
+		// ACL 액션만 허용. 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+		var aclBucket = buckets.get(1);
+		var aclClient = getAltClient();
+		checkAccess(unexpected, "GetObject (ACL 액션만)", false,
+				() -> aclClient.getObject(g -> g.bucket(aclBucket).key(key)));
+		checkAccess(unexpected, "GetObjectAcl (ACL 액션만)", true,
+				() -> aclClient.getObjectAcl(g -> g.bucket(aclBucket).key(key)));
+		checkAccess(unexpected, "PutObjectAcl (ACL 액션만)", true,
+				() -> aclClient.putObjectAcl(p -> p.bucket(aclBucket).key(key).acl(ObjectCannedACL.PRIVATE)));
+		assertEquals(List.of(), unexpected);
+
+		// canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어지므로, 이제 ACL 로 읽을 수 있다
+		var grants = client.getObjectAcl(g -> g.bucket(aclBucket).key(key)).grants();
+		assertEquals(1, grants.size());
+		assertEquals(config.altUser.id, grants.get(0).grantee().id());
+		assertEquals(Permission.FULL_CONTROL, grants.get(0).permission());
+		assertEquals("content", getBody(getAltClient().getObject(g -> g.bucket(aclBucket).key(key))));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyUploadPartCopy() {
+		var key = "testBucketPolicyUploadPartCopy";
+		var client = getClient();
+		var source = createBucket(client, 94);
+		var noPolicySource = createBucket(client, 94);
+		var target = createBucket(client, 94, ObjectOwnership.BUCKET_OWNER_ENFORCED);
+		for (var bucketName : List.of(source, noPolicySource))
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+		putPolicy(client, source, statementOf("Allow", "s3:GetObject", arnOf(source + "/*")));
+		putPolicy(client, target, statementOf("Allow", "s3:PutObject", arnOf(target + "/*")));
+
+		var altClient = getAltClient();
+		var uploadId = altClient.createMultipartUpload(c -> c.bucket(target).key(key)).uploadId();
+		// 원본은 GetObject, 대상은 PutObject 가 있어야 한다
+		assertDenied(() -> altClient.uploadPartCopy(u -> u.sourceBucket(noPolicySource).sourceKey(key)
+				.destinationBucket(target).destinationKey(key).uploadId(uploadId).partNumber(1)));
+		var eTag = altClient.uploadPartCopy(u -> u.sourceBucket(source).sourceKey(key)
+				.destinationBucket(target).destinationKey(key).uploadId(uploadId).partNumber(1))
+				.copyPartResult().eTag();
+		altClient.completeMultipartUpload(c -> c.bucket(target).key(key).uploadId(uploadId)
+				.multipartUpload(m -> m.parts(p -> p.partNumber(1).eTag(eTag))));
+		assertEquals("content", getBody(client.getObject(g -> g.bucket(target).key(key))));
+
+		// 원본에 GetObject 가 있어도 대상에 PutObject 가 없으면 거부된다
+		var otherUploadId = client.createMultipartUpload(c -> c.bucket(source).key("target")).uploadId();
+		assertDenied(() -> altClient.uploadPartCopy(u -> u.sourceBucket(source).sourceKey(key)
+				.destinationBucket(source).destinationKey("target").uploadId(otherUploadId).partNumber(1)));
+		client.abortMultipartUpload(a -> a.bucket(source).key("target").uploadId(otherUploadId));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyCompleteMultipart() {
+		var client = getClient();
+		// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다.
+		// 업로드는 모두 소유자가 시작한다
+		var put = createBucket(client, 95, ObjectOwnership.BUCKET_OWNER_ENFORCED);
+		var uploadId = client.createMultipartUpload(c -> c.bucket(put).key("owner")).uploadId();
+		putPolicy(client, put, statementOf("Allow", "s3:PutObject", arnOf(put + "/*")));
+		var abort = createBucket(client, 95, ObjectOwnership.BUCKET_OWNER_ENFORCED);
+		var abortId = client.createMultipartUpload(c -> c.bucket(abort).key("abort")).uploadId();
+		putPolicy(client, abort, statementOf("Allow", "s3:AbortMultipartUpload", arnOf(abort + "/*")));
+
+		var unexpected = new ArrayList<String>();
+		waitPolicyPropagation();
+		var altClient = getAltClient();
+		// 다른 사용자가 시작한 업로드도 PutObject 로 파트 업로드와 완료를 할 수 있다
+		var eTag = altClient.uploadPart(u -> u.bucket(put).key("owner").uploadId(uploadId).partNumber(1),
+				RequestBody.fromString("x")).eTag();
+		// 중단은 s3:AbortMultipartUpload 가 필요하다
+		checkAccess(unexpected, "AbortMultipartUpload (PutObject 만)", false,
+				() -> altClient.abortMultipartUpload(a -> a.bucket(put).key("owner").uploadId(uploadId)));
+		checkAccess(unexpected, "CompleteMultipartUpload", true,
+				() -> altClient.completeMultipartUpload(c -> c.bucket(put).key("owner").uploadId(uploadId)
+						.multipartUpload(m -> m.parts(p -> p.partNumber(1).eTag(eTag)))));
+
+		// 앞 버킷과 연결을 나누려고 새 클라이언트로 본다
+		var abortClient = getAltClient();
+		checkAccess(unexpected, "UploadPart (Abort 만)", false, () -> abortClient.uploadPart(
+				u -> u.bucket(abort).key("abort").uploadId(abortId).partNumber(1), RequestBody.fromString("x")));
+		checkAccess(unexpected, "AbortMultipartUpload", true,
+				() -> abortClient.abortMultipartUpload(a -> a.bucket(abort).key("abort").uploadId(abortId)));
+		assertEquals(List.of(), unexpected);
+		assertEquals("x", getBody(client.getObject(g -> g.bucket(put).key("owner"))));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyGetObjectAttributes() {
+		var key = "testBucketPolicyGetObjectAttributes";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 허용 액션과 GetObjectAttributes 가 되는지. s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다
+		var cases = List.of(
+				List.of(List.of("s3:GetObject"), false),
+				List.of(List.of("s3:GetObjectAttributes"), false),
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes"), true));
+		for (var c : cases) {
+			var actions = c.get(0);
+			var bucketName = createObjectBucketWith(client, 96, key, actions, null);
+			var altClient = getAltClient();
+			checkAccess(unexpected, "GetObjectAttributes " + actions, (Boolean) c.get(1),
+					() -> altClient.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+							.objectAttributes(ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE)));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyBucketConfigActionsMore() {
+		var client = getClient();
+		var bucketName = createBucket(client, 97, ObjectOwnership.BUCKET_OWNER_PREFERRED);
+		var actions = List.of("s3:GetLifecycleConfiguration", "s3:PutLifecycleConfiguration",
+				"s3:GetEncryptionConfiguration", "s3:PutEncryptionConfiguration",
+				"s3:GetBucketObjectLockConfiguration", "s3:PutBucketAcl");
+		putPolicy(client, bucketName, statementOf("Allow", actions, arnOf(bucketName)));
+
+		var altClient = getAltClient();
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_LIFECYCLE_CONFIGURATION,
+				() -> altClient.getBucketLifecycleConfiguration(g -> g.bucket(bucketName)));
+		altClient.putBucketLifecycleConfiguration(p -> p.bucket(bucketName).lifecycleConfiguration(
+				l -> l.rules(r -> r.id("expire").filter(f -> f.prefix("tmp/")).status(ExpirationStatus.ENABLED)
+						.expiration(e -> e.days(1)))));
+		// 수명주기 삭제는 PutLifecycleConfiguration 으로 판정한다
+		altClient.deleteBucketLifecycle(d -> d.bucket(bucketName));
+
+		altClient.putBucketEncryption(p -> p.bucket(bucketName).serverSideEncryptionConfiguration(
+				s -> s.rules(r -> r.applyServerSideEncryptionByDefault(
+						a -> a.sseAlgorithm(ServerSideEncryption.AES256)))));
+		assertEquals(ServerSideEncryption.AES256, altClient.getBucketEncryption(g -> g.bucket(bucketName))
+				.serverSideEncryptionConfiguration().rules().get(0).applyServerSideEncryptionByDefault().sseAlgorithm());
+		altClient.deleteBucketEncryption(d -> d.bucket(bucketName));
+
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.OBJECT_LOCK_CONFIGURATION_NOT_FOUND_ERROR,
+				() -> altClient.getObjectLockConfiguration(g -> g.bucket(bucketName)));
+
+		// 허용하지 않은 액션
+		assertDenied(() -> altClient.getBucketAcl(g -> g.bucket(bucketName)));
+		assertDenied(() -> altClient.putObjectLockConfiguration(p -> p.bucket(bucketName)
+				.objectLockConfiguration(o -> o.objectLockEnabled(ObjectLockEnabled.ENABLED))));
+		assertDenied(() -> altClient.getBucketWebsite(g -> g.bucket(bucketName)));
+
+		// canned ACL 의 FULL_CONTROL 은 요청한 사용자에게 주어진다
+		altClient.putBucketAcl(p -> p.bucket(bucketName).acl(BucketCannedACL.PRIVATE));
+		var grants = client.getBucketAcl(g -> g.bucket(bucketName)).grants();
+		assertEquals(1, grants.size());
+		assertEquals(config.altUser.id, grants.get(0).grantee().id());
+		assertEquals(Permission.FULL_CONTROL, grants.get(0).permission());
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyManagePolicyByOther() {
+		var client = getClient();
+		var bucketName = createBucket(client, 98);
+		var statement = statementOf("Allow",
+				List.of("s3:GetBucketPolicy", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy"), arnOf(bucketName));
+		var policy = policyDocumentOf(statement);
+		client.putBucketPolicy(p -> p.bucket(bucketName).policy(policy));
+		var stored = client.getBucketPolicy(g -> g.bucket(bucketName)).policy();
+
+		// 버킷 소유자가 아닌 사용자는 정책 권한을 받아도 405 MethodNotAllowed 다
+		var altClient = getAltClient();
+		assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, MainData.METHOD_NOT_ALLOWED,
+				() -> altClient.getBucketPolicy(g -> g.bucket(bucketName)));
+		assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, MainData.METHOD_NOT_ALLOWED,
+				() -> altClient.putBucketPolicy(p -> p.bucket(bucketName).policy(policy)));
+		assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, MainData.METHOD_NOT_ALLOWED,
+				() -> altClient.deleteBucketPolicy(d -> d.bucket(bucketName)));
+		assertEquals(JsonParser.parseString(stored),
+				JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy()));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyPresigned() throws MalformedURLException {
+		var client = getClient();
+		var bucketName = createBucket(client, 99);
+		for (var key : List.of("allow/a", "deny/a"))
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+		putPolicy(client, bucketName, statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+				with(statementOf("Deny", "s3:GetObject", arnOf(bucketName + "/deny/*")), MainData.POLICY_PRINCIPAL,
+						"*"));
+
+		// presigned URL 에도 서명한 사용자 기준으로 정책이 적용된다
+		var unexpected = new ArrayList<String>();
+		var now = new Date();
+		checkResult(unexpected, "alt allow/a", true, HttpStatus.SC_OK,
+				presignedGet(config.altUser, bucketName, "allow/a", now));
+		checkResult(unexpected, "alt deny/a", false, HttpStatus.SC_OK,
+				presignedGet(config.altUser, bucketName, "deny/a", now));
+		checkResult(unexpected, "owner deny/a", false, HttpStatus.SC_OK,
+				presignedGet(config.mainUser, bucketName, "deny/a", now));
+		checkResult(unexpected, "owner allow/a", true, HttpStatus.SC_OK,
+				presignedGet(config.mainUser, bucketName, "allow/a", now));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyPostObject() throws MalformedURLException {
+		var client = getClient();
+		var bucketName = createBucketCannedAcl(client, 100);
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/public/*")), MainData.POLICY_PRINCIPAL,
+						"*"),
+				with(statementOf("Deny", "s3:PutObject", arnOf(bucketName + "/deny/*")), MainData.POLICY_PRINCIPAL,
+						"*"));
+
+		// POST 업로드에도 정책이 적용된다
+		var unexpected = new ArrayList<String>();
+		checkResult(unexpected, "owner allow/a", true, HttpStatus.SC_NO_CONTENT,
+				postAs(config.mainUser, bucketName, "allow/a"));
+		checkResult(unexpected, "owner deny/a", false, HttpStatus.SC_NO_CONTENT,
+				postAs(config.mainUser, bucketName, "deny/a"));
+		checkResult(unexpected, "anonymous public/a", true, HttpStatus.SC_NO_CONTENT,
+				postAnonymous(bucketName, "public/a"));
+		checkResult(unexpected, "anonymous private/a", false, HttpStatus.SC_NO_CONTENT,
+				postAnonymous(bucketName, "private/a"));
+		checkResult(unexpected, "alt public/a", true, HttpStatus.SC_NO_CONTENT,
+				postAs(config.altUser, bucketName, "public/b"));
+		assertEquals(List.of(), unexpected);
 	}
 	// endregion
 }

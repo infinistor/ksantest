@@ -963,4 +963,94 @@ class Policy {
 		test.testBucketPolicyExistingTagOtherActions();
 		testV2.testBucketPolicyExistingTagOtherActions();
 	}
+
+	/**
+	 * 버전 지정 태그·ACL 요청은 버전 액션(GetObjectVersionTagging 등)으로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyVersionTaggingActions() {
+		test.testBucketPolicyVersionTaggingActions();
+		testV2.testBucketPolicyVersionTaggingActions();
+	}
+
+	/**
+	 * ACL 헤더를 붙인 업로드와 오브젝트 ACL 요청에 PutObjectAcl·GetObjectAcl 이 필요한지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyObjectAclActions() {
+		test.testBucketPolicyObjectAclActions();
+		testV2.testBucketPolicyObjectAclActions();
+	}
+
+	/**
+	 * UploadPartCopy 에 원본 GetObject 와 대상 PutObject 가 모두 필요한지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyUploadPartCopy() {
+		test.testBucketPolicyUploadPartCopy();
+		testV2.testBucketPolicyUploadPartCopy();
+	}
+
+	/**
+	 * 다른 사용자가 시작한 업로드의 파트·완료는 PutObject, 중단은 AbortMultipartUpload 로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyCompleteMultipart() {
+		test.testBucketPolicyCompleteMultipart();
+		testV2.testBucketPolicyCompleteMultipart();
+	}
+
+	/**
+	 * GetObjectAttributes 가 s3:GetObjectAttributes 로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyGetObjectAttributes() throws MalformedURLException {
+		test.testBucketPolicyGetObjectAttributes();
+		testV2.testBucketPolicyGetObjectAttributes();
+	}
+
+	/**
+	 * 수명주기·암호화·Object Lock 설정과 PutBucketAcl 액션이 정책대로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyBucketConfigActionsMore() {
+		test.testBucketPolicyBucketConfigActionsMore();
+		testV2.testBucketPolicyBucketConfigActionsMore();
+	}
+
+	/**
+	 * 버킷 소유자가 아닌 사용자는 정책 권한을 받아도 정책을 다룰 수 없는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyManagePolicyByOther() {
+		test.testBucketPolicyManagePolicyByOther();
+		testV2.testBucketPolicyManagePolicyByOther();
+	}
+
+	/**
+	 * presigned URL 요청에도 서명한 사용자 기준으로 정책이 적용되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyPresigned() throws MalformedURLException {
+		test.testBucketPolicyPresigned();
+		testV2.testBucketPolicyPresigned();
+	}
+
+	/**
+	 * POST 업로드에도 정책의 Allow·Deny 가 적용되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyPostObject() throws MalformedURLException {
+		test.testBucketPolicyPostObject();
+		testV2.testBucketPolicyPostObject();
+	}
 }
