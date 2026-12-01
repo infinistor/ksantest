@@ -443,4 +443,40 @@ class Crt {
 	void testCrtPutObjectTrailerOnly() {
 		testV2.testCrtPutObjectTrailerOnly();
 	}
+
+	/**
+	 * 업로드 중 본문이 실패하면 CRT 가 멀티파트 업로드를 중단해 남은 업로드가 없는지 확인
+	 */
+	@Test
+	@Tag("AutoMultipart")
+	void testCrtMultipartAbortOnFailure() {
+		testV2.testCrtMultipartAbortOnFailure();
+	}
+
+	/**
+	 * 단일·자동 멀티파트 업로드에 스토리지 클래스가 전달되는지 확인
+	 */
+	@Test
+	@Tag("AutoMultipart")
+	void testCrtMultipartStorageClass() {
+		testV2.testCrtMultipartStorageClass();
+	}
+
+	/**
+	 * 단일 PUT 의 Content-MD5 판정과, 자동 멀티파트에 전체 Content-MD5 를 줬을 때 동작 확인
+	 */
+	@Test
+	@Tag("AutoMultipart")
+	void testCrtPutObjectContentMd5() {
+		testV2.testCrtPutObjectContentMd5();
+	}
+
+	/**
+	 * 병렬 GET 에도 response-* 응답 헤더 덮어쓰기가 반영되는지 확인
+	 */
+	@Test
+	@Tag("ParallelGet")
+	void testCrtGetObjectResponseOverride() {
+		testV2.testCrtGetObjectResponseOverride();
+	}
 }

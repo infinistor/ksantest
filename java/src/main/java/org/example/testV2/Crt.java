@@ -17,13 +17,17 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import org.apache.hc.core5.http.HttpStatus;
@@ -33,6 +37,8 @@ import org.example.Utility.CheckSum;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.reactivestreams.Subscriber;
+import org.reactivestreams.Subscription;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseBytes;
@@ -59,6 +65,7 @@ import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.TaggingDirective;
 import software.amazon.awssdk.services.s3.model.Type;
 
@@ -1187,6 +1194,144 @@ public class Crt extends TestBase {
 			var head = client.headObject(h -> h.bucket(bucketName).key(key).checksumMode(ChecksumMode.ENABLED));
 			assertEquals(expected, head.checksumCRC32(), key);
 			assertEquals(ChecksumType.FULL_OBJECT, head.checksumType(), key);
+		}
+	}
+
+	// endregion
+
+	// region 보강
+
+	/** limit 바이트까지 내보낸 뒤 에러를 내는 본문. 길이는 total 로 알린다 */
+	static AsyncRequestBody failingBody(long total, long limit) {
+		return new AsyncRequestBody() {
+			@Override
+			public Optional<Long> contentLength() {
+				return Optional.of(total);
+			}
+
+			@Override
+			public void subscribe(Subscriber<? super ByteBuffer> subscriber) {
+				subscriber.onSubscribe(new Subscription() {
+					long sent = 0;
+					boolean done = false;
+
+					@Override
+					public synchronized void request(long n) {
+						for (var i = 0L; i < n && !done; i++) {
+							if (sent >= limit) {
+								done = true;
+								subscriber.onError(new IOException("body failed at " + sent));
+								return;
+							}
+							var size = (int) Math.min(64 * MainData.KB, limit - sent);
+							sent += size;
+							subscriber.onNext(ByteBuffer.wrap(randomBytes(size)));
+						}
+					}
+
+					@Override
+					public synchronized void cancel() {
+						done = true;
+					}
+				});
+			}
+		};
+	}
+
+	@Test
+	@Tag("AutoMultipart")
+	public void testCrtMultipartAbortOnFailure() {
+		var client = getClient();
+		var bucketName = createBucket(client, 46);
+		var key = "abort";
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 12 MiB 라고 알리고 7 MiB 지점에서 본문이 실패하면 업로드가 실패한다
+			assertThrows(Exception.class, () -> crtJoin(crt.putObject(p -> p.bucket(bucketName).key(key),
+					failingBody(2L * PART_SIZE + 2 * MainData.MB, PART_SIZE + 2L * MainData.MB))));
+		}
+
+		// CRT 가 AbortMultipartUpload 로 정리해 남은 업로드와 오브젝트가 없다
+		var uploads = client.listMultipartUploads(l -> l.bucket(bucketName)).uploads();
+		for (var i = 0; i < 5 && !uploads.isEmpty(); i++) {
+			delay(1000);
+			uploads = client.listMultipartUploads(l -> l.bucket(bucketName)).uploads();
+		}
+		assertEquals(List.of(), uploads.stream().map(u -> u.key()).toList());
+		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
+	}
+
+	@Test
+	@Tag("AutoMultipart")
+	public void testCrtMultipartStorageClass() {
+		var client = getClient();
+		var bucketName = createBucket(client, 47);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 단일 PUT 과 자동 멀티파트 모두 스토리지 클래스가 전달된다
+			for (var size : List.of(100, PART_SIZE + 1)) {
+				var key = "storage-class-" + size;
+				var data = randomBytes(size);
+				crtPut(crt, p -> p.bucket(bucketName).key(key).storageClass(StorageClass.STANDARD_IA), data);
+				assertEquals(StorageClass.STANDARD_IA,
+						client.headObject(h -> h.bucket(bucketName).key(key)).storageClass(), key);
+				checkContent(client, crt, bucketName, key, data);
+			}
+		}
+	}
+
+	@Test
+	@Tag("AutoMultipart")
+	public void testCrtPutObjectContentMd5() {
+		var client = getClient();
+		var bucketName = createBucket(client, 48);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 단일 PUT: 맞는 Content-MD5 는 저장, 틀리면 400 BadDigest
+			var small = randomBytes(100);
+			crtPut(crt, p -> p.bucket(bucketName).key("single").contentMD5(md5Base64(small)), small);
+			checkContent(client, crt, bucketName, "single", small);
+			assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.BAD_DIGEST, () -> crtPut(crt,
+					p -> p.bucket(bucketName).key("single-bad").contentMD5(md5Base64(randomBytes(10))), small));
+
+			// 자동 멀티파트: 오브젝트 전체의 Content-MD5 를 줘도 업로드된다
+			var large = randomBytes(PART_SIZE + 1);
+			crtPut(crt, p -> p.bucket(bucketName).key("multipart").contentMD5(md5Base64(large)), large);
+			checkContent(client, crt, bucketName, "multipart", large);
+		}
+	}
+
+	static String md5Base64(byte[] data) {
+		try {
+			return Base64.getEncoder().encodeToString(MessageDigest.getInstance("MD5").digest(data));
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
+	}
+
+	@Test
+	@Tag("ParallelGet")
+	public void testCrtGetObjectResponseOverride() {
+		var client = getClient();
+		var bucketName = createBucket(client, 49);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 나눠 받는 크기여도 response-* 덮어쓰기가 최종 응답에 반영된다
+			for (var size : List.of(100, 2 * PART_SIZE + 1)) {
+				var key = "override-" + size;
+				var data = randomBytes(size);
+				client.putObject(p -> p.bucket(bucketName).key(key).contentType("text/plain"),
+						RequestBody.fromBytes(data));
+
+				var get = crtGet(crt, g -> g.bucket(bucketName).key(key).responseContentType("text/x-override")
+						.responseContentDisposition("attachment; filename=override.bin")
+						.responseCacheControl("no-cache").responseContentLanguage("ko-KR"));
+				assertEquals("text/x-override", get.response().contentType(), key);
+				assertEquals("attachment; filename=override.bin", get.response().contentDisposition(), key);
+				assertEquals("no-cache", get.response().cacheControl(), key);
+				assertEquals("ko-KR", get.response().contentLanguage(), key);
+				assertArrayEquals(data, get.asByteArray(), key);
+			}
 		}
 	}
 
