@@ -12,6 +12,7 @@ package org.example.test;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -27,6 +28,10 @@ import com.amazonaws.AmazonServiceException;
 import com.amazonaws.services.s3.model.AbortMultipartUploadRequest;
 import com.amazonaws.services.s3.model.BucketVersioningConfiguration;
 import com.amazonaws.services.s3.model.CompleteMultipartUploadRequest;
+import com.amazonaws.services.s3.model.CompleteMultipartUploadResult;
+import com.amazonaws.services.s3.model.ListVersionsRequest;
+import com.amazonaws.services.s3.model.S3ObjectSummary;
+import com.amazonaws.services.s3.model.S3VersionSummary;
 import com.amazonaws.services.s3.model.CopyPartRequest;
 import com.amazonaws.services.s3.model.InitiateMultipartUploadRequest;
 import com.amazonaws.services.s3.model.ListMultipartUploadsRequest;
@@ -1063,5 +1068,78 @@ public class Multipart extends TestBase {
 
 		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
 				() -> client.getObject(new GetObjectRequest(bucketName, key).withPartNumber(3)));
+	}
+
+	private static final List<String> SAME_KEY_BODIES = List.of("a".repeat(MainData.KB), "b".repeat(MainData.KB),
+			"c".repeat(MainData.KB));
+
+	/** 같은 키로 업로드 3개(a, b, c)를 모두 열고 파트를 올린 뒤 a, b, c 순으로 완료한다. */
+	private List<CompleteMultipartUploadResult> completeSameKeyUploads(AmazonS3 client, String bucketName,
+			String key) {
+		var uploadIds = new ArrayList<String>();
+		for (var i = 0; i < SAME_KEY_BODIES.size(); i++)
+			uploadIds.add(client.initiateMultipartUpload(new InitiateMultipartUploadRequest(bucketName, key))
+					.getUploadId());
+
+		var parts = new ArrayList<PartETag>();
+		for (var i = 0; i < SAME_KEY_BODIES.size(); i++)
+			parts.add(client.uploadPart(partRequest(bucketName, key, uploadIds.get(i), 1, SAME_KEY_BODIES.get(i)))
+					.getPartETag());
+		assertEquals(3,
+				client.listMultipartUploads(new ListMultipartUploadsRequest(bucketName)).getMultipartUploads().size());
+
+		var results = new ArrayList<CompleteMultipartUploadResult>();
+		for (var i = 0; i < SAME_KEY_BODIES.size(); i++)
+			results.add(client.completeMultipartUpload(
+					new CompleteMultipartUploadRequest(bucketName, key, uploadIds.get(i), List.of(parts.get(i)))));
+		assertEquals(0,
+				client.listMultipartUploads(new ListMultipartUploadsRequest(bucketName)).getMultipartUploads().size());
+		return results;
+	}
+
+	@Test
+	@Tag("OverWrite")
+	public void testMultipartUploadSameKeyCompleteOrder() {
+		var key = "testMultipartUploadSameKeyCompleteOrder";
+		var client = getClient();
+		var bucketName = createBucket(client, 67);
+
+		var results = completeSameKeyUploads(client, bucketName, key);
+
+		// 마지막에 완료한 c 가 남는다
+		var response = client.getObject(bucketName, key);
+		assertEquals(results.get(2).getETag(), response.getObjectMetadata().getETag());
+		assertEquals(SAME_KEY_BODIES.get(2), getBody(response.getObjectContent()));
+		var keys = client.listObjectsV2(bucketName).getObjectSummaries().stream().map(S3ObjectSummary::getKey)
+				.toList();
+		assertEquals(List.of(key), keys);
+	}
+
+	@Test
+	@Tag("Versioning")
+	public void testMultipartUploadSameKeyCompleteOrderVersioning() {
+		var key = "testMultipartUploadSameKeyCompleteOrderVersioning";
+		var client = getClient();
+		var bucketName = createBucket(client, 68);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningConfiguration.ENABLED);
+
+		var results = completeSameKeyUploads(client, bucketName, key);
+		var versionIds = results.stream().map(CompleteMultipartUploadResult::getVersionId).toList();
+		for (var versionId : versionIds)
+			assertNotNull(versionId);
+
+		// 완료한 순서대로 a, b, c 버전이 쌓이고 c 가 최신이다
+		var versions = client.listVersions(new ListVersionsRequest().withBucketName(bucketName))
+				.getVersionSummaries();
+		assertEquals(List.of(versionIds.get(2), versionIds.get(1), versionIds.get(0)),
+				versions.stream().map(S3VersionSummary::getVersionId).toList());
+		assertEquals(List.of(true, false, false), versions.stream().map(S3VersionSummary::isLatest).toList());
+
+		for (var i = 0; i < versionIds.size(); i++) {
+			var response = client.getObject(new GetObjectRequest(bucketName, key, versionIds.get(i)));
+			assertEquals(results.get(i).getETag(), response.getObjectMetadata().getETag());
+			assertEquals(SAME_KEY_BODIES.get(i), getBody(response.getObjectContent()));
+		}
+		assertEquals(SAME_KEY_BODIES.get(2), getBody(client.getObject(bucketName, key).getObjectContent()));
 	}
 }

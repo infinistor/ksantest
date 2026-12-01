@@ -685,4 +685,25 @@ class Multipart {
 		test.testMultipartGetPartNumber();
 		testV2.testMultipartGetPartNumber();
 	}
+
+	/**
+	 * 같은 키로 멀티파트 업로드 3개를 열고 a, b, c 순으로 완료하면 마지막에 완료한 c 가 남는지 확인
+	 */
+	@Test
+	@Tag("OverWrite")
+	void testMultipartUploadSameKeyCompleteOrder() {
+		test.testMultipartUploadSameKeyCompleteOrder();
+		testV2.testMultipartUploadSameKeyCompleteOrder();
+	}
+
+	/**
+	 * 버전 관리 버킷에서 같은 키로 멀티파트 업로드 3개를 열고 a, b, c 순으로 완료하면
+	 * 완료한 순서대로 버전이 쌓이고 c 가 최신인지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testMultipartUploadSameKeyCompleteOrderVersioning() {
+		test.testMultipartUploadSameKeyCompleteOrderVersioning();
+		testV2.testMultipartUploadSameKeyCompleteOrderVersioning();
+	}
 }

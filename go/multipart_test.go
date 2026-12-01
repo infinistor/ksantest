@@ -1387,3 +1387,108 @@ func TestMultipartGetPartNumber(t *testing.T) {
 	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(3)})
 	assertS3Error(t, err, 416, "InvalidPartNumber")
 }
+
+var sameKeyBodies = []string{strings.Repeat("a", 1024), strings.Repeat("b", 1024), strings.Repeat("c", 1024)}
+
+// completeSameKeyUploads는 같은 키로 업로드 3개(a, b, c)를 모두 열고 파트를 올린 뒤 a, b, c 순으로 완료한다.
+func completeSameKeyUploads(t *testing.T, client *s3.Client, bucket, key string) []*s3.CompleteMultipartUploadOutput {
+	t.Helper()
+	ctx := context.Background()
+	uploadIDs := make([]*string, len(sameKeyBodies))
+	for index := range sameKeyBodies {
+		uploadIDs[index] = createUpload(t, client, bucket, key)
+	}
+	etags := make([]*string, len(sameKeyBodies))
+	for index, body := range sameKeyBodies {
+		etags[index] = uploadPartETag(t, client, bucket, key, uploadIDs[index], 1, []byte(body))
+	}
+	listed, err := client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Uploads) != 3 {
+		t.Fatalf("열린 업로드 수=%d want=3", len(listed.Uploads))
+	}
+
+	outputs := make([]*s3.CompleteMultipartUploadOutput, len(sameKeyBodies))
+	for index := range sameKeyBodies {
+		out, err := completeUploadCall(client, bucket, key, uploadIDs[index], completedPart(1, etags[index]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		outputs[index] = out
+	}
+	listed, err = client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Uploads) != 0 {
+		t.Fatalf("남은 업로드 수=%d want=0", len(listed.Uploads))
+	}
+	return outputs
+}
+
+// 같은 키로 멀티파트 업로드 3개를 열고 a, b, c 순으로 완료하면 마지막에 완료한 c 가 남는지 확인
+func TestMultipartUploadSameKeyCompleteOrder(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 67), "TestMultipartUploadSameKeyCompleteOrder"
+
+	outputs := completeSameKeyUploads(t, s.client, b, key)
+
+	// 마지막에 완료한 c 가 남는다
+	got, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if aws.ToString(got.ETag) != aws.ToString(outputs[2].ETag) || body != sameKeyBodies[2] {
+		t.Fatalf("GetObject ETag=%q want=%q body 앞글자=%q", aws.ToString(got.ETag), aws.ToString(outputs[2].ETag), body[:1])
+	}
+	listed, err := s.client.ListObjectsV2(context.Background(), &s3.ListObjectsV2Input{Bucket: aws.String(b)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Contents) != 1 || aws.ToString(listed.Contents[0].Key) != key {
+		t.Fatalf("오브젝트 수=%d want=1", len(listed.Contents))
+	}
+}
+
+// 버전 관리 버킷에서 같은 키로 멀티파트 업로드 3개를 a, b, c 순으로 완료하면 그 순서대로 버전이 쌓이는지 확인
+func TestMultipartUploadSameKeyCompleteOrderVersioning(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 68), "TestMultipartUploadSameKeyCompleteOrderVersioning"
+	checkConfigureVersioningRetry(t, s, b, types.BucketVersioningStatusEnabled)
+
+	outputs := completeSameKeyUploads(t, s.client, b, key)
+	versionIDs := make([]string, len(outputs))
+	for index, out := range outputs {
+		versionIDs[index] = aws.ToString(out.VersionId)
+		if versionIDs[index] == "" {
+			t.Fatalf("업로드 %d 의 VersionId 가 비었다", index)
+		}
+	}
+
+	// 완료한 순서대로 a, b, c 버전이 쌓이고 c 가 최신이다
+	listed, err := s.client.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{Bucket: aws.String(b)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := make([]string, 0, len(listed.Versions))
+	gotLatest := make([]bool, 0, len(listed.Versions))
+	for _, version := range listed.Versions {
+		gotIDs = append(gotIDs, aws.ToString(version.VersionId))
+		gotLatest = append(gotLatest, aws.ToBool(version.IsLatest))
+	}
+	wantIDs := []string{versionIDs[2], versionIDs[1], versionIDs[0]}
+	if !slices.Equal(gotIDs, wantIDs) || !slices.Equal(gotLatest, []bool{true, false, false}) {
+		t.Fatalf("버전 목록=%v IsLatest=%v want=%v", gotIDs, gotLatest, wantIDs)
+	}
+
+	for index, versionID := range versionIDs {
+		got, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(versionID)})
+		if aws.ToString(got.ETag) != aws.ToString(outputs[index].ETag) || body != sameKeyBodies[index] {
+			t.Fatalf("버전 %d ETag=%q want=%q", index, aws.ToString(got.ETag), aws.ToString(outputs[index].ETag))
+		}
+	}
+	if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}); body != sameKeyBodies[2] {
+		t.Fatal("최신 버전이 c 가 아니다")
+	}
+}

@@ -1730,5 +1730,80 @@ namespace s3tests.Test
 			AssertS3Error(HttpStatusCode.RequestedRangeNotSatisfiable, MainData.INVALID_PART_NUMBER,
 				() => client.GetObject(bucketName, key, partNumber: 3));
 		}
+
+		private static readonly string[] SameKeyBodies = [new string('a', MainData.KB), new string('b', MainData.KB),
+			new string('c', MainData.KB)];
+
+		/// <summary>같은 키로 업로드 3개(a, b, c)를 모두 열고 파트를 올린 뒤 a, b, c 순으로 완료한다.</summary>
+		private static List<CompleteMultipartUploadResponse> CompleteSameKeyUploads(S3Client client, string bucketName, string key)
+		{
+			var uploadIds = new List<string>();
+			foreach (var _ in SameKeyBodies)
+				uploadIds.Add(client.InitiateMultipartUpload(bucketName, key).UploadId);
+
+			var parts = new List<PartETag>();
+			for (var i = 0; i < SameKeyBodies.Length; i++)
+				parts.Add(new PartETag(1, client.UploadPart(bucketName, key, uploadIds[i], SameKeyBodies[i], 1).ETag));
+			Assert.Equal(3, client.ListMultipartUploads(bucketName).MultipartUploads.Count);
+
+			var responses = new List<CompleteMultipartUploadResponse>();
+			for (var i = 0; i < SameKeyBodies.Length; i++)
+				responses.Add(client.CompleteMultipartUpload(bucketName, key, uploadIds[i], [parts[i]]));
+			Assert.Empty(client.ListMultipartUploads(bucketName).MultipartUploads ?? []);
+			return responses;
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Multipart")]
+		[Trait(MainData.Minor, "OverWrite")]
+		[Trait(MainData.Explanation, "같은 키로 멀티파트 업로드 3개를 열고 a, b, c 순으로 완료하면 마지막에 완료한 c 가 남는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestMultipartUploadSameKeyCompleteOrder()
+		{
+			TestId = 67;
+			var key = "TestMultipartUploadSameKeyCompleteOrder";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			var responses = CompleteSameKeyUploads(client, bucketName, key);
+
+			// 마지막에 완료한 c 가 남는다
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal(responses[2].ETag, response.ETag);
+			Assert.Equal(SameKeyBodies[2], GetBody(response));
+			Assert.Equal([key], GetKeys(client.ListObjectsV2(bucketName)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Multipart")]
+		[Trait(MainData.Minor, "Versioning")]
+		[Trait(MainData.Explanation, "버전 관리 버킷에서 같은 키로 멀티파트 업로드 3개를 a, b, c 순으로 완료하면 그 순서대로 버전이 쌓이는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestMultipartUploadSameKeyCompleteOrderVersioning()
+		{
+			TestId = 68;
+			var key = "TestMultipartUploadSameKeyCompleteOrderVersioning";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			var responses = CompleteSameKeyUploads(client, bucketName, key);
+			var versionIds = responses.ConvertAll(r => r.VersionId);
+			foreach (var versionId in versionIds)
+				Assert.NotNull(versionId);
+
+			// 완료한 순서대로 a, b, c 버전이 쌓이고 c 가 최신이다
+			var versions = GetVersions(client.ListVersions(bucketName).Versions);
+			Assert.Equal([versionIds[2], versionIds[1], versionIds[0]], versions.ConvertAll(v => v.VersionId));
+			Assert.Equal([true, false, false], versions.ConvertAll(v => v.IsLatest ?? false));
+
+			for (var i = 0; i < versionIds.Count; i++)
+			{
+				var response = client.GetObject(bucketName, key, versionId: versionIds[i]);
+				Assert.Equal(responses[i].ETag, response.ETag);
+				Assert.Equal(SameKeyBodies[i], GetBody(response));
+			}
+			Assert.Equal(SameKeyBodies[2], GetBody(client.GetObject(bucketName, key)));
+		}
 	}
 }

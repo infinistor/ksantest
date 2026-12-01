@@ -1723,3 +1723,63 @@ class TestMultipart(S3TestBase):
         self.assert_client_error(
             lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=3), 416, md.INVALID_PART_NUMBER
         )
+
+    _SAME_KEY_BODIES = ["a" * md.KB, "b" * md.KB, "c" * md.KB]
+
+    def _complete_same_key_uploads(self, client, bucket_name: str, key: str) -> list:
+        """같은 키로 업로드 3개(a, b, c)를 모두 열고 파트를 올린 뒤 a, b, c 순으로 완료한다."""
+        upload_ids = [
+            client.create_multipart_upload(Bucket=bucket_name, Key=key)["UploadId"] for _ in self._SAME_KEY_BODIES
+        ]
+        etags = [
+            client.upload_part(
+                Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=1, Body=body.encode("utf-8")
+            )["ETag"]
+            for upload_id, body in zip(upload_ids, self._SAME_KEY_BODIES)
+        ]
+        assert len(client.list_multipart_uploads(Bucket=bucket_name).get("Uploads", [])) == 3
+
+        responses = [
+            client.complete_multipart_upload(
+                Bucket=bucket_name, Key=key, UploadId=upload_id, MultipartUpload=self._parts((1, etag))
+            )
+            for upload_id, etag in zip(upload_ids, etags)
+        ]
+        assert not client.list_multipart_uploads(Bucket=bucket_name).get("Uploads")
+        return responses
+
+    @pytest.mark.tag("OverWrite")
+    def test_multipart_upload_same_key_complete_order(self):
+        key = "test_multipart_upload_same_key_complete_order"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 67)
+
+        responses = self._complete_same_key_uploads(client, bucket_name, key)
+
+        # 마지막에 완료한 c 가 남는다
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["ETag"] == responses[2]["ETag"]
+        assert self.get_body(response) == self._SAME_KEY_BODIES[2]
+        assert self.get_keys(client.list_objects_v2(Bucket=bucket_name).get("Contents")) == [key]
+
+    @pytest.mark.tag("Versioning")
+    def test_multipart_upload_same_key_complete_order_versioning(self):
+        key = "test_multipart_upload_same_key_complete_order_versioning"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 68)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        responses = self._complete_same_key_uploads(client, bucket_name, key)
+        version_ids = [response.get("VersionId") for response in responses]
+        assert all(version_ids)
+
+        # 완료한 순서대로 a, b, c 버전이 쌓이고 c 가 최신이다
+        versions = client.list_object_versions(Bucket=bucket_name)["Versions"]
+        assert [version["VersionId"] for version in versions] == version_ids[::-1]
+        assert [version["IsLatest"] for version in versions] == [True, False, False]
+
+        for version_id, body, completed in zip(version_ids, self._SAME_KEY_BODIES, responses):
+            response = client.get_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+            assert response["ETag"] == completed["ETag"]
+            assert self.get_body(response) == body
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == self._SAME_KEY_BODIES[2]
