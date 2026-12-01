@@ -1183,4 +1183,54 @@ class Policy {
 		test.testBucketPolicyServerSideEncryption();
 		testV2.testBucketPolicyServerSideEncryption();
 	}
+
+	/**
+	 * aws:PrincipalArn·aws:userid 조건과 ArnEquals·ArnLike 연산자 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyPrincipalArnCondition() {
+		test.testBucketPolicyPrincipalArnCondition();
+		testV2.testBucketPolicyPrincipalArnCondition();
+	}
+
+	/**
+	 * Resource 의 정책 변수가 요청한 주체 값으로 바뀌는지 확인
+	 */
+	@Test
+	@Tag("Variable")
+	void testBucketPolicyVariable() {
+		test.testBucketPolicyVariable();
+		testV2.testBucketPolicyVariable();
+	}
+
+	/**
+	 * 서비스 주체가 저장되고 사용자 요청에는 맞지 않는지 확인
+	 */
+	@Test
+	@Tag("Principal")
+	void testBucketPolicyServicePrincipal() {
+		test.testBucketPolicyServicePrincipal();
+		testV2.testBucketPolicyServicePrincipal();
+	}
+
+	/**
+	 * Sid 중복·공백·기호가 그대로 저장되는지 확인
+	 */
+	@Test
+	@Tag("Sid")
+	void testBucketPolicySid() {
+		test.testBucketPolicySid();
+		testV2.testBucketPolicySid();
+	}
+
+	/**
+	 * IPv6 범위 조건의 저장과 판정 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyIpv6() {
+		test.testBucketPolicyIpv6();
+		testV2.testBucketPolicyIpv6();
+	}
 }

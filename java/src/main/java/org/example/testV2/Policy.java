@@ -3500,4 +3500,169 @@ public class Policy extends TestBase {
 		assertEquals(List.of(), unexpected);
 	}
 	// endregion
+
+	// region 추가 규칙 (AWS 실측 기준)
+
+	/** 모든 주체에 GetObject 를 허용하고 condition 으로 좁히는 정책을 넣은, 오브젝트 k 가 있는 버킷 */
+	String createAnyPrincipalBucketWith(S3Client client, int testId, JsonObject condition) {
+		var bucketName = createBucketCannedAcl(client, testId);
+		client.putObject(p -> p.bucket(bucketName).key("k"), RequestBody.fromString("x"));
+		putPolicy(client, bucketName, with(with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+				MainData.POLICY_PRINCIPAL, "*"), MainData.POLICY_CONDITION, condition));
+		return bucketName;
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyPrincipalArnCondition() {
+		var client = getClient();
+		var altId = getWrongOwner();
+		// 주체 ARN·사용자 ID 조건별로 버킷을 만든다. AWS 의 서브 사용자는 계정 root 다
+		var conditions = new LinkedHashMap<String, JsonObject>();
+		conditions.put("ArnEquals root", conditionOf("ArnEquals", "aws:PrincipalArn", rootArnOf(altId)));
+		conditions.put("ArnLike 계정:*", conditionOf("ArnLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":*"));
+		conditions.put("ArnLike user/*",
+				conditionOf("ArnLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":user/*"));
+		conditions.put("ArnEquals 소유자 root", conditionOf("ArnEquals", "aws:PrincipalArn", rootArnOf(getOwner())));
+		conditions.put("StringEquals aws:userid", conditionOf("StringEquals", "aws:userid", altId));
+		var allowed = List.of("ArnEquals root", "ArnLike 계정:*", "StringEquals aws:userid");
+
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : conditions.entrySet())
+			buckets.put(entry.getKey(), createAnyPrincipalBucketWith(client, 114, entry.getValue()));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var label = entry.getKey();
+			var bucketName = entry.getValue();
+			var altClient = getAltClient();
+			var publicClient = getPublicClient();
+			checkAccess(unexpected, label + " 서브 사용자", allowed.contains(label),
+					() -> altClient.getObject(g -> g.bucket(bucketName).key("k")));
+			// 익명 요청에는 주체 ARN 이 없다
+			checkAccess(unexpected, label + " 익명", false,
+					() -> publicClient.getObject(g -> g.bucket(bucketName).key("k")));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Variable")
+	public void testBucketPolicyVariable() {
+		var client = getClient();
+		var altId = getWrongOwner();
+		// Resource 의 정책 변수는 요청한 주체의 값으로 바뀐다. root 계정에는 aws:username 이 없다
+		var variables = List.of("${aws:userid}", "${aws:PrincipalAccount}", "${aws:username}");
+		var buckets = new LinkedHashMap<String, String>();
+		for (var variable : variables) {
+			var bucketName = createBucket(client, 115);
+			for (var key : List.of(altId + "/a", "other/a"))
+				client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("x"));
+			var statement = statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/" + variable + "/*"));
+			statement.add(MainData.POLICY_PRINCIPAL, altAccountPrincipal());
+			putPolicy(client, bucketName, statement);
+			buckets.put(variable, bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var variable = entry.getKey();
+			var bucketName = entry.getValue();
+			var altClient = getAltClient();
+			checkAccess(unexpected, variable + " 자기 경로", !variable.equals("${aws:username}"),
+					() -> altClient.getObject(g -> g.bucket(bucketName).key(altId + "/a")));
+			checkAccess(unexpected, variable + " 다른 경로", false,
+					() -> altClient.getObject(g -> g.bucket(bucketName).key("other/a")));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Principal")
+	public void testBucketPolicyServicePrincipal() {
+		var client = getClient();
+		var bucketName = createBucket(client, 116);
+		// 서버 접근 로그 버킷 정책에 쓰는 서비스 주체는 그대로 저장된다
+		var principal = jsonObjectOf("Service", "logging.s3.amazonaws.com");
+		var statement = statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*"));
+		statement.add(MainData.POLICY_PRINCIPAL, principal);
+		putPolicy(client, bucketName, statement);
+		assertEquals(principal, storedPrincipal(client, bucketName, 0));
+		waitPolicyPropagation();
+
+		// 서비스 주체 허용은 사용자 요청에 맞지 않는다
+		var altClient = getAltClient();
+		assertDenied(() -> altClient.putObject(p -> p.bucket(bucketName).key("new"), RequestBody.fromString("x")));
+
+		// 없는 서비스 이름은 거부된다
+		var invalid = statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*"));
+		invalid.add(MainData.POLICY_PRINCIPAL, jsonObjectOf("Service", "not-a-service"));
+		assertMalformedPolicy(client, bucketName, policyDocumentOf(invalid));
+	}
+
+	@Test
+	@Tag("Sid")
+	public void testBucketPolicySid() {
+		var client = getClient();
+		var bucketName = createBucket(client, 117);
+		// Sid 는 겹치거나 공백·기호가 있어도 저장된다
+		var sids = List.of("same", "same", "has space", "has-dash_x");
+		var statements = new JsonObject[sids.size()];
+		for (int i = 0; i < sids.size(); i++) {
+			statements[i] = denyStatement(bucketName);
+			statements[i].addProperty("Sid", sids.get(i));
+		}
+		putPolicy(client, bucketName, statements);
+
+		var stored = JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(bucketName)).policy())
+				.getAsJsonObject().getAsJsonArray(MainData.POLICY_STATEMENT);
+		var storedSids = new ArrayList<String>();
+		for (var statement : stored)
+			storedSids.add(statement.getAsJsonObject().get("Sid").getAsString());
+		assertEquals(sids, storedSids);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyIpv6() {
+		var client = getClient();
+		var bucketName = createBucket(client, 118);
+		// 형식이 틀린 IPv6 는 거부된다
+		for (var invalid : List.of("2001:db8::/129", "2001:zz8::/32")) {
+			var statement = with(denyStatement(bucketName), MainData.POLICY_CONDITION,
+					conditionOf("IpAddress", "aws:SourceIp", invalid));
+			assertMalformedPolicy(client, bucketName, policyDocumentOf(statement));
+		}
+
+		// IPv6 범위는 넣은 모양 그대로 저장된다. 테스트 요청은 IPv4 라 IPv6 범위와 맞지 않는다
+		var ranges = new LinkedHashMap<String, Object>();
+		ranges.put("IPv6", "2001:db8::/32");
+		ranges.put("IPv6 전체", "::/0");
+		ranges.put("IPv4+IPv6", List.of("0.0.0.0/0", "2001:db8::/32"));
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : ranges.entrySet()) {
+			var target = createBucket(client, 118);
+			client.putObject(p -> p.bucket(target).key("k"), RequestBody.fromString("x"));
+			var condition = jsonObjectOf("IpAddress", jsonObjectOf("aws:SourceIp", entry.getValue()));
+			var statement = with(statementOf("Allow", "s3:GetObject", arnOf(target + "/*")),
+					MainData.POLICY_CONDITION, condition);
+			putPolicy(client, target, statement);
+			var stored = JsonParser.parseString(client.getBucketPolicy(g -> g.bucket(target)).policy())
+					.getAsJsonObject().getAsJsonArray(MainData.POLICY_STATEMENT).get(0).getAsJsonObject();
+			assertEquals(condition, stored.get(MainData.POLICY_CONDITION), entry.getKey());
+			buckets.put(entry.getKey(), target);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var altClient = getAltClient();
+			checkAccess(unexpected, entry.getKey(), entry.getKey().equals("IPv4+IPv6"),
+					() -> altClient.getObject(g -> g.bucket(entry.getValue()).key("k")));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+	// endregion
 }

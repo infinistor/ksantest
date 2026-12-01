@@ -4085,5 +4085,178 @@ namespace s3tests.Test
 			Assert.Empty(unexpected);
 		}
 		#endregion
+
+		#region 추가 규칙 (AWS 실측 기준)
+
+		/// <summary>모든 주체에 GetObject 를 허용하고 condition 으로 좁히는 정책을 넣은, 오브젝트 k 가 있는 버킷</summary>
+		private string NewAnyPrincipalBucketWith(S3Client client, JObject condition)
+		{
+			var bucketName = GetNewBucketCannedAcl(client);
+			client.PutObject(bucketName, "k", body: "x");
+			PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName), principal: "*", condition: condition));
+			return bucketName;
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "aws:PrincipalArn(ArnEquals, ArnLike)과 aws:userid 조건이 요청한 주체로 판정되고 익명 요청은 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyPrincipalArnCondition()
+		{
+			TestId = 114;
+			var client = GetClient();
+			var altId = WrongOwner;
+			// 주체 ARN·사용자 ID 조건별로 버킷을 만든다. AWS 의 서브 사용자는 계정 root 다
+			var conditions = new List<(string Label, JObject Condition)>()
+			{
+				("ArnEquals root", Condition("ArnEquals", "aws:PrincipalArn", RootArnOf(altId))),
+				("ArnLike 계정:*", Condition("ArnLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":*")),
+				("ArnLike user/*", Condition("ArnLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":user/*")),
+				("ArnEquals 소유자 root", Condition("ArnEquals", "aws:PrincipalArn", RootArnOf(Owner))),
+				("StringEquals aws:userid", Condition("StringEquals", "aws:userid", altId)),
+			};
+			var allowed = new List<string>() { "ArnEquals root", "ArnLike 계정:*", "StringEquals aws:userid" };
+
+			var buckets = new List<(string Label, string BucketName)>();
+			foreach (var (label, condition) in conditions)
+				buckets.Add((label, NewAnyPrincipalBucketWith(client, condition)));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName) in buckets)
+			{
+				var altClient = GetAltClient();
+				var publicClient = GetPublicClient();
+				CheckAccess(unexpected, label + " 서브 사용자", allowed.Contains(label), () => altClient.GetObject(bucketName, "k"));
+				// 익명 요청에는 주체 ARN 이 없다
+				CheckAccess(unexpected, label + " 익명", false, () => publicClient.GetObject(bucketName, "k"));
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Variable")]
+		[Trait(MainData.Explanation, "Resource 의 정책 변수(aws:userid, aws:PrincipalAccount, aws:username)가 요청한 주체의 값으로 바뀌는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyVariable()
+		{
+			TestId = 115;
+			var client = GetClient();
+			var altId = WrongOwner;
+			// Resource 의 정책 변수는 요청한 주체의 값으로 바뀐다. root 계정에는 aws:username 이 없다
+			var variables = new List<string>() { "${aws:userid}", "${aws:PrincipalAccount}", "${aws:username}" };
+			var buckets = new List<(string Variable, string BucketName)>();
+			foreach (var variable in variables)
+			{
+				var bucketName = GetNewBucket(client);
+				foreach (var key in new[] { altId + "/a", "other/a" })
+					client.PutObject(bucketName, key, body: "x");
+				PutPolicy(client, bucketName,
+					Statement("Allow", "s3:GetObject", ObjectArn(bucketName, variable + "/*"), principal: AltAccountPrincipal()));
+				buckets.Add((variable, bucketName));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (variable, bucketName) in buckets)
+			{
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, variable + " 자기 경로", variable != "${aws:username}", () => altClient.GetObject(bucketName, altId + "/a"));
+				CheckAccess(unexpected, variable + " 다른 경로", false, () => altClient.GetObject(bucketName, "other/a"));
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Principal")]
+		[Trait(MainData.Explanation, "서비스 주체(logging.s3.amazonaws.com)가 그대로 저장되고 사용자 요청에는 맞지 않으며, 없는 서비스 이름은 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyServicePrincipal()
+		{
+			TestId = 116;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// 서버 접근 로그 버킷 정책에 쓰는 서비스 주체는 그대로 저장된다
+			var principal = new JObject() { { "Service", "logging.s3.amazonaws.com" } };
+			PutPolicy(client, bucketName, Statement("Allow", "s3:PutObject", ObjectArn(bucketName), principal: principal));
+			AssertSameJson(principal, StoredPrincipal(client, bucketName, 0));
+			WaitPolicyPropagation();
+
+			// 서비스 주체 허용은 사용자 요청에 맞지 않는다
+			var altClient = GetAltClient();
+			AssertDenied(() => altClient.PutObject(bucketName, "new", body: "x"));
+
+			// 없는 서비스 이름은 거부된다
+			var invalid = Statement("Allow", "s3:PutObject", ObjectArn(bucketName),
+				principal: new JObject() { { "Service", "not-a-service" } });
+			AssertMalformedPolicy(client, bucketName, MakePolicyDocument(invalid));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Sid")]
+		[Trait(MainData.Explanation, "Sid 가 겹치거나 공백·기호가 있어도 순서 그대로 저장되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicySid()
+		{
+			TestId = 117;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// Sid 는 겹치거나 공백·기호가 있어도 저장된다
+			var sids = new List<string>() { "same", "same", "has space", "has-dash_x" };
+			var statements = sids.Select(sid => DenyStatement(bucketName, "Sid", sid)).ToArray();
+			PutPolicy(client, bucketName, statements);
+
+			var stored = (JArray)JObject.Parse(client.GetBucketPolicy(bucketName).Policy)[MainData.PolicyStatement];
+			Assert.Equal(sids, stored.Select(statement => (string)statement["Sid"]).ToList());
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "형식이 틀린 IPv6 조건은 거부되고, IPv6 범위는 넣은 모양 그대로 저장되며 IPv4 요청과는 맞지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyIpv6()
+		{
+			TestId = 118;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// 형식이 틀린 IPv6 는 거부된다
+			foreach (var invalid in new[] { "2001:db8::/129", "2001:zz8::/32" })
+				AssertMalformedPolicy(client, bucketName,
+					MakePolicyDocument(DenyStatement(bucketName, MainData.PolicyCondition, Condition("IpAddress", "aws:SourceIp", invalid))));
+
+			// IPv6 범위는 넣은 모양 그대로 저장된다. 테스트 요청은 IPv4 라 IPv6 범위와 맞지 않는다
+			var ranges = new List<(string Label, JToken Range)>()
+			{
+				("IPv6", "2001:db8::/32"),
+				("IPv6 전체", "::/0"),
+				("IPv4+IPv6", new JArray("0.0.0.0/0", "2001:db8::/32")),
+			};
+			var buckets = new List<(string Label, string BucketName)>();
+			foreach (var (label, range) in ranges)
+			{
+				var target = GetNewBucket(client);
+				client.PutObject(target, "k", body: "x");
+				var condition = Condition("IpAddress", "aws:SourceIp", range);
+				PutPolicy(client, target, Statement("Allow", "s3:GetObject", ObjectArn(target), condition: condition));
+				var stored = JObject.Parse(client.GetBucketPolicy(target).Policy)[MainData.PolicyStatement][0][MainData.PolicyCondition];
+				Assert.True(JToken.DeepEquals(condition, stored), $"{label} expected: {JsonText(condition)}, actual: {stored?.ToString(Newtonsoft.Json.Formatting.None)}");
+				buckets.Add((label, target));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, target) in buckets)
+			{
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, label, label == "IPv4+IPv6", () => altClient.GetObject(target, "k"));
+			}
+			Assert.Empty(unexpected);
+		}
+		#endregion
 	}
 }

@@ -4066,3 +4066,185 @@ func TestBucketPolicyServerSideEncryption(t *testing.T) {
 	}
 	assertNoUnexpected(t, unexpected)
 }
+
+// 추가 규칙 (AWS 실측 기준)
+
+// 모든 주체에 GetObject 를 허용하고 condition 으로 좁히는 정책을 넣은, 오브젝트 k 가 있는 버킷
+func createAnyPrincipalBucketWith(t *testing.T, s *suite, testID int, condition map[string]any) string {
+	t.Helper()
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, testID)
+	put(t, s, bucket, "k", "x", nil)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*",
+		map[string]any{"Principal": "*", "Condition": condition}))
+	return bucket
+}
+
+// 저장된 정책의 문장 목록
+func storedStatements(t *testing.T, s *suite, bucket string) []map[string]any {
+	t.Helper()
+	out, err := s.client.GetBucketPolicy(context.Background(), &s3.GetBucketPolicyInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var policy struct {
+		Statement []map[string]any
+	}
+	if err := json.Unmarshal([]byte(aws.ToString(out.Policy)), &policy); err != nil {
+		t.Fatalf("policy %s: %v", aws.ToString(out.Policy), err)
+	}
+	return policy.Statement
+}
+
+func TestBucketPolicyPrincipalArnCondition(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	altID := aws.ToString(s.wrongOwner())
+	// 주체 ARN·사용자 ID 조건별로 버킷을 만든다. AWS 의 서브 사용자는 계정 root 다
+	cases := []struct {
+		label     string
+		condition map[string]any
+		allowed   bool
+	}{
+		{"ArnEquals root", policyConditionOf("ArnEquals", "aws:PrincipalArn", rootArnOf(altID)), true},
+		{"ArnLike 계정:*", policyConditionOf("ArnLike", "aws:PrincipalArn", "arn:aws:iam::"+altID+":*"), true},
+		{"ArnLike user/*", policyConditionOf("ArnLike", "aws:PrincipalArn", "arn:aws:iam::"+altID+":user/*"), false},
+		{"ArnEquals 소유자 root", policyConditionOf("ArnEquals", "aws:PrincipalArn", rootArnOf(aws.ToString(s.owner()))), false},
+		{"StringEquals aws:userid", policyConditionOf("StringEquals", "aws:userid", altID), true},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		buckets[i] = createAnyPrincipalBucketWith(t, s, 114, c.condition)
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		public := freshAnonymousClient(s)
+		checkAccess(&unexpected, c.label+" 서브 사용자", c.allowed, func() error { return getObjectErr(alt, bucket, "k", "") })
+		// 익명 요청에는 주체 ARN 이 없다
+		checkAccess(&unexpected, c.label+" 익명", false, func() error { return getObjectErr(public, bucket, "k", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyVariable(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	altID := aws.ToString(s.wrongOwner())
+	// Resource 의 정책 변수는 요청한 주체의 값으로 바뀐다. root 계정에는 aws:username 이 없다
+	variables := []string{"${aws:userid}", "${aws:PrincipalAccount}", "${aws:username}"}
+	buckets := make([]string, len(variables))
+	for i, variable := range variables {
+		bucket := s.bucket(t, 115)
+		for _, key := range []string{altID + "/a", "other/a"} {
+			put(t, s, bucket, key, "x", nil)
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/"+variable+"/*",
+			map[string]any{"Principal": altAccountPrincipal(s)}))
+		buckets[i] = bucket
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, variable := range variables {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, variable+" 자기 경로", variable != "${aws:username}", func() error { return getObjectErr(alt, bucket, altID+"/a", "") })
+		checkAccess(&unexpected, variable+" 다른 경로", false, func() error { return getObjectErr(alt, bucket, "other/a", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyServicePrincipal(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 116)
+	// 서버 접근 로그 버킷 정책에 쓰는 서비스 주체는 그대로 저장된다
+	principal := map[string]any{"Service": "logging.s3.amazonaws.com"}
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/*", map[string]any{"Principal": principal}))
+	assertStoredPrincipal(t, s, bucket, 0, principal)
+	waitPolicyPropagation(s)
+
+	// 서비스 주체 허용은 사용자 요청에 맞지 않는다
+	assertPolicyDenied(t, putObjectErr(s3Client(s.cfg, s.cfg.Alt), bucket, "new", "x", nil))
+
+	// 없는 서비스 이름은 거부된다
+	invalid := effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/*", map[string]any{"Principal": map[string]any{"Service": "not-a-service"}})
+	assertMalformedPolicy(t, s, bucket, policyDocumentVersion("2012-10-17", invalid))
+}
+
+func TestBucketPolicySid(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 117)
+	// Sid 는 겹치거나 공백·기호가 있어도 저장된다
+	sids := []string{"same", "same", "has space", "has-dash_x"}
+	statements := make([]map[string]any, len(sids))
+	for i, sid := range sids {
+		statements[i] = denyGetObjectStatement(bucket, map[string]any{"Sid": sid})
+	}
+	putPolicyStatements(t, s, bucket, statements...)
+
+	var stored []string
+	for _, statement := range storedStatements(t, s, bucket) {
+		sid, _ := statement["Sid"].(string)
+		stored = append(stored, sid)
+	}
+	if !reflect.DeepEqual(stored, sids) {
+		t.Fatalf("stored sids = %q, want %q", stored, sids)
+	}
+}
+
+func TestBucketPolicyIpv6(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 118)
+	// 형식이 틀린 IPv6 는 거부된다
+	for _, invalid := range []string{"2001:db8::/129", "2001:zz8::/32"} {
+		statement := denyGetObjectStatement(bucket, map[string]any{"Condition": policyConditionOf("IpAddress", "aws:SourceIp", invalid)})
+		assertMalformedPolicy(t, s, bucket, policyDocumentVersion("2012-10-17", statement))
+	}
+
+	// IPv6 범위는 넣은 모양 그대로 저장된다. 테스트 요청은 IPv4 라 IPv6 범위와 맞지 않는다
+	ranges := []struct {
+		label string
+		value any
+	}{
+		{"IPv6", "2001:db8::/32"},
+		{"IPv6 전체", "::/0"},
+		{"IPv4+IPv6", []string{"0.0.0.0/0", "2001:db8::/32"}},
+	}
+	buckets := make([]string, len(ranges))
+	for i, r := range ranges {
+		target := s.bucket(t, 118)
+		put(t, s, target, "k", "x", nil)
+		condition := policyConditionOf("IpAddress", "aws:SourceIp", r.value)
+		putPolicyStatements(t, s, target, effectStatement(s, "Allow", "s3:GetObject", bucketARN(target)+"/*", map[string]any{"Condition": condition}))
+		gotJSON, _ := json.Marshal(storedStatements(t, s, target)[0]["Condition"])
+		wantJSON, _ := json.Marshal(condition)
+		if !equalJSONPolicy(string(gotJSON), string(wantJSON)) {
+			t.Fatalf("%s stored condition = %s, want %s", r.label, gotJSON, wantJSON)
+		}
+		buckets[i] = target
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, r := range ranges {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, r.label, r.label == "IPv4+IPv6", func() error { return getObjectErr(alt, bucket, "k", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+}

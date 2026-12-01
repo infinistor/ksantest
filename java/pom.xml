@@ -156,6 +156,7 @@
 						<include>BucketOwner.java</include>
 						<include>CopyObject.java</include>
 						<include>Cors.java</include>
+						<include>Crt.java</include>
 						<include>CSE.java</include>
 						<include>DeleteBucket.java</include>
 						<include>DeleteObjects.java</include>

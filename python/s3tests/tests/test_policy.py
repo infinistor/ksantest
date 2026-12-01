@@ -3850,3 +3850,171 @@ class TestPolicy(S3TestBase):
         assert unexpected == []
 
     # endregion
+
+    # region 추가 규칙 (AWS 실측 기준)
+
+    def _create_any_principal_bucket_with(self, client, test_id: int, condition: dict) -> str:
+        """모든 주체에 GetObject 를 허용하고 condition 으로 좁히는 정책을 넣은, 오브젝트 k 가 있는 버킷"""
+        bucket_name = self.create_bucket_canned_acl(client, test_id)
+        client.put_object(Bucket=bucket_name, Key="k", Body=b"x")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), principal="*", condition=condition
+            ),
+        )
+        return bucket_name
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_principal_arn_condition(self):
+        client = self.get_client()
+        alt_id = self.get_wrong_owner()
+        # 주체 ARN·사용자 ID 조건별로 버킷을 만든다. AWS 의 서브 사용자는 계정 root 다
+        conditions = {
+            "ArnEquals root": {"ArnEquals": {"aws:PrincipalArn": self._root_arn_of(alt_id)}},
+            "ArnLike 계정:*": {"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::" + alt_id + ":*"}},
+            "ArnLike user/*": {"ArnLike": {"aws:PrincipalArn": "arn:aws:iam::" + alt_id + ":user/*"}},
+            "ArnEquals 소유자 root": {"ArnEquals": {"aws:PrincipalArn": self._root_arn_of(self.get_owner())}},
+            "StringEquals aws:userid": {"StringEquals": {"aws:userid": alt_id}},
+        }
+        allowed = ["ArnEquals root", "ArnLike 계정:*", "StringEquals aws:userid"]
+
+        buckets = {
+            label: self._create_any_principal_bucket_with(client, 114, condition)
+            for label, condition in conditions.items()
+        }
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            public_client = self.get_public_client()
+            self._check_access(
+                unexpected,
+                label + " 서브 사용자",
+                label in allowed,
+                lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key="k"),
+            )
+            # 익명 요청에는 주체 ARN 이 없다
+            self._check_access(
+                unexpected,
+                label + " 익명",
+                False,
+                lambda b=bucket_name, c=public_client: c.get_object(Bucket=b, Key="k"),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Variable")
+    def test_bucket_policy_variable(self):
+        client = self.get_client()
+        alt_id = self.get_wrong_owner()
+        # Resource 의 정책 변수는 요청한 주체의 값으로 바뀐다. root 계정에는 aws:username 이 없다
+        variables = ["${aws:userid}", "${aws:PrincipalAccount}", "${aws:username}"]
+        buckets = {}
+        for variable in variables:
+            bucket_name = self.create_bucket(client, 115)
+            for key in [alt_id + "/a", "other/a"]:
+                client.put_object(Bucket=bucket_name, Key=key, Body=b"x")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement(
+                    "Allow",
+                    "s3:GetObject",
+                    utils.make_arn_resource(bucket_name + "/" + variable + "/*"),
+                    principal=self._alt_account_principal(),
+                ),
+            )
+            buckets[variable] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for variable, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                variable + " 자기 경로",
+                variable != "${aws:username}",
+                lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key=alt_id + "/a"),
+            )
+            self._check_access(
+                unexpected,
+                variable + " 다른 경로",
+                False,
+                lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key="other/a"),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Principal")
+    def test_bucket_policy_service_principal(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 116)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        # 서버 접근 로그 버킷 정책에 쓰는 서비스 주체는 그대로 저장된다
+        principal = {"Service": "logging.s3.amazonaws.com"}
+        self._put_policy(client, bucket_name, self._statement("Allow", "s3:PutObject", resource, principal=principal))
+        assert self._stored_principal(client, bucket_name, 0) == principal
+        self._wait_policy_propagation()
+
+        # 서비스 주체 허용은 사용자 요청에 맞지 않는다
+        alt_client = self.get_alt_client()
+        self._assert_denied(lambda: alt_client.put_object(Bucket=bucket_name, Key="new", Body=b"x"))
+
+        # 없는 서비스 이름은 거부된다
+        invalid = self._statement("Allow", "s3:PutObject", resource, principal={"Service": "not-a-service"})
+        self._assert_malformed_policy(client, bucket_name, self._policy_document(invalid))
+
+    @pytest.mark.tag("Sid")
+    def test_bucket_policy_sid(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 117)
+        # Sid 는 겹치거나 공백·기호가 있어도 저장된다
+        sids = ["same", "same", "has space", "has-dash_x"]
+        self._put_policy(client, bucket_name, *[self._deny_statement(bucket_name, Sid=sid) for sid in sids])
+
+        stored = json.loads(client.get_bucket_policy(Bucket=bucket_name)["Policy"])["Statement"]
+        assert [statement["Sid"] for statement in stored] == sids
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_ipv6(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 118)
+        # 형식이 틀린 IPv6 는 거부된다
+        for invalid in ["2001:db8::/129", "2001:zz8::/32"]:
+            statement = self._deny_statement(bucket_name, Condition={"IpAddress": {"aws:SourceIp": invalid}})
+            self._assert_malformed_policy(client, bucket_name, self._policy_document(statement))
+
+        # IPv6 범위는 넣은 모양 그대로 저장된다. 테스트 요청은 IPv4 라 IPv6 범위와 맞지 않는다
+        ranges = {
+            "IPv6": "2001:db8::/32",
+            "IPv6 전체": "::/0",
+            "IPv4+IPv6": ["0.0.0.0/0", "2001:db8::/32"],
+        }
+        buckets = {}
+        for label, value in ranges.items():
+            target = self.create_bucket(client, 118)
+            client.put_object(Bucket=target, Key="k", Body=b"x")
+            condition = {"IpAddress": {"aws:SourceIp": value}}
+            self._put_policy(
+                client,
+                target,
+                self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{target}/*"), condition=condition),
+            )
+            stored = json.loads(client.get_bucket_policy(Bucket=target)["Policy"])["Statement"][0]
+            assert stored["Condition"] == condition, label
+            buckets[label] = target
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, target in buckets.items():
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                label,
+                label == "IPv4+IPv6",
+                lambda b=target, c=alt_client: c.get_object(Bucket=b, Key="k"),
+            )
+        assert unexpected == []
+
+    # endregion
