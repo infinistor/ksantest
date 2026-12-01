@@ -2133,4 +2133,269 @@ public class Policy extends TestBase {
 		assertFalse(isPublicPolicy(client, bucketName));
 	}
 	// endregion
+
+	// region 조건 연산자 (AWS 실측 기준)
+	// 여러 경우를 한 테스트에서 확인할 때는 기대와 다른 결과를 모아 한 번에 보인다.
+
+	/** allowed 면 성공해야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다 */
+	static void checkAccess(List<String> unexpected, String label, boolean allowed, Executable executable) {
+		try {
+			executable.execute();
+			if (!allowed)
+				unexpected.add(label + " => 200");
+		} catch (AmazonServiceException e) {
+			if (allowed || e.getStatusCode() != HttpStatus.SC_FORBIDDEN
+					|| !MainData.ACCESS_DENIED.equals(e.getErrorCode()))
+				unexpected.add(label + " => " + e.getStatusCode() + " " + e.getErrorCode());
+		} catch (Throwable e) {
+			unexpected.add(label + " => " + e);
+		}
+	}
+
+	/** 서브 사용자에게 condition 을 붙여 ListBucket 을 허용한 새 버킷 */
+	String createListBucketWith(AmazonS3 client, int testId, JsonObject condition) {
+		var bucketName = createBucket(client, testId);
+		putPolicy(client, bucketName, with(statementOf("Allow", "s3:ListBucket", arnOf(bucketName)),
+				MainData.POLICY_CONDITION, condition));
+		return bucketName;
+	}
+
+	/** 서브 사용자가 prefix(null 이면 보내지 않는다)로 목록을 볼 수 있는지 확인한다 */
+	void checkListPrefix(List<String> unexpected, String bucketName, String label, String prefix, boolean allowed) {
+		var altClient = getAltClient();
+		checkAccess(unexpected, label + " prefix=" + prefix, allowed, () -> altClient
+				.listObjectsV2(new ListObjectsV2Request().withBucketName(bucketName).withPrefix(prefix)));
+	}
+
+	/** 서브 사용자가 max-keys 로 목록을 볼 수 있는지 확인한다 */
+	void checkListMaxKeys(List<String> unexpected, String bucketName, String label, int maxKeys, boolean allowed) {
+		var altClient = getAltClient();
+		checkAccess(unexpected, label + " max-keys=" + maxKeys, allowed, () -> altClient
+				.listObjectsV2(new ListObjectsV2Request().withBucketName(bucketName).withMaxKeys(maxKeys)));
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyStringOperators() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+
+		// StringEquals 는 대소문자를 구분한다
+		var bucketName = createListBucketWith(client, 74, conditionOf("StringEquals", "s3:prefix", "Public/"));
+		checkListPrefix(unexpected, bucketName, "StringEquals", "Public/", true);
+		checkListPrefix(unexpected, bucketName, "StringEquals", "public/", false);
+
+		var ignoreCase = createListBucketWith(client, 74,
+				conditionOf("StringEqualsIgnoreCase", "s3:prefix", "Public/"));
+		for (var prefix : List.of("Public/", "public/", "PUBLIC/"))
+			checkListPrefix(unexpected, ignoreCase, "StringEqualsIgnoreCase", prefix, true);
+		checkListPrefix(unexpected, ignoreCase, "StringEqualsIgnoreCase", "private/", false);
+
+		// 부정 연산자는 키가 없으면 참이다
+		var notLike = createListBucketWith(client, 74, conditionOf("StringNotLike", "s3:prefix", "private*"));
+		checkListPrefix(unexpected, notLike, "StringNotLike", "public/", true);
+		checkListPrefix(unexpected, notLike, "StringNotLike", null, true);
+		checkListPrefix(unexpected, notLike, "StringNotLike", "private/", false);
+		checkListPrefix(unexpected, notLike, "StringNotLike", "private", false);
+
+		var notEqualsIgnoreCase = createListBucketWith(client, 74,
+				conditionOf("StringNotEqualsIgnoreCase", "s3:prefix", "PRIVATE/"));
+		checkListPrefix(unexpected, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", "public/", true);
+		checkListPrefix(unexpected, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", "private/", false);
+		checkListPrefix(unexpected, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", "Private/", false);
+
+		// StringLike 의 ? 는 정확히 한 글자다
+		var like = createListBucketWith(client, 74, conditionOf("StringLike", "s3:prefix", "a?/*"));
+		checkListPrefix(unexpected, like, "StringLike", "a1/", true);
+		checkListPrefix(unexpected, like, "StringLike", "a1/b/", true);
+		checkListPrefix(unexpected, like, "StringLike", "a12/", false);
+		checkListPrefix(unexpected, like, "StringLike", "a/", false);
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyNumericOperators() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 연산자, 허용되는 값, 거부되는 값
+		var cases = List.of(
+				List.of("NumericEquals", 10, 9),
+				List.of("NumericNotEquals", 9, 10),
+				List.of("NumericLessThan", 9, 10),
+				List.of("NumericGreaterThan", 11, 10),
+				List.of("NumericGreaterThanEquals", 10, 9));
+		for (var c : cases) {
+			var operator = (String) c.get(0);
+			var bucketName = createListBucketWith(client, 75, conditionOf(operator, "s3:max-keys", "10"));
+			checkListMaxKeys(unexpected, bucketName, operator, (Integer) c.get(1), true);
+			checkListMaxKeys(unexpected, bucketName, operator, (Integer) c.get(2), false);
+		}
+		// 숫자가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+		var invalid = createListBucketWith(client, 75, conditionOf("NumericEquals", "s3:max-keys", "ten"));
+		checkListMaxKeys(unexpected, invalid, "NumericEquals ten", 10, false);
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyDateCondition() {
+		var key = "testBucketPolicyDateCondition";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		var now = java.time.OffsetDateTime.now(java.time.ZoneOffset.UTC);
+		var past = now.minusHours(1);
+		var future = now.plusHours(1);
+		// 조건, 서브 사용자의 GetObject 가 되는지
+		var conditions = List.of(
+				conditionOf("DateLessThan", "aws:CurrentTime", future.toString()),
+				conditionOf("DateGreaterThan", "aws:CurrentTime", past.toString()),
+				conditionOf("DateGreaterThan", "aws:CurrentTime", future.toString()),
+				conditionOf("DateLessThan", "aws:CurrentTime", past.toString()),
+				// 날짜는 epoch 초로도 적을 수 있다
+				conditionOf("DateGreaterThan", "aws:CurrentTime", String.valueOf(past.toEpochSecond())),
+				conditionOf("NumericLessThan", "aws:EpochTime", String.valueOf(future.toEpochSecond())),
+				conditionOf("NumericGreaterThan", "aws:EpochTime", String.valueOf(future.toEpochSecond())),
+				// 날짜가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+				conditionOf("DateLessThan", "aws:CurrentTime", "not-a-date"));
+		var allowed = List.of(true, true, false, false, true, true, false, false);
+		for (int i = 0; i < conditions.size(); i++) {
+			var bucketName = createBucket(client, 76);
+			client.putObject(bucketName, key, "content");
+			putPolicy(client, bucketName, with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+					MainData.POLICY_CONDITION, conditions.get(i)));
+			var altClient = getAltClient();
+			checkAccess(unexpected, conditions.get(i).toString(), allowed.get(i),
+					() -> altClient.getObject(bucketName, key).close());
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyIfExists() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// ...IfExists 는 키가 없으면 참이고, 있으면 원래 연산자대로 본다
+		var bucketName = createListBucketWith(client, 77,
+				conditionOf("StringEqualsIfExists", "s3:prefix", "public/"));
+		checkListPrefix(unexpected, bucketName, "StringEqualsIfExists", null, true);
+		checkListPrefix(unexpected, bucketName, "StringEqualsIfExists", "public/", true);
+		checkListPrefix(unexpected, bucketName, "StringEqualsIfExists", "private/", false);
+
+		var numeric = createListBucketWith(client, 77,
+				conditionOf("NumericLessThanEqualsIfExists", "s3:max-keys", "10"));
+		var altClient = getAltClient();
+		checkAccess(unexpected, "NumericLessThanEqualsIfExists no max-keys", true,
+				() -> altClient.listObjectsV2(new ListObjectsV2Request().withBucketName(numeric)));
+		checkListMaxKeys(unexpected, numeric, "NumericLessThanEqualsIfExists", 10, true);
+		checkListMaxKeys(unexpected, numeric, "NumericLessThanEqualsIfExists", 11, false);
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyForAnyValue() {
+		var client = getClient();
+		var bucketName = createBucket(client, 78, ObjectOwnership.BucketOwnerEnforced);
+		// 요청의 태그 키 가운데 하나라도 project 면 된다
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", List.of("s3:PutObject", "s3:PutObjectTagging"), arnOf(bucketName + "/*")),
+						MainData.POLICY_CONDITION, jsonObjectOf("ForAnyValue:StringEquals",
+								jsonObjectOf("s3:RequestObjectTagKeys", List.of("project")))));
+
+		var altClient = getAltClient();
+		var unexpected = new ArrayList<String>();
+		checkAccess(unexpected, "project", true, () -> altClient.putObject(
+				putRequestOf(bucketName, "one", "x", null).withTagging(taggingOf("project", "a"))));
+		checkAccess(unexpected, "project&owner", true, () -> altClient.putObject(
+				putRequestOf(bucketName, "two", "x", null).withTagging(taggingOf("project", "a", "owner", "b"))));
+		checkAccess(unexpected, "owner", false, () -> altClient.putObject(
+				putRequestOf(bucketName, "other", "x", null).withTagging(taggingOf("owner", "b"))));
+		// 태그가 없으면 ForAnyValue 는 거짓이다
+		checkAccess(unexpected, "no tag", false,
+				() -> altClient.putObject(putRequestOf(bucketName, "no-tag", "x", null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyConditionValuesOr() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 한 키에 값이 여럿이면 어느 하나만 맞으면 된다
+		var bucketName = createListBucketWith(client, 79,
+				jsonObjectOf("StringEquals", jsonObjectOf("s3:prefix", List.of("a/", "b/"))));
+		checkListPrefix(unexpected, bucketName, "a/,b/", "a/", true);
+		checkListPrefix(unexpected, bucketName, "a/,b/", "b/", true);
+		checkListPrefix(unexpected, bucketName, "a/,b/", "c/", false);
+
+		// 한 연산자에 키가 여럿이면 모두 맞아야 한다
+		var condition = jsonObjectOf("StringEquals", with(jsonObjectOf("s3:prefix", "a/"), "s3:delimiter", "/"));
+		var both = createListBucketWith(client, 79, condition);
+		var altClient = getAltClient();
+		checkAccess(unexpected, "prefix&delimiter", true, () -> altClient
+				.listObjectsV2(new ListObjectsV2Request().withBucketName(both).withPrefix("a/").withDelimiter("/")));
+		checkAccess(unexpected, "prefix only", false,
+				() -> altClient.listObjectsV2(new ListObjectsV2Request().withBucketName(both).withPrefix("a/")));
+		checkAccess(unexpected, "delimiter only", false,
+				() -> altClient.listObjectsV2(new ListObjectsV2Request().withBucketName(both).withDelimiter("/")));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyConditionKeyCase() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 조건 키 이름은 대소문자를 구분하지 않는다
+		var bucketName = createListBucketWith(client, 80, conditionOf("StringEquals", "S3:Prefix", "public/"));
+		checkListPrefix(unexpected, bucketName, "S3:Prefix", "public/", true);
+		checkListPrefix(unexpected, bucketName, "S3:Prefix", "private/", false);
+		assertEquals(List.of(), unexpected);
+
+		// 조건 연산자 이름은 대소문자를 구분한다
+		var other = createBucket(client, 80);
+		assertMalformedPolicy(client, other,
+				policyDocumentOf(with(statementOf("Allow", "s3:ListBucket", arnOf(other)),
+						MainData.POLICY_CONDITION, conditionOf("stringequals", "s3:prefix", "public/"))));
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyConditionKeyAction() {
+		var client = getClient();
+		var bucketName = createBucket(client, 81);
+		var objectResource = arnOf(bucketName + "/*");
+		var bucketResource = arnOf(bucketName);
+		// 액션에 쓸 수 없는 조건 키는 정책을 거부한다
+		var invalid = List.of(
+				with(statementOf("Allow", "s3:GetObject", objectResource), MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")),
+				with(statementOf("Allow", "s3:GetObject", objectResource), MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:prefix", "public/")),
+				with(statementOf("Allow", "s3:ListBucket", bucketResource), MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:x-amz-acl", "private")));
+		var unexpected = new ArrayList<String>();
+		for (var statement : invalid) {
+			try {
+				putPolicy(client, bucketName, statement);
+				unexpected.add(statement + " => 200");
+				client.deleteBucketPolicy(bucketName);
+			} catch (AmazonServiceException e) {
+				if (e.getStatusCode() != HttpStatus.SC_BAD_REQUEST
+						|| !MainData.MALFORMED_POLICY.equals(e.getErrorCode()))
+					unexpected.add(statement + " => " + e.getStatusCode() + " " + e.getErrorCode());
+			}
+		}
+		assertEquals(List.of(), unexpected);
+
+		// 전역 조건 키와 여러 액션에 쓸 수 있는 키는 된다
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", List.of("s3:GetObject", "s3:PutObject"), objectResource),
+						MainData.POLICY_CONDITION, conditionOf("IpAddress", "aws:SourceIp", "0.0.0.0/0")),
+				with(statementOf("Allow", "s3:PutObject", objectResource), MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")));
+	}
+	// endregion
 }

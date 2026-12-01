@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2185,4 +2186,303 @@ func TestBucketPolicyStatusMixed(t *testing.T) {
 		effectStatement(s, "Deny", "s3:GetObject", resource, map[string]any{"Principal": "*"}),
 	)
 	assertPolicyIsPublic(t, s, bucket, false)
+}
+
+// 조건 연산자 (AWS 실측 기준)
+// 여러 경우를 한 테스트에서 확인할 때는 기대와 다른 결과를 모아 한 번에 보인다.
+
+func policyConditionOf(operator, key string, value any) map[string]any {
+	return map[string]any{operator: map[string]any{key: value}}
+}
+
+// 에러의 HTTP 상태 코드, 에러 코드, "403 AccessDenied" 꼴의 문자열을 돌려준다. S3 에러가 아니면 에러 문자열만 돌려준다.
+func policyErrorLabel(err error) (int, string, string) {
+	var apiErr smithy.APIError
+	var responseErr *smithyhttp.ResponseError
+	if !errors.As(err, &apiErr) || !errors.As(err, &responseErr) {
+		return 0, "", err.Error()
+	}
+	return responseErr.HTTPStatusCode(), apiErr.ErrorCode(), fmt.Sprintf("%d %s", responseErr.HTTPStatusCode(), apiErr.ErrorCode())
+}
+
+// allowed 면 err 가 없어야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다
+func checkAccess(unexpected *[]string, label string, allowed bool, err error) {
+	if err == nil {
+		if !allowed {
+			*unexpected = append(*unexpected, label+" => 200")
+		}
+		return
+	}
+	status, code, text := policyErrorLabel(err)
+	if allowed || status != 403 || code != "AccessDenied" {
+		*unexpected = append(*unexpected, label+" => "+text)
+	}
+}
+
+// 기대와 다른 결과가 있으면 한 번에 보인다
+func assertNoUnexpected(t *testing.T, unexpected []string) {
+	t.Helper()
+	if len(unexpected) != 0 {
+		t.Errorf("unexpected results:\n%s", strings.Join(unexpected, "\n"))
+	}
+}
+
+// 서브 사용자에게 condition 을 붙여 ListBucket 을 허용한 새 버킷
+func createListBucketWith(t *testing.T, s *suite, testID int, condition map[string]any) string {
+	t.Helper()
+	bucket := s.bucket(t, testID)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:ListBucket", bucketARN(bucket), map[string]any{"Condition": condition}))
+	return bucket
+}
+
+// 서브 사용자가 prefix(nil 이면 보내지 않는다)로 목록을 볼 수 있는지 확인한다
+func checkListPrefix(unexpected *[]string, s *suite, bucket, label string, prefix *string, allowed bool) {
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	shown := "null"
+	if prefix != nil {
+		shown = *prefix
+	}
+	checkAccess(unexpected, label+" prefix="+shown, allowed, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: prefix}))
+}
+
+// 서브 사용자가 max-keys 로 목록을 볼 수 있는지 확인한다
+func checkListMaxKeys(unexpected *[]string, s *suite, bucket, label string, maxKeys int32, allowed bool) {
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(unexpected, fmt.Sprintf("%s max-keys=%d", label, maxKeys), allowed, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), MaxKeys: aws.Int32(maxKeys)}))
+}
+
+// 문자열 조건 연산자의 대소문자 구분, 부정 연산자, 와일드카드
+func TestBucketPolicyStringOperators(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	var unexpected []string
+
+	// StringEquals 는 대소문자를 구분한다
+	bucket := createListBucketWith(t, s, 74, policyConditionOf("StringEquals", "s3:prefix", "Public/"))
+	checkListPrefix(&unexpected, s, bucket, "StringEquals", aws.String("Public/"), true)
+	checkListPrefix(&unexpected, s, bucket, "StringEquals", aws.String("public/"), false)
+
+	ignoreCase := createListBucketWith(t, s, 74, policyConditionOf("StringEqualsIgnoreCase", "s3:prefix", "Public/"))
+	for _, prefix := range []string{"Public/", "public/", "PUBLIC/"} {
+		checkListPrefix(&unexpected, s, ignoreCase, "StringEqualsIgnoreCase", aws.String(prefix), true)
+	}
+	checkListPrefix(&unexpected, s, ignoreCase, "StringEqualsIgnoreCase", aws.String("private/"), false)
+
+	// 부정 연산자는 키가 없으면 참이다
+	notLike := createListBucketWith(t, s, 74, policyConditionOf("StringNotLike", "s3:prefix", "private*"))
+	checkListPrefix(&unexpected, s, notLike, "StringNotLike", aws.String("public/"), true)
+	checkListPrefix(&unexpected, s, notLike, "StringNotLike", nil, true)
+	checkListPrefix(&unexpected, s, notLike, "StringNotLike", aws.String("private/"), false)
+	checkListPrefix(&unexpected, s, notLike, "StringNotLike", aws.String("private"), false)
+
+	notEqualsIgnoreCase := createListBucketWith(t, s, 74, policyConditionOf("StringNotEqualsIgnoreCase", "s3:prefix", "PRIVATE/"))
+	checkListPrefix(&unexpected, s, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", aws.String("public/"), true)
+	checkListPrefix(&unexpected, s, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", aws.String("private/"), false)
+	checkListPrefix(&unexpected, s, notEqualsIgnoreCase, "StringNotEqualsIgnoreCase", aws.String("Private/"), false)
+
+	// StringLike 의 ? 는 정확히 한 글자다
+	like := createListBucketWith(t, s, 74, policyConditionOf("StringLike", "s3:prefix", "a?/*"))
+	checkListPrefix(&unexpected, s, like, "StringLike", aws.String("a1/"), true)
+	checkListPrefix(&unexpected, s, like, "StringLike", aws.String("a1/b/"), true)
+	checkListPrefix(&unexpected, s, like, "StringLike", aws.String("a12/"), false)
+	checkListPrefix(&unexpected, s, like, "StringLike", aws.String("a/"), false)
+	assertNoUnexpected(t, unexpected)
+}
+
+// 숫자 조건 연산자
+func TestBucketPolicyNumericOperators(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	var unexpected []string
+	// 연산자, 허용되는 값, 거부되는 값
+	cases := []struct {
+		operator        string
+		allowed, denied int32
+	}{
+		{"NumericEquals", 10, 9},
+		{"NumericNotEquals", 9, 10},
+		{"NumericLessThan", 9, 10},
+		{"NumericGreaterThan", 11, 10},
+		{"NumericGreaterThanEquals", 10, 9},
+	}
+	for _, c := range cases {
+		bucket := createListBucketWith(t, s, 75, policyConditionOf(c.operator, "s3:max-keys", "10"))
+		checkListMaxKeys(&unexpected, s, bucket, c.operator, c.allowed, true)
+		checkListMaxKeys(&unexpected, s, bucket, c.operator, c.denied, false)
+	}
+	// 숫자가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+	invalid := createListBucketWith(t, s, 75, policyConditionOf("NumericEquals", "s3:max-keys", "ten"))
+	checkListMaxKeys(&unexpected, s, invalid, "NumericEquals ten", 10, false)
+	assertNoUnexpected(t, unexpected)
+}
+
+// 날짜 조건 연산자와 aws:CurrentTime, aws:EpochTime
+func TestBucketPolicyDateCondition(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyDateCondition"
+	var unexpected []string
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	// 조건, 서브 사용자의 GetObject 가 되는지
+	cases := []struct {
+		condition map[string]any
+		allowed   bool
+	}{
+		{policyConditionOf("DateLessThan", "aws:CurrentTime", future.Format(time.RFC3339Nano)), true},
+		{policyConditionOf("DateGreaterThan", "aws:CurrentTime", past.Format(time.RFC3339Nano)), true},
+		{policyConditionOf("DateGreaterThan", "aws:CurrentTime", future.Format(time.RFC3339Nano)), false},
+		{policyConditionOf("DateLessThan", "aws:CurrentTime", past.Format(time.RFC3339Nano)), false},
+		// 날짜는 epoch 초로도 적을 수 있다
+		{policyConditionOf("DateGreaterThan", "aws:CurrentTime", strconv.FormatInt(past.Unix(), 10)), true},
+		{policyConditionOf("NumericLessThan", "aws:EpochTime", strconv.FormatInt(future.Unix(), 10)), true},
+		{policyConditionOf("NumericGreaterThan", "aws:EpochTime", strconv.FormatInt(future.Unix(), 10)), false},
+		// 날짜가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+		{policyConditionOf("DateLessThan", "aws:CurrentTime", "not-a-date"), false},
+	}
+	for _, c := range cases {
+		bucket := s.bucket(t, 76)
+		put(t, s, bucket, key, "content", nil)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Condition": c.condition}))
+		conditionJSON, _ := json.Marshal(c.condition)
+		checkAccess(&unexpected, string(conditionJSON), c.allowed, getObjectErr(s3Client(s.cfg, s.cfg.Alt), bucket, key, ""))
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+// ...IfExists 연산자는 키가 없으면 참이다
+func TestBucketPolicyIfExists(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	var unexpected []string
+	// ...IfExists 는 키가 없으면 참이고, 있으면 원래 연산자대로 본다
+	bucket := createListBucketWith(t, s, 77, policyConditionOf("StringEqualsIfExists", "s3:prefix", "public/"))
+	checkListPrefix(&unexpected, s, bucket, "StringEqualsIfExists", nil, true)
+	checkListPrefix(&unexpected, s, bucket, "StringEqualsIfExists", aws.String("public/"), true)
+	checkListPrefix(&unexpected, s, bucket, "StringEqualsIfExists", aws.String("private/"), false)
+
+	numeric := createListBucketWith(t, s, 77, policyConditionOf("NumericLessThanEqualsIfExists", "s3:max-keys", "10"))
+	checkAccess(&unexpected, "NumericLessThanEqualsIfExists no max-keys", true,
+		listV2Err(s3Client(s.cfg, s.cfg.Alt), &s3.ListObjectsV2Input{Bucket: aws.String(numeric)}))
+	checkListMaxKeys(&unexpected, s, numeric, "NumericLessThanEqualsIfExists", 10, true)
+	checkListMaxKeys(&unexpected, s, numeric, "NumericLessThanEqualsIfExists", 11, false)
+	assertNoUnexpected(t, unexpected)
+}
+
+// ForAnyValue 는 요청 값 가운데 하나라도 맞으면 참이다
+func TestBucketPolicyForAnyValue(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 78)
+	// 요청의 태그 키 가운데 하나라도 project 면 된다
+	condition := policyConditionOf("ForAnyValue:StringEquals", "s3:RequestObjectTagKeys", []string{"project"})
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", []string{"s3:PutObject", "s3:PutObjectTagging"}, bucketARN(bucket)+"/*", map[string]any{"Condition": condition}),
+	)
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	withTagging := func(tagging string) func(*s3.PutObjectInput) {
+		return func(input *s3.PutObjectInput) { input.Tagging = aws.String(tagging) }
+	}
+	var unexpected []string
+	checkAccess(&unexpected, "project", true, putObjectErr(alt, bucket, "one", "x", withTagging("project=a")))
+	checkAccess(&unexpected, "project&owner", true, putObjectErr(alt, bucket, "two", "x", withTagging("project=a&owner=b")))
+	checkAccess(&unexpected, "owner", false, putObjectErr(alt, bucket, "other", "x", withTagging("owner=b")))
+	// 태그가 없으면 ForAnyValue 는 거짓이다
+	checkAccess(&unexpected, "no tag", false, putObjectErr(alt, bucket, "no-tag", "x", nil))
+	assertNoUnexpected(t, unexpected)
+}
+
+// 한 키의 여러 값은 하나만 맞으면 되고, 한 연산자의 여러 키는 모두 맞아야 한다
+func TestBucketPolicyConditionValuesOr(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	var unexpected []string
+	// 한 키에 값이 여럿이면 어느 하나만 맞으면 된다
+	bucket := createListBucketWith(t, s, 79, policyConditionOf("StringEquals", "s3:prefix", []string{"a/", "b/"}))
+	checkListPrefix(&unexpected, s, bucket, "a/,b/", aws.String("a/"), true)
+	checkListPrefix(&unexpected, s, bucket, "a/,b/", aws.String("b/"), true)
+	checkListPrefix(&unexpected, s, bucket, "a/,b/", aws.String("c/"), false)
+
+	// 한 연산자에 키가 여럿이면 모두 맞아야 한다
+	condition := map[string]any{"StringEquals": map[string]any{"s3:prefix": "a/", "s3:delimiter": "/"}}
+	both := createListBucketWith(t, s, 79, condition)
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "prefix&delimiter", true, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/"), Delimiter: aws.String("/")}))
+	checkAccess(&unexpected, "prefix only", false, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Prefix: aws.String("a/")}))
+	checkAccess(&unexpected, "delimiter only", false, listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(both), Delimiter: aws.String("/")}))
+	assertNoUnexpected(t, unexpected)
+}
+
+// 조건 키 이름은 대소문자를 구분하지 않고, 조건 연산자 이름은 구분한다
+func TestBucketPolicyConditionKeyCase(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	var unexpected []string
+	// 조건 키 이름은 대소문자를 구분하지 않는다
+	bucket := createListBucketWith(t, s, 80, policyConditionOf("StringEquals", "S3:Prefix", "public/"))
+	checkListPrefix(&unexpected, s, bucket, "S3:Prefix", aws.String("public/"), true)
+	checkListPrefix(&unexpected, s, bucket, "S3:Prefix", aws.String("private/"), false)
+	assertNoUnexpected(t, unexpected)
+
+	// 조건 연산자 이름은 대소문자를 구분한다
+	other := s.bucket(t, 80)
+	assertMalformedPolicy(t, s, other, policyDocumentVersion("2012-10-17",
+		effectStatement(s, "Allow", "s3:ListBucket", bucketARN(other), map[string]any{"Condition": policyConditionOf("stringequals", "s3:prefix", "public/")})))
+}
+
+// 액션에 쓸 수 없는 조건 키는 400 MalformedPolicy 다
+func TestBucketPolicyConditionKeyAction(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := s.bucket(t, 81)
+	objectResource := bucketARN(bucket) + "/*"
+	bucketResource := bucketARN(bucket)
+	// 액션에 쓸 수 없는 조건 키는 정책을 거부한다
+	invalid := []map[string]any{
+		effectStatement(s, "Allow", "s3:GetObject", objectResource, map[string]any{"Condition": policyConditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")}),
+		effectStatement(s, "Allow", "s3:GetObject", objectResource, map[string]any{"Condition": policyConditionOf("StringEquals", "s3:prefix", "public/")}),
+		effectStatement(s, "Allow", "s3:ListBucket", bucketResource, map[string]any{"Condition": policyConditionOf("StringEquals", "s3:x-amz-acl", "private")}),
+	}
+	var unexpected []string
+	for _, statement := range invalid {
+		statementJSON, _ := json.Marshal(statement)
+		policy := policyDocumentVersion("2012-10-17", statement)
+		_, err := s.client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{Bucket: aws.String(bucket), Policy: aws.String(policy)})
+		if err == nil {
+			unexpected = append(unexpected, string(statementJSON)+" => 200")
+			if _, err := s.client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: aws.String(bucket)}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if status, code, text := policyErrorLabel(err); status != 400 || code != "MalformedPolicy" {
+			unexpected = append(unexpected, string(statementJSON)+" => "+text)
+		}
+	}
+	assertNoUnexpected(t, unexpected)
+
+	// 전역 조건 키와 여러 액션에 쓸 수 있는 키는 된다
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", []string{"s3:GetObject", "s3:PutObject"}, objectResource, map[string]any{"Condition": policyConditionOf("IpAddress", "aws:SourceIp", "0.0.0.0/0")}),
+		effectStatement(s, "Allow", "s3:PutObject", objectResource, map[string]any{"Condition": policyConditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")}),
+	)
 }

@@ -781,4 +781,84 @@ class Policy {
 		test.testBucketPolicyStatusMixed();
 		testV2.testBucketPolicyStatusMixed();
 	}
+
+	/**
+	 * 문자열 조건 연산자(대소문자 구분·무시, 부정, ?)가 맞게 판정되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyStringOperators() {
+		test.testBucketPolicyStringOperators();
+		testV2.testBucketPolicyStringOperators();
+	}
+
+	/**
+	 * 숫자 조건 연산자가 맞게 판정되고, 숫자가 아닌 값은 거부되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyNumericOperators() {
+		test.testBucketPolicyNumericOperators();
+		testV2.testBucketPolicyNumericOperators();
+	}
+
+	/**
+	 * 날짜 조건(aws:CurrentTime, aws:EpochTime)이 실제 허용·거부에 반영되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyDateCondition() {
+		test.testBucketPolicyDateCondition();
+		testV2.testBucketPolicyDateCondition();
+	}
+
+	/**
+	 * ...IfExists 조건은 키가 없으면 참인지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyIfExists() {
+		test.testBucketPolicyIfExists();
+		testV2.testBucketPolicyIfExists();
+	}
+
+	/**
+	 * ForAnyValue 조건은 값 하나만 맞으면 되고, 값이 없으면 거짓인지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyForAnyValue() {
+		test.testBucketPolicyForAnyValue();
+		testV2.testBucketPolicyForAnyValue();
+	}
+
+	/**
+	 * 조건 값이 여럿이면 OR, 조건 키가 여럿이면 AND 인지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyConditionValuesOr() {
+		test.testBucketPolicyConditionValuesOr();
+		testV2.testBucketPolicyConditionValuesOr();
+	}
+
+	/**
+	 * 조건 키 이름은 대소문자를 무시하고, 연산자 이름은 구분하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyConditionKeyCase() {
+		test.testBucketPolicyConditionKeyCase();
+		testV2.testBucketPolicyConditionKeyCase();
+	}
+
+	/**
+	 * 액션에 쓸 수 없는 조건 키를 쓴 정책은 거부되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyConditionKeyAction() {
+		test.testBucketPolicyConditionKeyAction();
+		testV2.testBucketPolicyConditionKeyAction();
+	}
 }

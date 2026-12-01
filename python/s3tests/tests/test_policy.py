@@ -1907,3 +1907,319 @@ class TestPolicy(S3TestBase):
         assert client.get_bucket_policy_status(Bucket=bucket_name)["PolicyStatus"]["IsPublic"] is False
 
     # endregion
+
+    # region 조건 연산자 (AWS 실측 기준)
+    # 여러 경우를 한 테스트에서 확인할 때는 기대와 다른 결과를 모아 한 번에 보인다.
+
+    @staticmethod
+    def _check_access(unexpected: list, label: str, allowed: bool, func) -> None:
+        """allowed 면 성공해야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다"""
+        try:
+            func()
+            if not allowed:
+                unexpected.append(f"{label} => 200")
+        except ClientError as e:
+            status = e.response["ResponseMetadata"]["HTTPStatusCode"]
+            code = e.response["Error"]["Code"]
+            if allowed or status != 403 or code != md.ACCESS_DENIED:
+                unexpected.append(f"{label} => {status} {code}")
+        except Exception as e:  # noqa: BLE001 - 예외 종류와 관계없이 결과로 모은다
+            unexpected.append(f"{label} => {e!r}")
+
+    def _create_list_bucket_with(self, client, test_id: int, condition: dict) -> str:
+        """서브 사용자에게 condition 을 붙여 ListBucket 을 허용한 새 버킷"""
+        bucket_name = self.create_bucket(client, test_id)
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:ListBucket", utils.make_arn_resource(bucket_name), condition=condition),
+        )
+        return bucket_name
+
+    def _check_list_prefix(self, unexpected: list, bucket_name: str, label: str, prefix, allowed: bool) -> None:
+        """서브 사용자가 prefix(None 이면 보내지 않는다)로 목록을 볼 수 있는지 확인한다"""
+        alt_client = self.get_alt_client()
+        kwargs = {"Bucket": bucket_name}
+        if prefix is not None:
+            kwargs["Prefix"] = prefix
+        self._check_access(unexpected, f"{label} prefix={prefix}", allowed, lambda: alt_client.list_objects_v2(**kwargs))
+
+    def _check_list_max_keys(self, unexpected: list, bucket_name: str, label: str, max_keys: int, allowed: bool) -> None:
+        """서브 사용자가 max-keys 로 목록을 볼 수 있는지 확인한다"""
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            f"{label} max-keys={max_keys}",
+            allowed,
+            lambda: alt_client.list_objects_v2(Bucket=bucket_name, MaxKeys=max_keys),
+        )
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_string_operators(self):
+        client = self.get_client()
+        unexpected = []
+
+        # StringEquals 는 대소문자를 구분한다
+        bucket_name = self._create_list_bucket_with(client, 74, {"StringEquals": {"s3:prefix": "Public/"}})
+        self._check_list_prefix(unexpected, bucket_name, "StringEquals", "Public/", True)
+        self._check_list_prefix(unexpected, bucket_name, "StringEquals", "public/", False)
+
+        ignore_case = self._create_list_bucket_with(client, 74, {"StringEqualsIgnoreCase": {"s3:prefix": "Public/"}})
+        for prefix in ["Public/", "public/", "PUBLIC/"]:
+            self._check_list_prefix(unexpected, ignore_case, "StringEqualsIgnoreCase", prefix, True)
+        self._check_list_prefix(unexpected, ignore_case, "StringEqualsIgnoreCase", "private/", False)
+
+        # 부정 연산자는 키가 없으면 참이다
+        not_like = self._create_list_bucket_with(client, 74, {"StringNotLike": {"s3:prefix": "private*"}})
+        self._check_list_prefix(unexpected, not_like, "StringNotLike", "public/", True)
+        self._check_list_prefix(unexpected, not_like, "StringNotLike", None, True)
+        self._check_list_prefix(unexpected, not_like, "StringNotLike", "private/", False)
+        self._check_list_prefix(unexpected, not_like, "StringNotLike", "private", False)
+
+        not_equals_ignore_case = self._create_list_bucket_with(
+            client, 74, {"StringNotEqualsIgnoreCase": {"s3:prefix": "PRIVATE/"}}
+        )
+        self._check_list_prefix(unexpected, not_equals_ignore_case, "StringNotEqualsIgnoreCase", "public/", True)
+        self._check_list_prefix(unexpected, not_equals_ignore_case, "StringNotEqualsIgnoreCase", "private/", False)
+        self._check_list_prefix(unexpected, not_equals_ignore_case, "StringNotEqualsIgnoreCase", "Private/", False)
+
+        # StringLike 의 ? 는 정확히 한 글자다
+        like = self._create_list_bucket_with(client, 74, {"StringLike": {"s3:prefix": "a?/*"}})
+        self._check_list_prefix(unexpected, like, "StringLike", "a1/", True)
+        self._check_list_prefix(unexpected, like, "StringLike", "a1/b/", True)
+        self._check_list_prefix(unexpected, like, "StringLike", "a12/", False)
+        self._check_list_prefix(unexpected, like, "StringLike", "a/", False)
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_numeric_operators(self):
+        client = self.get_client()
+        unexpected = []
+        # 연산자, 허용되는 값, 거부되는 값
+        cases = [
+            ("NumericEquals", 10, 9),
+            ("NumericNotEquals", 9, 10),
+            ("NumericLessThan", 9, 10),
+            ("NumericGreaterThan", 11, 10),
+            ("NumericGreaterThanEquals", 10, 9),
+        ]
+        for operator, allowed_value, denied_value in cases:
+            bucket_name = self._create_list_bucket_with(client, 75, {operator: {"s3:max-keys": "10"}})
+            self._check_list_max_keys(unexpected, bucket_name, operator, allowed_value, True)
+            self._check_list_max_keys(unexpected, bucket_name, operator, denied_value, False)
+        # 숫자가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+        invalid = self._create_list_bucket_with(client, 75, {"NumericEquals": {"s3:max-keys": "ten"}})
+        self._check_list_max_keys(unexpected, invalid, "NumericEquals ten", 10, False)
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_date_condition(self):
+        key = "test_bucket_policy_date_condition"
+        client = self.get_client()
+        unexpected = []
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        past = now - timedelta(hours=1)
+        future = now + timedelta(hours=1)
+
+        def iso(value: datetime) -> str:
+            return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 조건, 서브 사용자의 GetObject 가 되는지
+        cases = [
+            ({"DateLessThan": {"aws:CurrentTime": iso(future)}}, True),
+            ({"DateGreaterThan": {"aws:CurrentTime": iso(past)}}, True),
+            ({"DateGreaterThan": {"aws:CurrentTime": iso(future)}}, False),
+            ({"DateLessThan": {"aws:CurrentTime": iso(past)}}, False),
+            # 날짜는 epoch 초로도 적을 수 있다
+            ({"DateGreaterThan": {"aws:CurrentTime": str(int(past.timestamp()))}}, True),
+            ({"NumericLessThan": {"aws:EpochTime": str(int(future.timestamp()))}}, True),
+            ({"NumericGreaterThan": {"aws:EpochTime": str(int(future.timestamp()))}}, False),
+            # 날짜가 아닌 값도 저장은 되지만, 어떤 요청과도 맞지 않는다
+            ({"DateLessThan": {"aws:CurrentTime": "not-a-date"}}, False),
+        ]
+        for condition, allowed in cases:
+            bucket_name = self.create_bucket(client, 76)
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement(
+                    "Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), condition=condition
+                ),
+            )
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                json.dumps(condition),
+                allowed,
+                lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read(),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_if_exists(self):
+        client = self.get_client()
+        unexpected = []
+        # ...IfExists 는 키가 없으면 참이고, 있으면 원래 연산자대로 본다
+        bucket_name = self._create_list_bucket_with(client, 77, {"StringEqualsIfExists": {"s3:prefix": "public/"}})
+        self._check_list_prefix(unexpected, bucket_name, "StringEqualsIfExists", None, True)
+        self._check_list_prefix(unexpected, bucket_name, "StringEqualsIfExists", "public/", True)
+        self._check_list_prefix(unexpected, bucket_name, "StringEqualsIfExists", "private/", False)
+
+        numeric = self._create_list_bucket_with(client, 77, {"NumericLessThanEqualsIfExists": {"s3:max-keys": "10"}})
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "NumericLessThanEqualsIfExists no max-keys",
+            True,
+            lambda: alt_client.list_objects_v2(Bucket=numeric),
+        )
+        self._check_list_max_keys(unexpected, numeric, "NumericLessThanEqualsIfExists", 10, True)
+        self._check_list_max_keys(unexpected, numeric, "NumericLessThanEqualsIfExists", 11, False)
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_for_any_value(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 78, "BucketOwnerEnforced")
+        # 요청의 태그 키 가운데 하나라도 project 면 된다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow",
+                ["s3:PutObject", "s3:PutObjectTagging"],
+                utils.make_arn_resource(f"{bucket_name}/*"),
+                condition={"ForAnyValue:StringEquals": {"s3:RequestObjectTagKeys": ["project"]}},
+            ),
+        )
+
+        alt_client = self.get_alt_client()
+        unexpected = []
+        self._check_access(
+            unexpected,
+            "project",
+            True,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="one", Body=b"x", Tagging="project=a"),
+        )
+        self._check_access(
+            unexpected,
+            "project&owner",
+            True,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="two", Body=b"x", Tagging="project=a&owner=b"),
+        )
+        self._check_access(
+            unexpected,
+            "owner",
+            False,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="other", Body=b"x", Tagging="owner=b"),
+        )
+        # 태그가 없으면 ForAnyValue 는 거짓이다
+        self._check_access(
+            unexpected, "no tag", False, lambda: alt_client.put_object(Bucket=bucket_name, Key="no-tag", Body=b"x")
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_condition_values_or(self):
+        client = self.get_client()
+        unexpected = []
+        # 한 키에 값이 여럿이면 어느 하나만 맞으면 된다
+        bucket_name = self._create_list_bucket_with(client, 79, {"StringEquals": {"s3:prefix": ["a/", "b/"]}})
+        self._check_list_prefix(unexpected, bucket_name, "a/,b/", "a/", True)
+        self._check_list_prefix(unexpected, bucket_name, "a/,b/", "b/", True)
+        self._check_list_prefix(unexpected, bucket_name, "a/,b/", "c/", False)
+
+        # 한 연산자에 키가 여럿이면 모두 맞아야 한다
+        both = self._create_list_bucket_with(client, 79, {"StringEquals": {"s3:prefix": "a/", "s3:delimiter": "/"}})
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "prefix&delimiter",
+            True,
+            lambda: alt_client.list_objects_v2(Bucket=both, Prefix="a/", Delimiter="/"),
+        )
+        self._check_access(unexpected, "prefix only", False, lambda: alt_client.list_objects_v2(Bucket=both, Prefix="a/"))
+        self._check_access(
+            unexpected, "delimiter only", False, lambda: alt_client.list_objects_v2(Bucket=both, Delimiter="/")
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_condition_key_case(self):
+        client = self.get_client()
+        unexpected = []
+        # 조건 키 이름은 대소문자를 구분하지 않는다
+        bucket_name = self._create_list_bucket_with(client, 80, {"StringEquals": {"S3:Prefix": "public/"}})
+        self._check_list_prefix(unexpected, bucket_name, "S3:Prefix", "public/", True)
+        self._check_list_prefix(unexpected, bucket_name, "S3:Prefix", "private/", False)
+        assert unexpected == []
+
+        # 조건 연산자 이름은 대소문자를 구분한다
+        other = self.create_bucket(client, 80)
+        self._assert_malformed_policy(
+            client,
+            other,
+            self._policy_document(
+                self._statement(
+                    "Allow",
+                    "s3:ListBucket",
+                    utils.make_arn_resource(other),
+                    condition={"stringequals": {"s3:prefix": "public/"}},
+                )
+            ),
+        )
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_condition_key_action(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 81)
+        object_resource = utils.make_arn_resource(f"{bucket_name}/*")
+        bucket_resource = utils.make_arn_resource(bucket_name)
+        # 액션에 쓸 수 없는 조건 키는 정책을 거부한다
+        invalid = [
+            self._statement(
+                "Allow",
+                "s3:GetObject",
+                object_resource,
+                condition={"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}},
+            ),
+            self._statement(
+                "Allow", "s3:GetObject", object_resource, condition={"StringEquals": {"s3:prefix": "public/"}}
+            ),
+            self._statement(
+                "Allow", "s3:ListBucket", bucket_resource, condition={"StringEquals": {"s3:x-amz-acl": "private"}}
+            ),
+        ]
+        unexpected = []
+        for statement in invalid:
+            try:
+                self._put_policy(client, bucket_name, statement)
+                unexpected.append(f"{json.dumps(statement)} => 200")
+                client.delete_bucket_policy(Bucket=bucket_name)
+            except ClientError as e:
+                status = e.response["ResponseMetadata"]["HTTPStatusCode"]
+                code = e.response["Error"]["Code"]
+                if status != 400 or code != md.MALFORMED_POLICY:
+                    unexpected.append(f"{json.dumps(statement)} => {status} {code}")
+        assert unexpected == []
+
+        # 전역 조건 키와 여러 액션에 쓸 수 있는 키는 된다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow",
+                ["s3:GetObject", "s3:PutObject"],
+                object_resource,
+                condition={"IpAddress": {"aws:SourceIp": "0.0.0.0/0"}},
+            ),
+            self._statement(
+                "Allow",
+                "s3:PutObject",
+                object_resource,
+                condition={"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}},
+            ),
+        )
+
+    # endregion
