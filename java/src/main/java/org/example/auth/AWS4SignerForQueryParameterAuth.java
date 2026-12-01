@@ -13,7 +13,12 @@ public class AWS4SignerForQueryParameterAuth extends AWS4SignerBase {
 	}
 
 	public String computeSignature(Map<String, String> headers, Map<String, String> parameters, String bodyHash, String accessKey, String secretKey) {
-		Date now = new Date();
+		return computeSignature(headers, parameters, bodyHash, accessKey, secretKey, new Date());
+	}
+
+	/** now 시각에 서명한 것으로 만든다(서명 경과 시간 확인용) */
+	public String computeSignature(Map<String, String> headers, Map<String, String> parameters, String bodyHash,
+			String accessKey, String secretKey, Date now) {
 		String dateTimeStamp = dateTimeFormat.format(now);
 
 		String hostHeader = formatHostHeader(endpointUrl);

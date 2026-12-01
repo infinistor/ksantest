@@ -14,7 +14,12 @@ using Newtonsoft.Json.Linq;
 using s3tests.Utils;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
 using Xunit;
 
 namespace s3tests.Test
@@ -2652,6 +2657,452 @@ namespace s3tests.Test
 					condition: Condition("IpAddress", "aws:SourceIp", "0.0.0.0/0")),
 				Statement("Allow", "s3:PutObject", objectResource,
 					condition: Condition("StringEquals", "s3:x-amz-server-side-encryption", "AES256")));
+		}
+		#endregion
+
+		#region 요청 조건 키 (AWS 실측 기준)
+		// SDK 전역 시계를 건드리지 않도록 서명 시각을 정해야 하는 요청은 HMAC 으로 직접 서명한다.
+
+		private const string UnsignedPayload = "UNSIGNED-PAYLOAD";
+
+		private string RegionName => string.IsNullOrWhiteSpace(Config.S3.RegionName) ? "us-east-1" : Config.S3.RegionName;
+
+		private static string Sha256Hex(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+
+		private static byte[] HmacSha256(byte[] key, string data) => HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(data));
+
+		/// <summary>SigV4 서명 값을 만든다. headers 는 소문자 이름으로 서명할 헤더만 넣는다.</summary>
+		private string SignV4(UserData user, string method, Uri uri, SortedDictionary<string, string> query,
+			SortedDictionary<string, string> headers, string payloadHash, DateTime signedAt)
+		{
+			var amzDate = signedAt.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+			var dateStamp = amzDate[..8];
+			var scope = $"{dateStamp}/{RegionName}/s3/aws4_request";
+			var canonicalQuery = string.Join("&", query.Select(p => $"{Uri.EscapeDataString(p.Key)}={Uri.EscapeDataString(p.Value)}"));
+			var canonicalHeaders = string.Concat(headers.Select(h => $"{h.Key}:{h.Value.Trim()}\n"));
+			var signedHeaders = string.Join(";", headers.Keys);
+			var canonicalRequest = $"{method}\n{uri.AbsolutePath}\n{canonicalQuery}\n{canonicalHeaders}\n{signedHeaders}\n{payloadHash}";
+			var stringToSign = $"AWS4-HMAC-SHA256\n{amzDate}\n{scope}\n{Sha256Hex(canonicalRequest)}";
+
+			var key = HmacSha256(Encoding.UTF8.GetBytes("AWS4" + user.SecretKey), dateStamp);
+			key = HmacSha256(key, RegionName);
+			key = HmacSha256(key, "s3");
+			key = HmacSha256(key, "aws4_request");
+			return Convert.ToHexString(HmacSha256(key, stringToSign)).ToLowerInvariant();
+		}
+
+		/// <summary>요청을 보내고 상태 코드와 오류 코드를 돌려준다</summary>
+		private static MyResult SendRaw(HttpMethod method, string url, Dictionary<string, string> headers = null, string body = null)
+		{
+			using var client = new HttpClient();
+			using var request = new HttpRequestMessage(method, url);
+			if (headers != null)
+				foreach (var header in headers)
+					request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+			if (body != null) request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+			using var response = client.SendAsync(request).GetAwaiter().GetResult();
+			var text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+			return new MyResult()
+			{
+				URL = url,
+				StatusCode = response.StatusCode,
+				ErrorCode = S3Utils.GetXmlValue(text, "Code"),
+				Message = text,
+			};
+		}
+
+		/// <summary>allowed 면 successCode 여야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다</summary>
+		private static void CheckResult(List<string> unexpected, string label, bool allowed, HttpStatusCode successCode, MyResult result)
+		{
+			var ok = allowed ? result.StatusCode == successCode
+				: result.StatusCode == HttpStatusCode.Forbidden && result.ErrorCode == MainData.ACCESS_DENIED;
+			if (!ok) unexpected.Add($"{label} => {(int)result.StatusCode} {result.ErrorCode}");
+		}
+
+		/// <summary>user 가 signedAt 시각에 서명한 presigned URL 로 GetObject 를 보낸다(유효 시간 1시간)</summary>
+		private MyResult PresignedGet(UserData user, string bucketName, string key, DateTime signedAt)
+		{
+			var uri = new Uri(GetURL(bucketName, key));
+			var amzDate = signedAt.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+			var query = new SortedDictionary<string, string>(StringComparer.Ordinal)
+			{
+				["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256",
+				["X-Amz-Credential"] = $"{user.AccessKey}/{amzDate[..8]}/{RegionName}/s3/aws4_request",
+				["X-Amz-Date"] = amzDate,
+				["X-Amz-Expires"] = "3600",
+				["X-Amz-SignedHeaders"] = "host",
+			};
+			var headers = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["host"] = uri.Authority };
+			query["X-Amz-Signature"] = SignV4(user, "GET", uri, query, headers, UnsignedPayload, signedAt);
+			var url = $"{uri.GetLeftPart(UriPartial.Path)}?{string.Join("&", query.Select(p => $"{p.Key}={Uri.EscapeDataString(p.Value)}"))}";
+			return SendRaw(HttpMethod.Get, url);
+		}
+
+		/// <summary>헤더 인증으로 PUT 을 보낸다. x-amz-content-sha256 에 bodyHash 를 넣어 서명한다</summary>
+		private MyResult HeaderSignedPut(UserData user, string bucketName, string key, string body, string bodyHash)
+		{
+			var uri = new Uri(GetURL(bucketName, key));
+			var now = DateTime.UtcNow;
+			var headers = new SortedDictionary<string, string>(StringComparer.Ordinal)
+			{
+				["host"] = uri.Authority,
+				["x-amz-content-sha256"] = bodyHash,
+				["x-amz-date"] = now.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture),
+			};
+			var signature = SignV4(user, "PUT", uri, [], headers, bodyHash, now);
+			var credential = $"{user.AccessKey}/{headers["x-amz-date"][..8]}/{RegionName}/s3/aws4_request";
+			var send = new Dictionary<string, string>()
+			{
+				["x-amz-content-sha256"] = bodyHash,
+				["x-amz-date"] = headers["x-amz-date"],
+				["Authorization"] = $"AWS4-HMAC-SHA256 Credential={credential}, SignedHeaders={string.Join(";", headers.Keys)}, Signature={signature}",
+			};
+			return SendRaw(HttpMethod.Put, uri.AbsoluteUri, send, body);
+		}
+
+		/// <summary>user 의 SigV4 POST 폼으로 key 를 올린다</summary>
+		private MyResult PostAs(UserData user, string bucketName, string key)
+		{
+			var amzDate = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture);
+			var dateStamp = amzDate[..8];
+			var credential = $"{user.AccessKey}/{dateStamp}/{RegionName}/s3/aws4_request";
+			var conditions = new JArray()
+			{
+				new JObject() { { "bucket", bucketName } },
+				new JArray() { "starts-with", "$key", "" },
+				new JObject() { { "x-amz-algorithm", PostPolicyV4.Algorithm } },
+				new JObject() { { "x-amz-credential", credential } },
+				new JObject() { { "x-amz-date", amzDate } },
+			};
+			var expiration = DateTime.UtcNow.AddMinutes(100).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+			var document = new JObject() { { "expiration", expiration }, { "conditions", conditions } };
+			var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(document.ToString()));
+			var payload = new Dictionary<string, object>()
+			{
+				["key"] = key,
+				["policy"] = encoded,
+				["x-amz-algorithm"] = PostPolicyV4.Algorithm,
+				["x-amz-credential"] = credential,
+				["x-amz-date"] = amzDate,
+				["x-amz-signature"] = S3Utils.GetPostPolicySignature(user.SecretKey, dateStamp, RegionName, encoded),
+				["file"] = new FormFile() { Name = key, ContentType = "text/plain", Body = "x" },
+			};
+			return PostUpload(bucketName, payload);
+		}
+
+		/// <summary>서브 사용자에게 condition 을 붙여 action 을 허용한 새 버킷. key 오브젝트를 하나 넣어 둔다</summary>
+		private string NewObjectBucketWith(S3Client client, string key, JToken action, JObject condition)
+		{
+			var bucketName = GetNewBucket(client, ObjectOwnership.BucketOwnerEnforced);
+			client.PutObject(bucketName, key, body: "content");
+			PutPolicy(client, bucketName, Statement("Allow", action, ObjectArn(bucketName), condition: condition));
+			return bucketName;
+		}
+
+		/// <summary>모든 요청에 header 를 넣는 서브 사용자 클라이언트. SDK v4 는 요청 객체의 이벤트가 없어 클라이언트 이벤트로 넣는다</summary>
+		private S3Client AltClientWithHeader(string name, string value)
+		{
+			var client = GetAltClient();
+			client.Client.BeforeRequestEvent += (_, e) =>
+			{
+				if (e is Amazon.Runtime.WebServiceRequestEventArgs args) args.Headers[name] = value;
+			};
+			return client;
+		}
+
+		/// <summary>
+		/// User-Agent 를 바꾼 서브 사용자 SDK 클라이언트. SDK v4 는 BeforeRequestEvent 로 넣은 User-Agent 를
+		/// 보낼 때 자기 값으로 바꾸므로 HTTP 단계에서 바꾼다(User-Agent 는 서명하지 않는다).
+		/// </summary>
+		private AmazonS3Client AltClientWithUserAgent(string userAgent)
+		{
+			var config = Config.S3.IsAWS ? new AmazonS3Config() { RegionEndpoint = Config.S3.GetRegion() }
+				: new AmazonS3Config() { ServiceURL = Config.S3.GetURL(false) };
+			config.ForcePathStyle = true;
+			config.UseHttp = true;
+			config.RequestChecksumCalculation = Amazon.Runtime.RequestChecksumCalculation.WHEN_REQUIRED;
+			config.ResponseChecksumValidation = Amazon.Runtime.ResponseChecksumValidation.WHEN_REQUIRED;
+			config.HttpClientFactory = new UserAgentHttpClientFactory(userAgent);
+			return new AmazonS3Client(new Amazon.Runtime.BasicAWSCredentials(Config.AltUser.AccessKey, Config.AltUser.SecretKey), config);
+		}
+
+		private sealed class UserAgentHttpClientFactory(string userAgent) : Amazon.Runtime.HttpClientFactory
+		{
+			public override HttpClient CreateHttpClient(Amazon.Runtime.IClientConfig clientConfig) => new(new UserAgentHandler(userAgent));
+		}
+
+		private sealed class UserAgentHandler(string userAgent) : DelegatingHandler(new HttpClientHandler())
+		{
+			protected override System.Threading.Tasks.Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+				System.Threading.CancellationToken cancellationToken)
+			{
+				request.Headers.Remove("User-Agent");
+				request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+				return base.SendAsync(request, cancellationToken);
+			}
+		}
+
+		/// <summary>"a=1&amp;b=2" 형식의 태그 문자열을 태그 목록으로 바꾼다</summary>
+		private static List<Tag> TagsOf(string tagging)
+			=> [.. tagging.Split('&').Select(p => p.Split('=')).Select(p => new Tag() { Key = p[0], Value = p[1] })];
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "aws:Referer 조건이 Referer 헤더로 판정되고, 헤더가 없으면 맞지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyReferer()
+		{
+			TestId = 82;
+			var key = "TestBucketPolicyReferer";
+			var client = GetClient();
+			var bucketName = NewObjectBucketWith(client, key, "s3:GetObject",
+				Condition("StringLike", "aws:Referer", "https://www.example.com/*"));
+			var unexpected = new List<string>();
+			foreach (var referer in new[] { "https://www.example.com/", "https://www.example.com/page.html",
+				"https://example.com/", "http://www.example.com/" })
+			{
+				var refererClient = AltClientWithHeader("Referer", referer);
+				CheckAccess(unexpected, "Referer=" + referer, referer.StartsWith("https://www.example.com/"),
+					() => refererClient.GetObject(bucketName, key).Dispose());
+			}
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "Referer 없음", false, () => altClient.GetObject(bucketName, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "aws:UserAgent 조건이 User-Agent 헤더로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyUserAgent()
+		{
+			TestId = 83;
+			var key = "TestBucketPolicyUserAgent";
+			var client = GetClient();
+			var bucketName = NewObjectBucketWith(client, key, "s3:GetObject",
+				Condition("StringLike", "aws:UserAgent", "*policy-test-agent*"));
+			var unexpected = new List<string>();
+			using var agentClient = AltClientWithUserAgent("policy-test-agent/1.0");
+			CheckAccess(unexpected, "UserAgent=policy-test-agent/1.0", true, () => agentClient.GetObjectAsync(bucketName, key).Result.Dispose());
+			using var otherClient = AltClientWithUserAgent("other-agent/1.0");
+			CheckAccess(unexpected, "UserAgent=other-agent/1.0", false, () => otherClient.GetObjectAsync(bucketName, key).Result.Dispose());
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "UserAgent 기본값", false, () => altClient.GetObject(bucketName, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:authType 이 presigned 는 REST-QUERY-STRING, 헤더 서명은 REST-HEADER, 폼 업로드는 POST 로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyAuthType()
+		{
+			TestId = 84;
+			var key = "TestBucketPolicyAuthType";
+			var client = GetClient();
+			var unexpected = new List<string>();
+			var now = DateTime.UtcNow;
+
+			// presigned URL 은 REST-QUERY-STRING, SDK 요청은 REST-HEADER 다
+			var query = NewObjectBucketWith(client, key, "s3:GetObject", Condition("StringEquals", "s3:authType", "REST-QUERY-STRING"));
+			CheckResult(unexpected, "REST-QUERY-STRING presigned", true, HttpStatusCode.OK, PresignedGet(Config.AltUser, query, key, now));
+			CheckAccess(unexpected, "REST-QUERY-STRING header", false, () => GetAltClient().GetObject(query, key).Dispose());
+
+			var header = NewObjectBucketWith(client, key, "s3:GetObject", Condition("StringEquals", "s3:authType", "REST-HEADER"));
+			CheckResult(unexpected, "REST-HEADER presigned", false, HttpStatusCode.OK, PresignedGet(Config.AltUser, header, key, now));
+			CheckAccess(unexpected, "REST-HEADER header", true, () => GetAltClient().GetObject(header, key).Dispose());
+
+			// 브라우저 POST 업로드는 POST 다
+			var post = NewObjectBucketWith(client, key, "s3:PutObject", Condition("StringEquals", "s3:authType", "POST"));
+			CheckResult(unexpected, "POST post", true, HttpStatusCode.NoContent, PostAs(Config.AltUser, post, "post"));
+			CheckAccess(unexpected, "POST header", false, () => GetAltClient().PutObject(post, "header", body: "x"));
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:signatureversion 이 SigV4 요청을 AWS4-HMAC-SHA256 으로 판정하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicySignatureVersion()
+		{
+			TestId = 85;
+			var key = "TestBucketPolicySignatureVersion";
+			var client = GetClient();
+			var unexpected = new List<string>();
+
+			var v4 = NewObjectBucketWith(client, key, "s3:GetObject", Condition("StringEquals", "s3:signatureversion", "AWS4-HMAC-SHA256"));
+			CheckAccess(unexpected, "AWS4-HMAC-SHA256 header", true, () => GetAltClient().GetObject(v4, key).Dispose());
+			CheckResult(unexpected, "AWS4-HMAC-SHA256 presigned", true, HttpStatusCode.OK, PresignedGet(Config.AltUser, v4, key, DateTime.UtcNow));
+
+			// SigV2 만 허용하면 SigV4 요청은 거부된다
+			var v2 = NewObjectBucketWith(client, key, "s3:GetObject", Condition("StringEquals", "s3:signatureversion", "AWS"));
+			CheckAccess(unexpected, "AWS header", false, () => GetAltClient().GetObject(v2, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:signatureAge 가 presigned 서명 시각부터 잰 밀리초로 판정되고, 헤더 서명 요청에는 키가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicySignatureAge()
+		{
+			TestId = 86;
+			var key = "TestBucketPolicySignatureAge";
+			var client = GetClient();
+			var unexpected = new List<string>();
+			// 서명한 지 10분(밀리초)이 안 된 요청만 허용한다
+			var bucketName = NewObjectBucketWith(client, key, "s3:GetObject", Condition("NumericLessThan", "s3:signatureAge", "600000"));
+			var now = DateTime.UtcNow;
+			CheckResult(unexpected, "presigned 방금", true, HttpStatusCode.OK, PresignedGet(Config.AltUser, bucketName, key, now));
+			// 유효 시간(1시간) 안이지만 서명한 지 20분이 지났다
+			CheckResult(unexpected, "presigned 20분 전", false, HttpStatusCode.OK,
+				PresignedGet(Config.AltUser, bucketName, key, now.AddMinutes(-20)));
+			// 헤더 서명 요청에는 s3:signatureAge 키가 없어 조건이 맞지 않는다
+			CheckAccess(unexpected, "header", false, () => GetAltClient().GetObject(bucketName, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:x-amz-content-sha256 조건으로 본문 해시를 서명하지 않은 업로드를 거부할 수 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyContentSha256()
+		{
+			TestId = 87;
+			var key = "TestBucketPolicyContentSha256";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// 본문 해시를 서명하지 않은 업로드를 거부한다
+			PutPolicy(client, bucketName, Statement("Deny", "s3:PutObject", ObjectArn(bucketName), principal: "*",
+				condition: Condition("StringEquals", "s3:x-amz-content-sha256", UnsignedPayload)));
+
+			var unexpected = new List<string>();
+			var content = "content";
+			foreach (var bodyHash in new[] { UnsignedPayload, Sha256Hex(content) })
+			{
+				CheckResult(unexpected, "x-amz-content-sha256=" + bodyHash, bodyHash != UnsignedPayload, HttpStatusCode.OK,
+					HeaderSignedPut(Config.MainUser, bucketName, key, content, bodyHash));
+			}
+			Assert.Empty(unexpected);
+			using var response = client.GetObject(bucketName, key);
+			Assert.Equal(content, GetBody(response));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:TlsVersion 조건이 https 요청은 TLS 버전으로 판정하고, http 요청은 1.2 미만으로 보는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyTlsVersion()
+		{
+			TestId = 88;
+			var key = "TestBucketPolicyTlsVersion";
+			var client = GetClient();
+			var unexpected = new List<string>();
+
+			// TLS 1.2 이상만 허용하면 http 요청은 맞지 않는다
+			var allow = NewObjectBucketWith(client, key, "s3:GetObject", Condition("NumericGreaterThanEquals", "s3:TlsVersion", "1.2"));
+			var altHttps = new S3Client(Config.S3, true, Config.AltUser, Output);
+			var altHttp = new S3Client(Config.S3, false, Config.AltUser, Output);
+			CheckAccess(unexpected, "Allow >= 1.2 https", true, () => altHttps.GetObject(allow, key).Dispose());
+			CheckAccess(unexpected, "Allow >= 1.2 http", false, () => altHttp.GetObject(allow, key).Dispose());
+
+			// TLS 1.2 미만을 거부하면 https(1.2 이상)는 되고, http 는 1.2 미만으로 보아 막힌다
+			var deny = GetNewBucket(client);
+			client.PutObject(deny, key, body: "content");
+			PutPolicy(client, deny, Statement("Deny", "s3:GetObject", ObjectArn(deny), principal: "*",
+				condition: Condition("NumericLessThan", "s3:TlsVersion", "1.2")));
+			var https = GetClientHttps();
+			var http = new S3Client(Config.S3, false, Config.MainUser, Output);
+			CheckAccess(unexpected, "Deny < 1.2 https", true, () => https.GetObject(deny, key).Dispose());
+			CheckAccess(unexpected, "Deny < 1.2 http", false, () => http.GetObject(deny, key).Dispose());
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:RequestObjectTag 조건이 PutObject 의 태그와 PutObjectTagging 의 태그로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyRequestObjectTag()
+		{
+			TestId = 89;
+			var client = GetClient();
+			var bucketName = NewObjectBucketWith(client, "existing", new JArray() { "s3:PutObject", "s3:PutObjectTagging" },
+				Condition("StringEquals", "s3:RequestObjectTag/project", "a"));
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			foreach (var tagging in new[] { "project=a", "project=a&team=x", "project=b", "team=a" })
+			{
+				CheckAccess(unexpected, "PutObject " + tagging, tagging.StartsWith("project=a"),
+					() => altClient.PutObject(bucketName, tagging, body: "x", tagSet: TagsOf(tagging)));
+			}
+			CheckAccess(unexpected, "PutObject 태그 없음", false, () => altClient.PutObject(bucketName, "no-tag", body: "x"));
+			CheckAccess(unexpected, "PutObjectTagging project=a", true,
+				() => altClient.PutObjectTagging(bucketName, "existing", new Tagging() { TagSet = TagsOf("project=a") }));
+			CheckAccess(unexpected, "PutObjectTagging project=b", false,
+				() => altClient.PutObjectTagging(bucketName, "existing", new Tagging() { TagSet = TagsOf("project=b") }));
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:x-amz-storage-class 조건이 요청의 스토리지 클래스로 판정되고, 헤더가 없으면 맞지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyStorageClass()
+		{
+			TestId = 90;
+			var client = GetClient();
+			var bucketName = NewObjectBucketWith(client, "existing", "s3:PutObject", Condition("StringEquals", "s3:x-amz-storage-class", "STANDARD"));
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "STANDARD", true,
+				() => altClient.PutObject(bucketName, "standard", body: "x", storageClass: S3StorageClass.Standard));
+			CheckAccess(unexpected, "STANDARD_IA", false,
+				() => altClient.PutObject(bucketName, "ia", body: "x", storageClass: S3StorageClass.StandardInfrequentAccess));
+			CheckAccess(unexpected, "헤더 없음", false, () => altClient.PutObject(bucketName, "none", body: "x"));
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:ExistingObjectTag 조건을 GetObjectAcl, GetObjectTagging, DeleteObjectTagging 에 쓸 수 있고, DeleteObject 에는 쓸 수 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyExistingTagOtherActions()
+		{
+			TestId = 91;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client, ObjectOwnership.BucketOwnerEnforced);
+			foreach (var key in new[] { "public", "private" })
+				client.PutObject(bucketName, key, body: "x", tagSet: TagsOf("security=" + key));
+			PutPolicy(client, bucketName,
+				Statement("Allow", new JArray() { "s3:GetObjectAcl", "s3:GetObjectTagging", "s3:DeleteObjectTagging" }, ObjectArn(bucketName),
+					condition: Condition("StringEquals", "s3:ExistingObjectTag/security", "public")));
+
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			foreach (var key in new[] { "public", "private" })
+			{
+				var allowed = key == "public";
+				CheckAccess(unexpected, "GetObjectAcl " + key, allowed, () => altClient.GetObjectACL(bucketName, key));
+				CheckAccess(unexpected, "GetObjectTagging " + key, allowed, () => altClient.GetObjectTagging(bucketName, key));
+			}
+			CheckAccess(unexpected, "DeleteObjectTagging private", false, () => altClient.DeleteObjectTagging(bucketName, "private"));
+			CheckAccess(unexpected, "DeleteObjectTagging public", true, () => altClient.DeleteObjectTagging(bucketName, "public"));
+			Assert.Empty(unexpected);
+			AssertEmptyList(client.GetObjectTagging(bucketName, "public").Tagging);
+
+			// DeleteObject 에는 기존 태그 조건을 쓸 수 없다
+			AssertMalformedPolicy(client, bucketName, MakePolicyDocument(Statement("Allow", "s3:DeleteObject", ObjectArn(bucketName),
+				condition: Condition("StringEquals", "s3:ExistingObjectTag/security", "public"))));
 		}
 		#endregion
 	}

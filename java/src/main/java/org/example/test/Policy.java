@@ -69,6 +69,21 @@ import com.amazonaws.services.s3.model.SetBucketVersioningConfigurationRequest;
 import com.amazonaws.services.s3.model.TagSet;
 import com.amazonaws.services.s3.model.UploadPartRequest;
 import com.amazonaws.services.s3.model.ownership.ObjectOwnership;
+import com.amazonaws.services.s3.model.StorageClass;
+import com.amazonaws.util.BinaryUtils;
+import java.io.IOException;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import org.example.Data.FormFile;
+import org.example.Data.MyResult;
+import org.example.Data.UserData;
+import org.example.Utility.NetUtils;
+import org.example.auth.AWS4SignerBase;
+import org.example.auth.AWS4SignerForAuthorizationHeader;
+import org.example.auth.AWS4SignerForQueryParameterAuth;
 
 public class Policy extends TestBase {
 	@Test
@@ -2396,6 +2411,321 @@ public class Policy extends TestBase {
 						MainData.POLICY_CONDITION, conditionOf("IpAddress", "aws:SourceIp", "0.0.0.0/0")),
 				with(statementOf("Allow", "s3:PutObject", objectResource), MainData.POLICY_CONDITION,
 						conditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")));
+	}
+	// endregion
+
+	// region 요청 조건 키 (AWS 실측 기준)
+
+	/** allowed 면 successCode 여야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다 */
+	static void checkResult(List<String> unexpected, String label, boolean allowed, int successCode,
+			MyResult result) {
+		var ok = allowed ? result.statusCode == successCode
+				: result.statusCode == HttpStatus.SC_FORBIDDEN
+						&& result.message.contains("<Code>" + MainData.ACCESS_DENIED + "</Code>");
+		if (!ok)
+			unexpected.add(label + " => " + result.statusCode + " " + result.getErrorCode());
+	}
+
+	/** user 가 signedAt 시각에 서명한 presigned URL 로 GetObject 를 보낸다(유효 시간 1시간) */
+	MyResult presignedGet(UserData user, String bucketName, String key, Date signedAt)
+			throws MalformedURLException {
+		var endpoint = createURL(bucketName, key);
+		var parameters = new HashMap<String, String>();
+		parameters.put("X-Amz-Expires", "3600");
+		var signer = new AWS4SignerForQueryParameterAuth(endpoint, "GET", "s3", config.regionName);
+		var query = signer.computeSignature(new HashMap<>(), parameters, AWS4SignerBase.UNSIGNED_PAYLOAD,
+				user.accessKey, user.secretKey, signedAt);
+		return NetUtils.putUpload(new URL(endpoint + "?" + query), "GET", null, null);
+	}
+
+	/** user 의 SigV4 POST 폼으로 key 를 올린다 */
+	MyResult postAs(UserData user, String bucketName, String key) throws MalformedURLException {
+		var auth = new SigV4Post(user.accessKey, user.secretKey, config.regionName);
+		var conditions = new JsonArray();
+		conditions.add(jsonObjectOf("bucket", bucketName));
+		conditions.add(jsonOf(List.of("starts-with", "$key", "")));
+		auth.addConditions(conditions);
+		var document = jsonObjectOf("expiration", getTimeToAddMinutes(100));
+		document.add("conditions", conditions);
+		var encoded = encodePostPolicy(document);
+		var payload = new LinkedHashMap<String, String>();
+		payload.put("key", key);
+		payload.put("policy", encoded);
+		auth.putFormFields(payload, auth.sign(encoded));
+		return NetUtils.postUpload(createURL(bucketName), payload, new FormFile(key, "text/plain", "x"));
+	}
+
+	/** 서브 사용자에게 condition 을 붙여 action 을 허용한 새 버킷. key 오브젝트를 하나 넣어 둔다 */
+	String createObjectBucketWith(AmazonS3 client, int testId, String key, Object action, JsonObject condition) {
+		var bucketName = createBucket(client, testId, ObjectOwnership.BucketOwnerEnforced);
+		client.putObject(bucketName, key, "content");
+		putPolicy(client, bucketName, with(statementOf("Allow", action, arnOf(bucketName + "/*")),
+				MainData.POLICY_CONDITION, condition));
+		return bucketName;
+	}
+
+	/** header 를 덧붙인 GetObject 요청. header 가 null 이면 덧붙이지 않는다 */
+	static GetObjectRequest getRequestOf(String bucketName, String key, String header, String value) {
+		var request = new GetObjectRequest(bucketName, key);
+		if (header != null)
+			request.putCustomRequestHeader(header, value);
+		return request;
+	}
+
+	/** GetObject 를 보내고 응답 본문을 닫는다 */
+	static void getObjectOf(AmazonS3 client, GetObjectRequest request) throws IOException {
+		client.getObject(request).close();
+	}
+
+	/** "k1=v1&k2=v2" 형식의 태그 */
+	static ObjectTagging taggingOf(String tagging) {
+		var keyValues = new ArrayList<String>();
+		for (var pair : tagging.split("&"))
+			keyValues.addAll(List.of(pair.split("=", 2)));
+		return taggingOf(keyValues.toArray(new String[0]));
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyReferer() {
+		var key = "testBucketPolicyReferer";
+		var client = getClient();
+		var bucketName = createObjectBucketWith(client, 82, key, "s3:GetObject",
+				conditionOf("StringLike", "aws:Referer", "https://www.example.com/*"));
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		for (var referer : List.of("https://www.example.com/", "https://www.example.com/page.html",
+				"https://example.com/", "http://www.example.com/")) {
+			checkAccess(unexpected, "Referer=" + referer, referer.startsWith("https://www.example.com/"),
+					() -> getObjectOf(altClient, getRequestOf(bucketName, key, "Referer", referer)));
+		}
+		checkAccess(unexpected, "Referer 없음", false,
+				() -> getObjectOf(altClient, getRequestOf(bucketName, key, null, null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyUserAgent() {
+		var key = "testBucketPolicyUserAgent";
+		var client = getClient();
+		var bucketName = createObjectBucketWith(client, 83, key, "s3:GetObject",
+				conditionOf("StringLike", "aws:UserAgent", "*policy-test-agent*"));
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "UserAgent=policy-test-agent/1.0", true, () -> getObjectOf(altClient,
+				getRequestOf(bucketName, key, "User-Agent", "policy-test-agent/1.0")));
+		checkAccess(unexpected, "UserAgent=other-agent/1.0", false, () -> getObjectOf(altClient,
+				getRequestOf(bucketName, key, "User-Agent", "other-agent/1.0")));
+		checkAccess(unexpected, "UserAgent 기본값", false,
+				() -> getObjectOf(altClient, getRequestOf(bucketName, key, null, null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyAuthType() throws MalformedURLException {
+		var key = "testBucketPolicyAuthType";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		var now = new Date();
+
+		// presigned URL 은 REST-QUERY-STRING, SDK 요청은 REST-HEADER 다
+		var query = createObjectBucketWith(client, 84, key, "s3:GetObject",
+				conditionOf("StringEquals", "s3:authType", "REST-QUERY-STRING"));
+		checkResult(unexpected, "REST-QUERY-STRING presigned", true, HttpStatus.SC_OK,
+				presignedGet(config.altUser, query, key, now));
+		checkAccess(unexpected, "REST-QUERY-STRING header", false,
+				() -> getObjectOf(getAltClient(), getRequestOf(query, key, null, null)));
+
+		var header = createObjectBucketWith(client, 84, key, "s3:GetObject",
+				conditionOf("StringEquals", "s3:authType", "REST-HEADER"));
+		checkResult(unexpected, "REST-HEADER presigned", false, HttpStatus.SC_OK,
+				presignedGet(config.altUser, header, key, now));
+		checkAccess(unexpected, "REST-HEADER header", true,
+				() -> getObjectOf(getAltClient(), getRequestOf(header, key, null, null)));
+
+		// 브라우저 POST 업로드는 POST 다
+		var post = createObjectBucketWith(client, 84, key, "s3:PutObject",
+				conditionOf("StringEquals", "s3:authType", "POST"));
+		checkResult(unexpected, "POST post", true, HttpStatus.SC_NO_CONTENT, postAs(config.altUser, post, "post"));
+		checkAccess(unexpected, "POST header", false, () -> getAltClient().putObject(post, "header", "x"));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicySignatureVersion() throws MalformedURLException {
+		var key = "testBucketPolicySignatureVersion";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+
+		var v4 = createObjectBucketWith(client, 85, key, "s3:GetObject",
+				conditionOf("StringEquals", "s3:signatureversion", "AWS4-HMAC-SHA256"));
+		checkAccess(unexpected, "AWS4-HMAC-SHA256 header", true,
+				() -> getObjectOf(getAltClient(), getRequestOf(v4, key, null, null)));
+		checkResult(unexpected, "AWS4-HMAC-SHA256 presigned", true, HttpStatus.SC_OK,
+				presignedGet(config.altUser, v4, key, new Date()));
+
+		// SigV2 만 허용하면 SigV4 요청은 거부된다
+		var v2 = createObjectBucketWith(client, 85, key, "s3:GetObject",
+				conditionOf("StringEquals", "s3:signatureversion", "AWS"));
+		checkAccess(unexpected, "AWS header", false,
+				() -> getObjectOf(getAltClient(), getRequestOf(v2, key, null, null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicySignatureAge() throws MalformedURLException {
+		var key = "testBucketPolicySignatureAge";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 서명한 지 10분(밀리초)이 안 된 요청만 허용한다
+		var bucketName = createObjectBucketWith(client, 86, key, "s3:GetObject",
+				conditionOf("NumericLessThan", "s3:signatureAge", "600000"));
+		var now = System.currentTimeMillis();
+		checkResult(unexpected, "presigned 방금", true, HttpStatus.SC_OK,
+				presignedGet(config.altUser, bucketName, key, new Date(now)));
+		// 유효 시간(1시간) 안이지만 서명한 지 20분이 지났다
+		checkResult(unexpected, "presigned 20분 전", false, HttpStatus.SC_OK,
+				presignedGet(config.altUser, bucketName, key, new Date(now - 20 * 60 * 1000L)));
+		// 헤더 서명 요청에는 s3:signatureAge 키가 없어 조건이 맞지 않는다
+		checkAccess(unexpected, "header", false,
+				() -> getObjectOf(getAltClient(), getRequestOf(bucketName, key, null, null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyContentSha256() throws MalformedURLException {
+		var key = "testBucketPolicyContentSha256";
+		var client = getClient();
+		var bucketName = createBucket(client, 87);
+		// 본문 해시를 서명하지 않은 업로드를 거부한다
+		var deny = with(statementOf("Deny", "s3:PutObject", arnOf(bucketName + "/*")), MainData.POLICY_PRINCIPAL, "*");
+		with(deny, MainData.POLICY_CONDITION,
+				conditionOf("StringEquals", "s3:x-amz-content-sha256", AWS4SignerBase.UNSIGNED_PAYLOAD));
+		putPolicy(client, bucketName, deny);
+
+		var unexpected = new ArrayList<String>();
+		var content = "content";
+		var contentHash = BinaryUtils.toHex(AWS4SignerBase.hash(content));
+		for (var bodyHash : List.of(AWS4SignerBase.UNSIGNED_PAYLOAD, contentHash)) {
+			var endpoint = createURL(bucketName, key);
+			var headers = new HashMap<String, String>();
+			headers.put("x-amz-content-sha256", bodyHash);
+			var signer = new AWS4SignerForAuthorizationHeader(endpoint, "PUT", "s3", config.regionName);
+			headers.put("Authorization", signer.computeSignature(headers, null, bodyHash, config.mainUser.accessKey,
+					config.mainUser.secretKey));
+			checkResult(unexpected, "x-amz-content-sha256=" + bodyHash,
+					!bodyHash.equals(AWS4SignerBase.UNSIGNED_PAYLOAD), HttpStatus.SC_OK,
+					NetUtils.putUpload(endpoint, "PUT", headers, content));
+		}
+		assertEquals(List.of(), unexpected);
+		assertEquals(content, getBody(client.getObject(bucketName, key).getObjectContent()));
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyTlsVersion() {
+		var key = "testBucketPolicyTlsVersion";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		var altHttps = createClient(true, config.altUser, true, true, config.getSignatureVersion());
+		var altHttp = createClient(false, config.altUser, true, true, config.getSignatureVersion());
+
+		// TLS 1.2 이상만 허용하면 http 요청은 맞지 않는다
+		var allow = createObjectBucketWith(client, 88, key, "s3:GetObject",
+				conditionOf("NumericGreaterThanEquals", "s3:TlsVersion", "1.2"));
+		checkAccess(unexpected, "Allow >= 1.2 https", true,
+				() -> getObjectOf(altHttps, getRequestOf(allow, key, null, null)));
+		checkAccess(unexpected, "Allow >= 1.2 http", false,
+				() -> getObjectOf(altHttp, getRequestOf(allow, key, null, null)));
+
+		// TLS 1.2 미만을 거부하면 https(1.2 이상)는 되고, http 는 1.2 미만으로 보아 막힌다
+		var deny = createBucket(client, 88);
+		client.putObject(deny, key, "content");
+		putPolicy(client, deny, with(with(statementOf("Deny", "s3:GetObject", arnOf(deny + "/*")),
+				MainData.POLICY_PRINCIPAL, "*"), MainData.POLICY_CONDITION,
+				conditionOf("NumericLessThan", "s3:TlsVersion", "1.2")));
+		var https = getClientHttps();
+		var http = createClient(false, config.mainUser, true, true, config.getSignatureVersion());
+		checkAccess(unexpected, "Deny < 1.2 https", true, () -> getObjectOf(https, getRequestOf(deny, key, null, null)));
+		checkAccess(unexpected, "Deny < 1.2 http", false, () -> getObjectOf(http, getRequestOf(deny, key, null, null)));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyRequestObjectTag() {
+		var client = getClient();
+		var bucketName = createObjectBucketWith(client, 89, "existing", List.of("s3:PutObject", "s3:PutObjectTagging"),
+				conditionOf("StringEquals", "s3:RequestObjectTag/project", "a"));
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		for (var tagging : List.of("project=a", "project=a&team=x", "project=b", "team=a")) {
+			checkAccess(unexpected, "PutObject " + tagging, tagging.startsWith("project=a"),
+					() -> altClient.putObject(
+							putRequestOf(bucketName, tagging, "x", null).withTagging(taggingOf(tagging))));
+		}
+		checkAccess(unexpected, "PutObject 태그 없음", false, () -> altClient.putObject(bucketName, "no-tag", "x"));
+		checkAccess(unexpected, "PutObjectTagging project=a", true, () -> altClient.setObjectTagging(
+				new SetObjectTaggingRequest(bucketName, "existing", taggingOf("project", "a"))));
+		checkAccess(unexpected, "PutObjectTagging project=b", false, () -> altClient.setObjectTagging(
+				new SetObjectTaggingRequest(bucketName, "existing", taggingOf("project", "b"))));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyStorageClass() {
+		var client = getClient();
+		var bucketName = createObjectBucketWith(client, 90, "existing", "s3:PutObject",
+				conditionOf("StringEquals", "s3:x-amz-storage-class", "STANDARD"));
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "STANDARD", true, () -> altClient.putObject(
+				putRequestOf(bucketName, "standard", "x", null).withStorageClass(StorageClass.Standard)));
+		checkAccess(unexpected, "STANDARD_IA", false, () -> altClient.putObject(
+				putRequestOf(bucketName, "ia", "x", null).withStorageClass(StorageClass.StandardInfrequentAccess)));
+		checkAccess(unexpected, "헤더 없음", false, () -> altClient.putObject(bucketName, "none", "x"));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyExistingTagOtherActions() {
+		var client = getClient();
+		var bucketName = createBucket(client, 91, ObjectOwnership.BucketOwnerEnforced);
+		for (var key : List.of("public", "private"))
+			client.putObject(putRequestOf(bucketName, key, "x", null).withTagging(taggingOf("security", key)));
+		putPolicy(client, bucketName,
+				with(statementOf("Allow", List.of("s3:GetObjectAcl", "s3:GetObjectTagging", "s3:DeleteObjectTagging"),
+						arnOf(bucketName + "/*")), MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:ExistingObjectTag/security", "public")));
+
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		for (var key : List.of("public", "private")) {
+			var allowed = key.equals("public");
+			checkAccess(unexpected, "GetObjectAcl " + key, allowed, () -> altClient.getObjectAcl(bucketName, key));
+			checkAccess(unexpected, "GetObjectTagging " + key, allowed,
+					() -> altClient.getObjectTagging(new GetObjectTaggingRequest(bucketName, key)));
+		}
+		checkAccess(unexpected, "DeleteObjectTagging private", false,
+				() -> altClient.deleteObjectTagging(new DeleteObjectTaggingRequest(bucketName, "private")));
+		checkAccess(unexpected, "DeleteObjectTagging public", true,
+				() -> altClient.deleteObjectTagging(new DeleteObjectTaggingRequest(bucketName, "public")));
+		assertEquals(List.of(), unexpected);
+		assertEquals(0,
+				client.getObjectTagging(new GetObjectTaggingRequest(bucketName, "public")).getTagSet().size());
+
+		// DeleteObject 에는 기존 태그 조건을 쓸 수 없다
+		assertMalformedPolicy(client, bucketName,
+				policyDocumentOf(with(statementOf("Allow", "s3:DeleteObject", arnOf(bucketName + "/*")),
+						MainData.POLICY_CONDITION,
+						conditionOf("StringEquals", "s3:ExistingObjectTag/security", "public"))));
 	}
 	// endregion
 }

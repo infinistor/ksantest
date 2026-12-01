@@ -10,6 +10,8 @@
 */
 package org.example.s3tests;
 
+import java.net.MalformedURLException;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.api.Tag;
@@ -860,5 +862,105 @@ class Policy {
 	void testBucketPolicyConditionKeyAction() {
 		test.testBucketPolicyConditionKeyAction();
 		testV2.testBucketPolicyConditionKeyAction();
+	}
+
+	/**
+	 * aws:Referer 조건이 Referer 헤더로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyReferer() {
+		test.testBucketPolicyReferer();
+		testV2.testBucketPolicyReferer();
+	}
+
+	/**
+	 * aws:UserAgent 조건이 User-Agent 헤더로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyUserAgent() {
+		test.testBucketPolicyUserAgent();
+		testV2.testBucketPolicyUserAgent();
+	}
+
+	/**
+	 * s3:authType 이 presigned·헤더 서명·POST 를 구분하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyAuthType() throws MalformedURLException {
+		test.testBucketPolicyAuthType();
+		testV2.testBucketPolicyAuthType();
+	}
+
+	/**
+	 * s3:signatureversion 조건으로 SigV4 요청을 구분하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicySignatureVersion() throws MalformedURLException {
+		test.testBucketPolicySignatureVersion();
+		testV2.testBucketPolicySignatureVersion();
+	}
+
+	/**
+	 * s3:signatureAge 조건으로 오래전에 서명한 presigned URL 을 거부하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicySignatureAge() throws MalformedURLException {
+		test.testBucketPolicySignatureAge();
+		testV2.testBucketPolicySignatureAge();
+	}
+
+	/**
+	 * s3:x-amz-content-sha256 조건으로 UNSIGNED-PAYLOAD 업로드를 거부하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyContentSha256() throws MalformedURLException {
+		test.testBucketPolicyContentSha256();
+		testV2.testBucketPolicyContentSha256();
+	}
+
+	/**
+	 * s3:TlsVersion 조건이 https 와 http 요청에 맞게 판정되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyTlsVersion() {
+		test.testBucketPolicyTlsVersion();
+		testV2.testBucketPolicyTlsVersion();
+	}
+
+	/**
+	 * s3:RequestObjectTag 조건이 업로드·태그 설정의 태그 값으로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyRequestObjectTag() {
+		test.testBucketPolicyRequestObjectTag();
+		testV2.testBucketPolicyRequestObjectTag();
+	}
+
+	/**
+	 * s3:x-amz-storage-class 조건으로 스토리지 클래스를 제한하는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyStorageClass() {
+		test.testBucketPolicyStorageClass();
+		testV2.testBucketPolicyStorageClass();
+	}
+
+	/**
+	 * s3:ExistingObjectTag 조건이 ACL·태그 조회와 태그 삭제에도 적용되는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyExistingTagOtherActions() {
+		test.testBucketPolicyExistingTagOtherActions();
+		testV2.testBucketPolicyExistingTagOtherActions();
 	}
 }

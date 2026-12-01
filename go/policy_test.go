@@ -2,21 +2,27 @@ package s3tests
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"ksantest/go-s3tests/internal/testconfig"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
@@ -2485,4 +2491,389 @@ func TestBucketPolicyConditionKeyAction(t *testing.T) {
 		effectStatement(s, "Allow", []string{"s3:GetObject", "s3:PutObject"}, objectResource, map[string]any{"Condition": policyConditionOf("IpAddress", "aws:SourceIp", "0.0.0.0/0")}),
 		effectStatement(s, "Allow", "s3:PutObject", objectResource, map[string]any{"Condition": policyConditionOf("StringEquals", "s3:x-amz-server-side-encryption", "AES256")}),
 	)
+}
+
+// 요청 조건 키 (AWS 실측 기준)
+
+// allowed 면 status 가 successCode 여야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다
+func checkResult(unexpected *[]string, label string, allowed bool, successCode, status int, body []byte) {
+	text := string(body)
+	ok := status == successCode
+	if !allowed {
+		ok = status == 403 && strings.Contains(text, "<Code>AccessDenied</Code>")
+	}
+	if ok {
+		return
+	}
+	code := ""
+	if start := strings.Index(text, "<Code>"); start >= 0 {
+		if end := strings.Index(text[start:], "</Code>"); end >= 0 {
+			code = text[start+len("<Code>") : start+end]
+		}
+	}
+	*unexpected = append(*unexpected, strings.TrimSpace(fmt.Sprintf("%s => %d %s", label, status, code)))
+}
+
+func policyRegion(s *suite) string {
+	if s.cfg.Region == "" {
+		return "us-east-1"
+	}
+	return s.cfg.Region
+}
+
+func policyObjectURL(s *suite, bucket, key string) string {
+	return strings.TrimRight(postBucketURL(s, bucket), "/") + "/" + key
+}
+
+// 요청을 보내고 상태 코드와 본문을 돌려준다
+func sendPolicyRequest(t *testing.T, request *http.Request) (int, []byte) {
+	t.Helper()
+	response, err := insecureHTTPClient().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response.StatusCode, body
+}
+
+// user 가 signedAt 시각에 서명한 presigned URL 로 GetObject 를 보낸다(유효 시간 1시간)
+func presignedGet(t *testing.T, s *suite, user testconfig.User, bucket, key string, signedAt time.Time) (int, []byte) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, policyObjectURL(s, bucket, key)+"?X-Amz-Expires=3600", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credential := aws.Credentials{AccessKeyID: user.AccessKey, SecretAccessKey: user.SecretKey}
+	signed, _, err := v4.NewSigner().PresignHTTP(context.Background(), credential, request, "UNSIGNED-PAYLOAD", "s3", policyRegion(s), signedAt.UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	presigned, err := http.NewRequest(http.MethodGet, signed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sendPolicyRequest(t, presigned)
+}
+
+// user 의 SigV4 POST 폼으로 key 를 올린다
+func postAs(t *testing.T, s *suite, user testconfig.User, bucket, key string) postResult {
+	t.Helper()
+	now := time.Now().UTC()
+	amzDate, date := now.Format("20060102T150405Z"), now.Format("20060102")
+	region := policyRegion(s)
+	credential := user.AccessKey + "/" + date + "/" + region + "/s3/aws4_request"
+	conditions := []any{
+		map[string]string{"bucket": bucket},
+		[]string{"starts-with", "$key", ""},
+		map[string]string{"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+		map[string]string{"x-amz-credential": credential},
+		map[string]string{"x-amz-date": amzDate},
+	}
+	policy := encodePostPolicy(map[string]any{"expiration": now.Add(100 * time.Minute).Format(time.RFC3339), "conditions": conditions})
+	signingKey := hmacSHA256(hmacSHA256(hmacSHA256(hmacSHA256([]byte("AWS4"+user.SecretKey), date), region), "s3"), "aws4_request")
+	fields := postFields{
+		{"key", key},
+		{"policy", policy},
+		{"x-amz-algorithm", "AWS4-HMAC-SHA256"},
+		{"x-amz-credential", credential},
+		{"x-amz-date", amzDate},
+		{"x-amz-signature", hex.EncodeToString(hmacSHA256(signingKey, policy))},
+	}
+	return sendPostFields(t, postBucketURL(s, bucket), fields, key, "text/plain", []byte("x"))
+}
+
+// 서브 사용자에게 condition 을 붙여 action 을 허용한 새 버킷. key 오브젝트를 하나 넣어 둔다
+func createObjectBucketWith(t *testing.T, s *suite, testID int, key string, action any, condition map[string]any) string {
+	t.Helper()
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, testID)
+	put(t, s, bucket, key, "content", nil)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", action, bucketARN(bucket)+"/*", map[string]any{"Condition": condition}))
+	return bucket
+}
+
+// 요청 하나에만 헤더를 넣는다(서명 뒤에 넣어 SDK 기본값을 덮어쓴다)
+func withRequestHeader(name, value string) func(*s3.Options) {
+	return func(options *s3.Options) {
+		options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("PolicyRequestHeader",
+				func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+					if request, ok := in.Request.(*smithyhttp.Request); ok {
+						request.Header.Set(name, value)
+					}
+					return next.HandleFinalize(ctx, in)
+				}), middleware.After)
+		})
+	}
+}
+
+// GetObject 의 에러만 돌려준다. optFns 는 이 요청에만 쓴다.
+func getObjectWithErr(client *s3.Client, bucket, key string, optFns ...func(*s3.Options)) error {
+	out, err := client.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}, optFns...)
+	if err == nil {
+		out.Body.Close()
+	}
+	return err
+}
+
+// user 로 secure 면 https, 아니면 http 요청을 보내는 클라이언트
+func policyUserClient(s *suite, user testconfig.User, secure bool) *s3.Client {
+	cfg := s.cfg
+	cfg.Secure = secure
+	options := s3.Options{
+		Region:       cfg.Region,
+		Credentials:  aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(user.AccessKey, user.SecretKey, "")),
+		UsePathStyle: cfg.Endpoint() != "",
+	}
+	if endpoint := cfg.Endpoint(); endpoint != "" {
+		options.BaseEndpoint = aws.String(endpoint)
+		options.HTTPClient = insecureHTTPClient()
+	} else {
+		options.EndpointOptions.DisableHTTPS = !secure
+	}
+	return s3.New(options)
+}
+
+// aws:Referer 조건
+func TestBucketPolicyReferer(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyReferer"
+	bucket := createObjectBucketWith(t, s, 82, key, "s3:GetObject", policyConditionOf("StringLike", "aws:Referer", "https://www.example.com/*"))
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	for _, referer := range []string{"https://www.example.com/", "https://www.example.com/page.html", "https://example.com/", "http://www.example.com/"} {
+		checkAccess(&unexpected, "Referer="+referer, strings.HasPrefix(referer, "https://www.example.com/"),
+			getObjectWithErr(alt, bucket, key, withRequestHeader("Referer", referer)))
+	}
+	checkAccess(&unexpected, "Referer 없음", false, getObjectWithErr(alt, bucket, key))
+	assertNoUnexpected(t, unexpected)
+}
+
+// aws:UserAgent 조건
+func TestBucketPolicyUserAgent(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyUserAgent"
+	bucket := createObjectBucketWith(t, s, 83, key, "s3:GetObject", policyConditionOf("StringLike", "aws:UserAgent", "*policy-test-agent*"))
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "UserAgent=policy-test-agent/1.0", true, getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "policy-test-agent/1.0")))
+	checkAccess(&unexpected, "UserAgent=other-agent/1.0", false, getObjectWithErr(alt, bucket, key, withRequestHeader("User-Agent", "other-agent/1.0")))
+	checkAccess(&unexpected, "UserAgent 기본값", false, getObjectWithErr(alt, bucket, key))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:authType 조건. presigned URL 은 REST-QUERY-STRING, SDK 요청은 REST-HEADER, 브라우저 업로드는 POST 다
+func TestBucketPolicyAuthType(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyAuthType"
+	var unexpected []string
+	now := time.Now()
+
+	query := createObjectBucketWith(t, s, 84, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:authType", "REST-QUERY-STRING"))
+	status, body := presignedGet(t, s, s.cfg.Alt, query, key, now)
+	checkResult(&unexpected, "REST-QUERY-STRING presigned", true, 200, status, body)
+	checkAccess(&unexpected, "REST-QUERY-STRING header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), query, key))
+
+	header := createObjectBucketWith(t, s, 84, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:authType", "REST-HEADER"))
+	status, body = presignedGet(t, s, s.cfg.Alt, header, key, now)
+	checkResult(&unexpected, "REST-HEADER presigned", false, 200, status, body)
+	checkAccess(&unexpected, "REST-HEADER header", true, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), header, key))
+
+	// 브라우저 POST 업로드는 POST 다
+	post := createObjectBucketWith(t, s, 84, key, "s3:PutObject", policyConditionOf("StringEquals", "s3:authType", "POST"))
+	result := postAs(t, s, s.cfg.Alt, post, "post")
+	checkResult(&unexpected, "POST post", true, 204, result.status, result.body)
+	checkAccess(&unexpected, "POST header", false, putObjectErr(s3Client(s.cfg, s.cfg.Alt), post, "header", "x", nil))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:signatureversion 조건
+func TestBucketPolicySignatureVersion(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicySignatureVersion"
+	var unexpected []string
+
+	v4Bucket := createObjectBucketWith(t, s, 85, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:signatureversion", "AWS4-HMAC-SHA256"))
+	checkAccess(&unexpected, "AWS4-HMAC-SHA256 header", true, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), v4Bucket, key))
+	status, body := presignedGet(t, s, s.cfg.Alt, v4Bucket, key, time.Now())
+	checkResult(&unexpected, "AWS4-HMAC-SHA256 presigned", true, 200, status, body)
+
+	// SigV2 만 허용하면 SigV4 요청은 거부된다
+	v2Bucket := createObjectBucketWith(t, s, 85, key, "s3:GetObject", policyConditionOf("StringEquals", "s3:signatureversion", "AWS"))
+	checkAccess(&unexpected, "AWS header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), v2Bucket, key))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:signatureAge 조건
+func TestBucketPolicySignatureAge(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicySignatureAge"
+	var unexpected []string
+	// 서명한 지 10분(밀리초)이 안 된 요청만 허용한다
+	bucket := createObjectBucketWith(t, s, 86, key, "s3:GetObject", policyConditionOf("NumericLessThan", "s3:signatureAge", "600000"))
+	now := time.Now()
+	status, body := presignedGet(t, s, s.cfg.Alt, bucket, key, now)
+	checkResult(&unexpected, "presigned 방금", true, 200, status, body)
+	// 유효 시간(1시간) 안이지만 서명한 지 20분이 지났다
+	status, body = presignedGet(t, s, s.cfg.Alt, bucket, key, now.Add(-20*time.Minute))
+	checkResult(&unexpected, "presigned 20분 전", false, 200, status, body)
+	// 헤더 서명 요청에는 s3:signatureAge 키가 없어 조건이 맞지 않는다
+	checkAccess(&unexpected, "header", false, getObjectWithErr(s3Client(s.cfg, s.cfg.Alt), bucket, key))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:x-amz-content-sha256 조건으로 본문 해시를 서명하지 않은 업로드를 거부한다
+func TestBucketPolicyContentSha256(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	key := "TestBucketPolicyContentSha256"
+	bucket := s.bucket(t, 87)
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Deny", "s3:PutObject", bucketARN(bucket)+"/*",
+		map[string]any{"Principal": "*", "Condition": policyConditionOf("StringEquals", "s3:x-amz-content-sha256", "UNSIGNED-PAYLOAD")}))
+
+	var unexpected []string
+	content := "content"
+	credential := aws.Credentials{AccessKeyID: s.cfg.Main.AccessKey, SecretAccessKey: s.cfg.Main.SecretKey}
+	for _, bodyHash := range []string{"UNSIGNED-PAYLOAD", hex.EncodeToString(sha256Sum([]byte(content)))} {
+		request, err := http.NewRequest(http.MethodPut, policyObjectURL(s, bucket, key), strings.NewReader(content))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("X-Amz-Content-Sha256", bodyHash)
+		if err := v4.NewSigner().SignHTTP(context.Background(), credential, request, bodyHash, "s3", policyRegion(s), time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		status, body := sendPolicyRequest(t, request)
+		checkResult(&unexpected, "x-amz-content-sha256="+bodyHash, bodyHash != "UNSIGNED-PAYLOAD", 200, status, body)
+	}
+	assertNoUnexpected(t, unexpected)
+	assertObjectBody(t, s, bucket, key, content)
+}
+
+// s3:TlsVersion 조건. http 요청은 TLS 1.2 미만으로 본다
+func TestBucketPolicyTlsVersion(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyTlsVersion"
+	var unexpected []string
+	altHTTPS := policyUserClient(s, s.cfg.Alt, true)
+	altHTTP := policyUserClient(s, s.cfg.Alt, false)
+
+	// TLS 1.2 이상만 허용하면 http 요청은 맞지 않는다
+	allow := createObjectBucketWith(t, s, 88, key, "s3:GetObject", policyConditionOf("NumericGreaterThanEquals", "s3:TlsVersion", "1.2"))
+	checkAccess(&unexpected, "Allow >= 1.2 https", true, getObjectWithErr(altHTTPS, allow, key))
+	checkAccess(&unexpected, "Allow >= 1.2 http", false, getObjectWithErr(altHTTP, allow, key))
+
+	// TLS 1.2 미만을 거부하면 https(1.2 이상)는 되고, http 는 1.2 미만으로 보아 막힌다
+	deny := s.bucket(t, 88)
+	put(t, s, deny, key, "content", nil)
+	putPolicyStatements(t, s, deny, effectStatement(s, "Deny", "s3:GetObject", bucketARN(deny)+"/*",
+		map[string]any{"Principal": "*", "Condition": policyConditionOf("NumericLessThan", "s3:TlsVersion", "1.2")}))
+	checkAccess(&unexpected, "Deny < 1.2 https", true, getObjectWithErr(policyHTTPSClient(s), deny, key))
+	checkAccess(&unexpected, "Deny < 1.2 http", false, getObjectWithErr(policyUserClient(s, s.cfg.Main, false), deny, key))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:RequestObjectTag/<key> 조건은 PutObject 와 PutObjectTagging 의 요청 태그를 본다
+func TestBucketPolicyRequestObjectTag(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := createObjectBucketWith(t, s, 89, "existing", []string{"s3:PutObject", "s3:PutObjectTagging"},
+		policyConditionOf("StringEquals", "s3:RequestObjectTag/project", "a"))
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	for _, tagging := range []string{"project=a", "project=a&team=x", "project=b", "team=a"} {
+		checkAccess(&unexpected, "PutObject "+tagging, strings.HasPrefix(tagging, "project=a"),
+			putObjectErr(alt, bucket, tagging, "x", func(input *s3.PutObjectInput) { input.Tagging = aws.String(tagging) }))
+	}
+	checkAccess(&unexpected, "PutObject 태그 없음", false, putObjectErr(alt, bucket, "no-tag", "x", nil))
+	putTagging := func(value string) error {
+		_, err := alt.PutObjectTagging(context.Background(), &s3.PutObjectTaggingInput{
+			Bucket: aws.String(bucket), Key: aws.String("existing"),
+			Tagging: &types.Tagging{TagSet: []types.Tag{{Key: aws.String("project"), Value: aws.String(value)}}},
+		})
+		return err
+	}
+	checkAccess(&unexpected, "PutObjectTagging project=a", true, putTagging("a"))
+	checkAccess(&unexpected, "PutObjectTagging project=b", false, putTagging("b"))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:x-amz-storage-class 조건
+func TestBucketPolicyStorageClass(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := createObjectBucketWith(t, s, 90, "existing", "s3:PutObject", policyConditionOf("StringEquals", "s3:x-amz-storage-class", "STANDARD"))
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	withStorageClass := func(class types.StorageClass) func(*s3.PutObjectInput) {
+		return func(input *s3.PutObjectInput) { input.StorageClass = class }
+	}
+	checkAccess(&unexpected, "STANDARD", true, putObjectErr(alt, bucket, "standard", "x", withStorageClass(types.StorageClassStandard)))
+	checkAccess(&unexpected, "STANDARD_IA", false, putObjectErr(alt, bucket, "ia", "x", withStorageClass(types.StorageClassStandardIa)))
+	checkAccess(&unexpected, "헤더 없음", false, putObjectErr(alt, bucket, "none", "x", nil))
+	assertNoUnexpected(t, unexpected)
+}
+
+// s3:ExistingObjectTag/<key> 조건은 GetObjectAcl, GetObjectTagging, DeleteObjectTagging 에도 쓸 수 있다
+func TestBucketPolicyExistingTagOtherActions(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 91)
+	for _, key := range []string{"public", "private"} {
+		if err := putObjectErr(s.client, bucket, key, "x", func(input *s3.PutObjectInput) { input.Tagging = aws.String("security=" + key) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	condition := policyConditionOf("StringEquals", "s3:ExistingObjectTag/security", "public")
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", []string{"s3:GetObjectAcl", "s3:GetObjectTagging", "s3:DeleteObjectTagging"},
+		bucketARN(bucket)+"/*", map[string]any{"Condition": condition}))
+
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	for _, key := range []string{"public", "private"} {
+		allowed := key == "public"
+		_, err := alt.GetObjectAcl(ctx, &s3.GetObjectAclInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		checkAccess(&unexpected, "GetObjectAcl "+key, allowed, err)
+		_, err = alt.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		checkAccess(&unexpected, "GetObjectTagging "+key, allowed, err)
+	}
+	_, err := alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("private")})
+	checkAccess(&unexpected, "DeleteObjectTagging private", false, err)
+	_, err = alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("public")})
+	checkAccess(&unexpected, "DeleteObjectTagging public", true, err)
+	assertNoUnexpected(t, unexpected)
+	assertEmptyObjectTagging(t, s.client, bucket, "public")
+
+	// DeleteObject 에는 기존 태그 조건을 쓸 수 없다
+	assertMalformedPolicy(t, s, bucket, policyDocumentVersion("2012-10-17",
+		effectStatement(s, "Allow", "s3:DeleteObject", bucketARN(bucket)+"/*", map[string]any{"Condition": condition})))
 }

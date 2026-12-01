@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.exceptions import ClientError
 
+from s3tests.auth import aws4_signer_base as aws4
+from s3tests.auth.aws4_signer_auth_header import AWS4SignerForAuthorizationHeader
 from s3tests.data import main_data as md
+from s3tests.data.form_file import FormFile
 from s3tests.test_base import S3TestBase
-from s3tests.utils import utils
+from s3tests.utils import net_utils, utils
 
 
 class TestPolicy(S3TestBase):
@@ -2219,6 +2225,473 @@ class TestPolicy(S3TestBase):
                 "s3:PutObject",
                 object_resource,
                 condition={"StringEquals": {"s3:x-amz-server-side-encryption": "AES256"}},
+            ),
+        )
+
+    # endregion
+
+    # region 요청 조건 키 (AWS 실측 기준)
+
+    @staticmethod
+    def _check_result(unexpected: list, label: str, allowed: bool, success_code: int, result) -> None:
+        """allowed 면 success_code 여야 하고, 아니면 403 AccessDenied 여야 한다. 다르면 unexpected 에 남긴다"""
+        if allowed:
+            ok = result.status_code == success_code
+        else:
+            ok = result.status_code == 403 and f"<Code>{md.ACCESS_DENIED}</Code>" in result.message
+        if not ok:
+            unexpected.append(f"{label} => {result.status_code} {result.get_error_code()}")
+
+    def _signing_region(self) -> str:
+        return self.config.region_name or "us-east-1"
+
+    def _presigned_get(self, user, bucket_name: str, key: str, signed_at: datetime):
+        """user 가 signed_at 시각에 서명한 presigned URL 로 GetObject 를 보낸다(유효 시간 1시간)"""
+        endpoint = self.create_url(bucket_name, key)
+        region = self._signing_region()
+        date_time_stamp = signed_at.strftime(aws4.ISO8601_BASIC_FORMAT)
+        date_stamp = signed_at.strftime(aws4.DATE_STRING_FORMAT)
+        scope = f"{date_stamp}/{region}/s3/{aws4.TERMINATOR}"
+        headers = {"Host": aws4.format_host_header(endpoint)}
+        signed_headers = aws4.canonicalize_header_names(headers)
+        parameters = {
+            "X-Amz-Algorithm": f"{aws4.SCHEME}-{aws4.ALGORITHM}",
+            "X-Amz-Credential": f"{user.access_key}/{scope}",
+            "X-Amz-Date": date_time_stamp,
+            "X-Amz-Expires": "3600",
+            "X-Amz-SignedHeaders": signed_headers,
+        }
+        query = aws4.canonicalized_query_string(parameters)
+        canonical = aws4.canonical_request(
+            endpoint,
+            "GET",
+            query,
+            signed_headers,
+            aws4.canonicalized_header_string(headers),
+            aws4.UNSIGNED_PAYLOAD,
+        )
+        string_to_sign = aws4.string_to_sign(aws4.SCHEME, aws4.ALGORITHM, date_time_stamp, scope, canonical)
+        key_bytes = aws4.signing_key(user.secret_key, date_stamp, region, "s3")
+        signature = hmac.new(key_bytes, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        return net_utils.put_upload(f"{endpoint}?{query}&X-Amz-Signature={signature}", "GET", {}, None)
+
+    def _post_as(self, user, bucket_name: str, key: str):
+        """user 의 SigV4 POST 폼으로 key 를 올린다"""
+        region = self._signing_region()
+        amz_date = aws4.get_amz_date()
+        date_stamp = amz_date[:8]
+        credential = f"{user.access_key}/{date_stamp}/{region}/s3/{aws4.TERMINATOR}"
+        document = {
+            "expiration": self.get_time_to_add_minutes(100),
+            "conditions": [
+                {"bucket": bucket_name},
+                ["starts-with", "$key", ""],
+                {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+                {"x-amz-credential": credential},
+                {"x-amz-date": amz_date},
+            ],
+        }
+        policy = base64.b64encode(json.dumps(document).encode("utf-8")).decode("ascii")
+        payload = {
+            "key": key,
+            "policy": policy,
+            "x-amz-algorithm": "AWS4-HMAC-SHA256",
+            "x-amz-credential": credential,
+            "x-amz-date": amz_date,
+            "x-amz-signature": aws4.get_post_policy_signature(user.secret_key, date_stamp, region, policy),
+        }
+        return net_utils.post_upload(self.create_url(bucket_name), payload, FormFile(key, "text/plain", "x"))
+
+    def _create_object_bucket_with(self, client, test_id: int, key: str, action, condition: dict) -> str:
+        """서브 사용자에게 condition 을 붙여 action 을 허용한 새 버킷. key 오브젝트를 하나 넣어 둔다"""
+        bucket_name = self.create_bucket(client, test_id, "BucketOwnerEnforced")
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", action, utils.make_arn_resource(f"{bucket_name}/*"), condition=condition),
+        )
+        return bucket_name
+
+    def _alt_client_with_header(self, name: str, value: str):
+        """서명 직전(before-sign)에 헤더를 넣는 서브 사용자 클라이언트"""
+        client = self.get_alt_client()
+
+        def _inject(request, **kwargs):
+            request.headers[name] = value
+
+        client.meta.events.register("before-sign.s3.*", _inject)
+        return client
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_referer(self):
+        key = "test_bucket_policy_referer"
+        client = self.get_client()
+        bucket_name = self._create_object_bucket_with(
+            client, 82, key, "s3:GetObject", {"StringLike": {"aws:Referer": "https://www.example.com/*"}}
+        )
+        unexpected = []
+        for referer in [
+            "https://www.example.com/",
+            "https://www.example.com/page.html",
+            "https://example.com/",
+            "http://www.example.com/",
+        ]:
+            alt_client = self._alt_client_with_header("Referer", referer)
+            self._check_access(
+                unexpected,
+                f"Referer={referer}",
+                referer.startswith("https://www.example.com/"),
+                lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read(),
+            )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "Referer 없음",
+            False,
+            lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read(),
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_user_agent(self):
+        key = "test_bucket_policy_user_agent"
+        client = self.get_client()
+        bucket_name = self._create_object_bucket_with(
+            client, 83, key, "s3:GetObject", {"StringLike": {"aws:UserAgent": "*policy-test-agent*"}}
+        )
+        unexpected = []
+        for agent, allowed in [("policy-test-agent/1.0", True), ("other-agent/1.0", False)]:
+            alt_client = self._alt_client_with_header("User-Agent", agent)
+            self._check_access(
+                unexpected,
+                f"UserAgent={agent}",
+                allowed,
+                lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read(),
+            )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "UserAgent 기본값",
+            False,
+            lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read(),
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_auth_type(self):
+        key = "test_bucket_policy_auth_type"
+        client = self.get_client()
+        unexpected = []
+        now = datetime.now(timezone.utc)
+        alt_user = self.config.alt_user
+
+        # presigned URL 은 REST-QUERY-STRING, SDK 요청은 REST-HEADER 다
+        query = self._create_object_bucket_with(
+            client, 84, key, "s3:GetObject", {"StringEquals": {"s3:authType": "REST-QUERY-STRING"}}
+        )
+        self._check_result(
+            unexpected, "REST-QUERY-STRING presigned", True, 200, self._presigned_get(alt_user, query, key, now)
+        )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "REST-QUERY-STRING header",
+            False,
+            lambda: alt_client.get_object(Bucket=query, Key=key)["Body"].read(),
+        )
+
+        header = self._create_object_bucket_with(
+            client, 84, key, "s3:GetObject", {"StringEquals": {"s3:authType": "REST-HEADER"}}
+        )
+        self._check_result(
+            unexpected, "REST-HEADER presigned", False, 200, self._presigned_get(alt_user, header, key, now)
+        )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "REST-HEADER header",
+            True,
+            lambda: alt_client.get_object(Bucket=header, Key=key)["Body"].read(),
+        )
+
+        # 브라우저 POST 업로드는 POST 다
+        post = self._create_object_bucket_with(client, 84, key, "s3:PutObject", {"StringEquals": {"s3:authType": "POST"}})
+        self._check_result(unexpected, "POST post", True, 204, self._post_as(alt_user, post, "post"))
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "POST header", False, lambda: alt_client.put_object(Bucket=post, Key="header", Body=b"x")
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_signature_version(self):
+        key = "test_bucket_policy_signature_version"
+        client = self.get_client()
+        unexpected = []
+
+        v4 = self._create_object_bucket_with(
+            client, 85, key, "s3:GetObject", {"StringEquals": {"s3:signatureversion": "AWS4-HMAC-SHA256"}}
+        )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "AWS4-HMAC-SHA256 header",
+            True,
+            lambda: alt_client.get_object(Bucket=v4, Key=key)["Body"].read(),
+        )
+        self._check_result(
+            unexpected,
+            "AWS4-HMAC-SHA256 presigned",
+            True,
+            200,
+            self._presigned_get(self.config.alt_user, v4, key, datetime.now(timezone.utc)),
+        )
+
+        # SigV2 만 허용하면 SigV4 요청은 거부된다
+        v2 = self._create_object_bucket_with(
+            client, 85, key, "s3:GetObject", {"StringEquals": {"s3:signatureversion": "AWS"}}
+        )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "AWS header", False, lambda: alt_client.get_object(Bucket=v2, Key=key)["Body"].read()
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_signature_age(self):
+        key = "test_bucket_policy_signature_age"
+        client = self.get_client()
+        unexpected = []
+        # 서명한 지 10분(밀리초)이 안 된 요청만 허용한다
+        bucket_name = self._create_object_bucket_with(
+            client, 86, key, "s3:GetObject", {"NumericLessThan": {"s3:signatureAge": "600000"}}
+        )
+        now = datetime.now(timezone.utc)
+        alt_user = self.config.alt_user
+        self._check_result(
+            unexpected, "presigned 방금", True, 200, self._presigned_get(alt_user, bucket_name, key, now)
+        )
+        # 유효 시간(1시간) 안이지만 서명한 지 20분이 지났다
+        self._check_result(
+            unexpected,
+            "presigned 20분 전",
+            False,
+            200,
+            self._presigned_get(alt_user, bucket_name, key, now - timedelta(minutes=20)),
+        )
+        # 헤더 서명 요청에는 s3:signatureAge 키가 없어 조건이 맞지 않는다
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "header", False, lambda: alt_client.get_object(Bucket=bucket_name, Key=key)["Body"].read()
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_content_sha256(self):
+        key = "test_bucket_policy_content_sha256"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 87)
+        # 본문 해시를 서명하지 않은 업로드를 거부한다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Deny",
+                "s3:PutObject",
+                utils.make_arn_resource(f"{bucket_name}/*"),
+                principal="*",
+                condition={"StringEquals": {"s3:x-amz-content-sha256": aws4.UNSIGNED_PAYLOAD}},
+            ),
+        )
+
+        unexpected = []
+        content = "content"
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        for body_hash in [aws4.UNSIGNED_PAYLOAD, content_hash]:
+            endpoint = self.create_url(bucket_name, key)
+            headers = {"x-amz-content-sha256": body_hash}
+            signer = AWS4SignerForAuthorizationHeader(endpoint, "PUT", "s3", self._signing_region())
+            headers["Authorization"] = signer.compute_signature(
+                headers, None, body_hash, self.config.main_user.access_key, self.config.main_user.secret_key
+            )
+            self._check_result(
+                unexpected,
+                f"x-amz-content-sha256={body_hash}",
+                body_hash != aws4.UNSIGNED_PAYLOAD,
+                200,
+                net_utils.put_upload(endpoint, "PUT", headers, content),
+            )
+        assert unexpected == []
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == content
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_tls_version(self):
+        key = "test_bucket_policy_tls_version"
+        client = self.get_client()
+        unexpected = []
+        alt_https = self.create_client(True, self.config.alt_user, False)
+        alt_http = self.create_client(False, self.config.alt_user, False)
+
+        # TLS 1.2 이상만 허용하면 http 요청은 맞지 않는다
+        allow = self._create_object_bucket_with(
+            client, 88, key, "s3:GetObject", {"NumericGreaterThanEquals": {"s3:TlsVersion": "1.2"}}
+        )
+        self._check_access(
+            unexpected,
+            "Allow >= 1.2 https",
+            True,
+            lambda: alt_https.get_object(Bucket=allow, Key=key)["Body"].read(),
+        )
+        self._check_access(
+            unexpected,
+            "Allow >= 1.2 http",
+            False,
+            lambda: alt_http.get_object(Bucket=allow, Key=key)["Body"].read(),
+        )
+
+        # TLS 1.2 미만을 거부하면 https(1.2 이상)는 되고, http 는 1.2 미만으로 보아 막힌다
+        deny = self.create_bucket(client, 88)
+        client.put_object(Bucket=deny, Key=key, Body=b"content")
+        self._put_policy(
+            client,
+            deny,
+            self._statement(
+                "Deny",
+                "s3:GetObject",
+                utils.make_arn_resource(f"{deny}/*"),
+                principal="*",
+                condition={"NumericLessThan": {"s3:TlsVersion": "1.2"}},
+            ),
+        )
+        https = self.get_client_https(False)
+        http = self.create_client(False, self.config.main_user, False)
+        self._check_access(
+            unexpected, "Deny < 1.2 https", True, lambda: https.get_object(Bucket=deny, Key=key)["Body"].read()
+        )
+        self._check_access(
+            unexpected, "Deny < 1.2 http", False, lambda: http.get_object(Bucket=deny, Key=key)["Body"].read()
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_request_object_tag(self):
+        client = self.get_client()
+        bucket_name = self._create_object_bucket_with(
+            client,
+            89,
+            "existing",
+            ["s3:PutObject", "s3:PutObjectTagging"],
+            {"StringEquals": {"s3:RequestObjectTag/project": "a"}},
+        )
+        unexpected = []
+        alt_client = self.get_alt_client()
+        for tagging in ["project=a", "project=a&team=x", "project=b", "team=a"]:
+            self._check_access(
+                unexpected,
+                f"PutObject {tagging}",
+                tagging.startswith("project=a"),
+                lambda: alt_client.put_object(Bucket=bucket_name, Key=tagging, Body=b"x", Tagging=tagging),
+            )
+        self._check_access(
+            unexpected,
+            "PutObject 태그 없음",
+            False,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="no-tag", Body=b"x"),
+        )
+        for value, allowed in [("a", True), ("b", False)]:
+            self._check_access(
+                unexpected,
+                f"PutObjectTagging project={value}",
+                allowed,
+                lambda: alt_client.put_object_tagging(
+                    Bucket=bucket_name, Key="existing", Tagging={"TagSet": [{"Key": "project", "Value": value}]}
+                ),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_storage_class(self):
+        client = self.get_client()
+        bucket_name = self._create_object_bucket_with(
+            client, 90, "existing", "s3:PutObject", {"StringEquals": {"s3:x-amz-storage-class": "STANDARD"}}
+        )
+        unexpected = []
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "STANDARD",
+            True,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="standard", Body=b"x", StorageClass="STANDARD"),
+        )
+        self._check_access(
+            unexpected,
+            "STANDARD_IA",
+            False,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="ia", Body=b"x", StorageClass="STANDARD_IA"),
+        )
+        self._check_access(
+            unexpected, "헤더 없음", False, lambda: alt_client.put_object(Bucket=bucket_name, Key="none", Body=b"x")
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_existing_tag_other_actions(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 91, "BucketOwnerEnforced")
+        for key in ["public", "private"]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"x", Tagging=f"security={key}")
+        condition = {"StringEquals": {"s3:ExistingObjectTag/security": "public"}}
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement(
+                "Allow",
+                ["s3:GetObjectAcl", "s3:GetObjectTagging", "s3:DeleteObjectTagging"],
+                utils.make_arn_resource(f"{bucket_name}/*"),
+                condition=condition,
+            ),
+        )
+
+        unexpected = []
+        alt_client = self.get_alt_client()
+        for key in ["public", "private"]:
+            allowed = key == "public"
+            self._check_access(
+                unexpected,
+                f"GetObjectAcl {key}",
+                allowed,
+                lambda: alt_client.get_object_acl(Bucket=bucket_name, Key=key),
+            )
+            self._check_access(
+                unexpected,
+                f"GetObjectTagging {key}",
+                allowed,
+                lambda: alt_client.get_object_tagging(Bucket=bucket_name, Key=key),
+            )
+        self._check_access(
+            unexpected,
+            "DeleteObjectTagging private",
+            False,
+            lambda: alt_client.delete_object_tagging(Bucket=bucket_name, Key="private"),
+        )
+        self._check_access(
+            unexpected,
+            "DeleteObjectTagging public",
+            True,
+            lambda: alt_client.delete_object_tagging(Bucket=bucket_name, Key="public"),
+        )
+        assert unexpected == []
+        assert len(client.get_object_tagging(Bucket=bucket_name, Key="public")["TagSet"]) == 0
+
+        # DeleteObject 에는 기존 태그 조건을 쓸 수 없다
+        self._assert_malformed_policy(
+            client,
+            bucket_name,
+            self._policy_document(
+                self._statement(
+                    "Allow", "s3:DeleteObject", utils.make_arn_resource(f"{bucket_name}/*"), condition=condition
+                )
             ),
         )
 
