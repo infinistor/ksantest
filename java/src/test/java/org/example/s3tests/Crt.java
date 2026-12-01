@@ -254,4 +254,193 @@ class Crt {
 	void testCrtGetObjectNotFound() {
 		testV2.testCrtGetObjectNotFound();
 	}
+
+	/**
+	 * 단일·자동 멀티파트 업로드의 If-None-Match:* 가 이미 있는 키를 막는지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testCrtPutObjectIfNoneMatch() {
+		testV2.testCrtPutObjectIfNoneMatch();
+	}
+
+	/**
+	 * 단일 업로드의 If-Match 판정과, 자동 멀티파트 If-Match 가 501 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testCrtPutObjectIfMatch() {
+		testV2.testCrtPutObjectIfMatch();
+	}
+
+	/**
+	 * 단일 PutObject 오브젝트를 ChecksumMode 로 받을 때 CRT 검증이 통과하는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testCrtGetObjectChecksumSingle() {
+		testV2.testCrtGetObjectChecksumSingle();
+	}
+
+	/**
+	 * 자동 멀티파트 오브젝트(COMPOSITE·FULL_OBJECT)를 ChecksumMode 로 받을 수 있는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testCrtGetObjectChecksumMultipart() {
+		testV2.testCrtGetObjectChecksumMultipart();
+	}
+
+	/**
+	 * 기준값 이하 CopyObject 가 한 번에 복사되는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectSmall() {
+		testV2.testCrtCopyObjectSmall();
+	}
+
+	/**
+	 * 기준값을 넘는 CopyObject 가 UploadPartCopy 로 나뉘고 원본 속성이 옮겨지는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectMultipart() {
+		testV2.testCrtCopyObjectMultipart();
+	}
+
+	/**
+	 * 멀티파트 복사에서 metadata-directive REPLACE 가 적용되는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectReplaceMetadata() {
+		testV2.testCrtCopyObjectReplaceMetadata();
+	}
+
+	/**
+	 * 멀티파트 복사는 원본 태그를 옮기지 않고, tagging-directive REPLACE 는 적용되는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectTagging() {
+		testV2.testCrtCopyObjectTagging();
+	}
+
+	/**
+	 * SSE-C 원본을 SSE-C 대상으로 멀티파트 복사할 수 있는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectSseC() {
+		testV2.testCrtCopyObjectSseC();
+	}
+
+	/**
+	 * 버전을 지정한 멀티파트 복사가 그 버전 내용을 옮기는지 확인
+	 */
+	@Test
+	@Tag("Copy")
+	void testCrtCopyObjectVersion() {
+		testV2.testCrtCopyObjectVersion();
+	}
+
+	/**
+	 * 없는 원본을 복사하면 404 인지 확인
+	 */
+	@Test
+	@Tag("ERROR")
+	void testCrtCopyObjectNoSuchKey() {
+		testV2.testCrtCopyObjectNoSuchKey();
+	}
+
+	/**
+	 * 파일 경로로 단일·자동 멀티파트 업로드가 되는지 확인
+	 */
+	@Test
+	@Tag("File")
+	void testCrtPutObjectFromFile() throws java.io.IOException {
+		testV2.testCrtPutObjectFromFile();
+	}
+
+	/**
+	 * 파일 경로로 0 바이트·단일·병렬 다운로드가 되는지 확인
+	 */
+	@Test
+	@Tag("File")
+	void testCrtGetObjectToFile() throws java.io.IOException {
+		testV2.testCrtGetObjectToFile();
+	}
+
+	/**
+	 * 익명 CRT 클라이언트로 공개 오브젝트는 받고 비공개·업로드는 403 인지 확인
+	 */
+	@Test
+	@Tag("Auth")
+	void testCrtAnonymous() {
+		testV2.testCrtAnonymous();
+	}
+
+	/**
+	 * 틀린 비밀 키는 SignatureDoesNotMatch, 없는 접근 키는 InvalidAccessKeyId 인지 확인
+	 */
+	@Test
+	@Tag("Auth")
+	void testCrtBadAuth() {
+		testV2.testCrtBadAuth();
+	}
+
+	/**
+	 * 다른 사용자 CRT 클라이언트의 조회·업로드 권한 판정 확인
+	 */
+	@Test
+	@Tag("Auth")
+	void testCrtAltUser() {
+		testV2.testCrtAltUser();
+	}
+
+	/**
+	 * 체크섬이 필수인 API(태그·수명주기·DeleteObjects)가 CRT 로 되는지 확인
+	 */
+	@Test
+	@Tag("Auth")
+	void testCrtChecksumRequiredApis() {
+		testV2.testCrtChecksumRequiredApis();
+	}
+
+	/**
+	 * 미리 계산한 전체 체크섬을 준 자동 멀티파트가 FULL_OBJECT 로 저장되고 틀리면 실패하는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testCrtMultipartFullObjectChecksum() {
+		testV2.testCrtMultipartFullObjectChecksum();
+	}
+
+	/**
+	 * 버전 관리 버킷에서 CRT 업로드 응답의 버전 ID 가 맞는지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testCrtMultipartVersioning() {
+		testV2.testCrtMultipartVersioning();
+	}
+
+	/**
+	 * SSE-C 오브젝트의 여러 파트에 걸친 Range 를 CRT 로 받을 수 있는지 확인
+	 */
+	@Test
+	@Tag("ParallelGet")
+	void testCrtGetObjectSseCRange() {
+		testV2.testCrtGetObjectSseCRange();
+	}
+
+	/**
+	 * x-amz-sdk-checksum-algorithm 없이 x-amz-trailer 만 온 업로드도 체크섬을 저장하는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testCrtPutObjectTrailerOnly() {
+		testV2.testCrtPutObjectTrailerOnly();
+	}
 }

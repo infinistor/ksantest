@@ -13,9 +13,12 @@ package org.example.testV2;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -25,11 +28,13 @@ import java.util.function.Consumer;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
+import org.example.Data.UserData;
 import org.example.Utility.CheckSum;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
@@ -38,11 +43,14 @@ import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
+import software.amazon.awssdk.services.s3.model.ExpirationStatus;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ObjectLockMode;
@@ -51,6 +59,7 @@ import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
+import software.amazon.awssdk.services.s3.model.TaggingDirective;
 import software.amazon.awssdk.services.s3.model.Type;
 
 /**
@@ -59,6 +68,7 @@ import software.amazon.awssdk.services.s3.model.Type;
  * - 자동 멀티파트 업로드에 요청 헤더(메타데이터·태그·ACL·암호화·Object Lock)가 전달되는지
  * - 트레일러 체크섬 업로드
  * - GetObject 병렬 Range 다운로드
+ * - 조건부 쓰기, 응답 체크섬 검증, 멀티파트 복사, 파일 경로 업·다운로드, 서명 호환
  * 준비와 검증은 기존 동기 클라이언트로 하고, 검증 대상 호출만 CRT 클라이언트로 한다.
  */
 public class Crt extends TestBase {
@@ -657,6 +667,526 @@ public class Crt extends TestBase {
 			var missingBucket = getNewBucketNameOnly(24);
 			assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_BUCKET,
 					() -> crtGet(crt, g -> g.bucket(missingBucket).key("missing")));
+		}
+	}
+
+	// endregion
+
+	// region 자동 멀티파트 조건부 쓰기
+
+	@Test
+	@Tag("Conditional")
+	public void testCrtPutObjectIfNoneMatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 25);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			for (var size : List.of(100, PART_SIZE + 1)) {
+				var key = "if-none-match-" + size;
+				var data = randomBytes(size);
+
+				// 키가 없으면 If-None-Match:* 업로드가 된다
+				crtPut(crt, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"), data);
+
+				// 이미 있으면 412 PreconditionFailed. 자동 멀티파트는 CompleteMultipartUpload 에서 실패하므로
+				// AWS 는 200 + 본문 에러로 줄 수 있다
+				var e = assertThrows(AwsServiceException.class,
+						() -> crtPut(crt, p -> p.bucket(bucketName).key(key).ifNoneMatch("*"), randomBytes(size)));
+				assertTrue(e.statusCode() == HttpStatus.SC_PRECONDITION_FAILED || e.statusCode() == HttpStatus.SC_OK,
+						key + " " + e.statusCode());
+				assertEquals(MainData.PRECONDITION_FAILED, e.awsErrorDetails().errorCode(), key);
+				checkContent(client, crt, bucketName, key, data);
+			}
+		}
+	}
+
+	@Test
+	@Tag("Conditional")
+	public void testCrtPutObjectIfMatch() {
+		var client = getClient();
+		var bucketName = createBucket(client, 26);
+		var eTag = client.putObject(p -> p.bucket(bucketName).key("single"), RequestBody.fromString("old")).eTag();
+		client.putObject(p -> p.bucket(bucketName).key("multipart"), RequestBody.fromString("old"));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 단일 PUT: 틀린 ETag 면 412 이고 내용은 그대로, 맞는 ETag 면 덮어쓴다
+			var data = randomBytes(100);
+			assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+					() -> crtPut(crt, p -> p.bucket(bucketName).key("single").ifMatch("\"bad\""), data));
+			assertArrayEquals("old".getBytes(StandardCharsets.US_ASCII), crtGet(crt, bucketName, "single"));
+			crtPut(crt, p -> p.bucket(bucketName).key("single").ifMatch(eTag), data);
+			checkContent(client, crt, bucketName, "single", data);
+
+			// 자동 멀티파트: CRT 가 If-Match 를 CreateMultipartUpload 에 붙여서 AWS 는 501 NotImplemented
+			assertS3Error(HttpStatus.SC_NOT_IMPLEMENTED, MainData.NOT_IMPLEMENTED,
+					() -> crtPut(crt, p -> p.bucket(bucketName).key("multipart").ifMatch("\"bad\""),
+							randomBytes(PART_SIZE + 1)));
+			assertArrayEquals("old".getBytes(StandardCharsets.US_ASCII), crtGet(crt, bucketName, "multipart"));
+		}
+	}
+
+	// endregion
+
+	// region 응답 체크섬 검증
+
+	@Test
+	@Tag("Checksum")
+	public void testCrtGetObjectChecksumSingle() {
+		var client = getClient(false, RequestChecksumCalculation.WHEN_SUPPORTED,
+				ResponseChecksumValidation.WHEN_SUPPORTED);
+		var bucketName = createBucket(client, 27);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE, RequestChecksumCalculation.WHEN_SUPPORTED,
+				ResponseChecksumValidation.WHEN_SUPPORTED)) {
+			for (var size : List.of(1000, 2 * PART_SIZE + 1)) {
+				// 단일 PutObject 로 저장한 FULL_OBJECT 체크섬
+				var key = "single-" + size;
+				var data = randomBytes(size);
+				client.putObject(p -> p.bucket(bucketName).key(key).checksumAlgorithm(ChecksumAlgorithm.CRC32),
+						RequestBody.fromBytes(data));
+
+				// ChecksumMode 를 켜고 받아도 내용이 같다 (나눠 받는 크기면 CRT 가 검증을 건너뛸 수 있다)
+				var get = crtGet(crt, g -> g.bucket(bucketName).key(key).checksumMode(ChecksumMode.ENABLED));
+				assertArrayEquals(data, get.asByteArray(), key);
+				if (size < PART_SIZE)
+					assertEquals(checksumOf(ChecksumAlgorithm.CRC32, data), get.response().checksumCRC32(), key);
+			}
+		}
+	}
+
+	@Test
+	@Tag("Checksum")
+	public void testCrtGetObjectChecksumMultipart() {
+		var client = getClient();
+		var bucketName = createBucket(client, 28);
+		var data = randomBytes(2 * PART_SIZE + 1);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE, RequestChecksumCalculation.WHEN_SUPPORTED,
+				ResponseChecksumValidation.WHEN_SUPPORTED)) {
+			for (var algorithm : List.of(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC64_NVME)) {
+				// CRC32 는 COMPOSITE, CRC64NVME 는 FULL_OBJECT 로 저장된다
+				var key = "multipart/" + algorithm;
+				crtPut(crt, p -> p.bucket(bucketName).key(key).checksumAlgorithm(algorithm), data);
+
+				var get = crtGet(crt, g -> g.bucket(bucketName).key(key).checksumMode(ChecksumMode.ENABLED));
+				assertArrayEquals(data, get.asByteArray(), key);
+
+				// 파트 하나만 받으면 파트 체크섬으로 검증된다
+				var part = crtGet(crt,
+						g -> g.bucket(bucketName).key(key).partNumber(1).checksumMode(ChecksumMode.ENABLED));
+				assertArrayEquals(Arrays.copyOfRange(data, 0, PART_SIZE), part.asByteArray(), key);
+			}
+		}
+	}
+
+	// endregion
+
+	// region 멀티파트 복사
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectSmall() {
+		var client = getClient();
+		var bucketName = createBucket(client, 29);
+		var data = randomBytes(PART_SIZE);
+		client.putObject(p -> p.bucket(bucketName).key("source").contentType("text/x-source"),
+				RequestBody.fromBytes(data));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 기준값 이하면 CopyObject 한 번으로 복사한다
+			var response = crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source")
+					.destinationBucket(bucketName).destinationKey("target")));
+			assertEquals(0, etagParts(response.copyObjectResult().eTag()));
+			assertEquals("text/x-source", client.headObject(h -> h.bucket(bucketName).key("target")).contentType());
+			checkContent(client, crt, bucketName, "target", data);
+		}
+	}
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectMultipart() {
+		var client = getClient();
+		var bucketName = createBucket(client, 30);
+		var data = randomBytes(2 * PART_SIZE + 100);
+		var metadata = Map.of("x-test", "source");
+		client.putObject(p -> p.bucket(bucketName).key("source").metadata(metadata).contentType("text/x-source")
+				.cacheControl("max-age=60"), RequestBody.fromBytes(data));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 기준값을 넘으면 HeadObject 뒤 UploadPartCopy 로 나눠 복사하고, 원본 속성을 그대로 옮긴다
+			var response = crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source")
+					.destinationBucket(bucketName).destinationKey("target")));
+			assertEquals(3, etagParts(response.copyObjectResult().eTag()));
+
+			var head = client.headObject(h -> h.bucket(bucketName).key("target"));
+			assertEquals(metadata, head.metadata());
+			assertEquals("text/x-source", head.contentType());
+			assertEquals("max-age=60", head.cacheControl());
+			assertEquals(List.of((long) PART_SIZE, (long) PART_SIZE, 100L),
+					partSizes(client, bucketName, "target", 3));
+			checkContent(client, crt, bucketName, "target", data);
+		}
+	}
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectReplaceMetadata() {
+		var client = getClient();
+		var bucketName = createBucket(client, 31);
+		var data = randomBytes(PART_SIZE + 1);
+		client.putObject(p -> p.bucket(bucketName).key("source").metadata(Map.of("x-test", "source"))
+				.contentType("text/x-source"), RequestBody.fromBytes(data));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// REPLACE 면 요청에 준 속성으로 바뀐다
+			crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source").destinationBucket(bucketName)
+					.destinationKey("target").metadataDirective(MetadataDirective.REPLACE)
+					.metadata(Map.of("x-test", "target")).contentType("text/x-target")));
+
+			var head = client.headObject(h -> h.bucket(bucketName).key("target"));
+			assertEquals(2, etagParts(head.eTag()));
+			assertEquals(Map.of("x-test", "target"), head.metadata());
+			assertEquals("text/x-target", head.contentType());
+			checkContent(client, crt, bucketName, "target", data);
+		}
+	}
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectTagging() {
+		var client = getClient();
+		var bucketName = createBucket(client, 32);
+		client.putObject(p -> p.bucket(bucketName).key("source").tagging("a=1"),
+				RequestBody.fromBytes(randomBytes(PART_SIZE + 1)));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 단일 CopyObject 와 달리 멀티파트 복사는 원본 태그를 옮기지 않는다 (AWS 실측)
+			crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source").destinationBucket(bucketName)
+					.destinationKey("copy")));
+			var tags = client.getObjectTagging(g -> g.bucket(bucketName).key("copy")).tagSet();
+			assertEquals(0, tags.size());
+
+			// REPLACE 면 요청에 준 태그로 바뀐다
+			crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source").destinationBucket(bucketName)
+					.destinationKey("replace").taggingDirective(TaggingDirective.REPLACE).tagging("b=2")));
+			tags = client.getObjectTagging(g -> g.bucket(bucketName).key("replace")).tagSet();
+			assertEquals(1, tags.size());
+			assertEquals("b", tags.get(0).key());
+			assertEquals("2", tags.get(0).value());
+		}
+	}
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectSseC() {
+		var client = getClientHttps(false);
+		var bucketName = createBucket(client, 33);
+		unblockSseC(bucketName);
+		var data = randomBytes(2 * PART_SIZE + 1);
+		client.putObject(p -> p.bucket(bucketName).key("source").sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+				.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5), RequestBody.fromBytes(data));
+
+		try (var crt = getCrtClientHttps(PART_SIZE, PART_SIZE)) {
+			// 원본 키는 HeadObject·UploadPartCopy 마다, 대상 키는 CreateMultipartUpload·UploadPartCopy 마다 붙어야 한다
+			crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source").destinationBucket(bucketName)
+					.destinationKey("target").copySourceSSECustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+					.copySourceSSECustomerKey(SSE_KEY).copySourceSSECustomerKeyMD5(SSE_KEY_MD5)
+					.sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM).sseCustomerKey(SSE_KEY)
+					.sseCustomerKeyMD5(SSE_KEY_MD5)));
+
+			var get = crtGet(crt, g -> g.bucket(bucketName).key("target").sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+					.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5));
+			assertEquals(3, etagParts(get.response().eTag()));
+			assertArrayEquals(data, get.asByteArray());
+		}
+	}
+
+	@Test
+	@Tag("Copy")
+	public void testCrtCopyObjectVersion() {
+		var client = getClient();
+		var bucketName = createBucket(client, 34);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var oldData = randomBytes(PART_SIZE + 1);
+		var oldVersion = client.putObject(p -> p.bucket(bucketName).key("source"), RequestBody.fromBytes(oldData))
+				.versionId();
+		client.putObject(p -> p.bucket(bucketName).key("source"), RequestBody.fromBytes(randomBytes(PART_SIZE + 1)));
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 버전을 지정하면 그 버전을 나눠 복사한다
+			crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName).sourceKey("source").sourceVersionId(oldVersion)
+					.destinationBucket(bucketName).destinationKey("target")));
+			checkContent(client, crt, bucketName, "target", oldData);
+		}
+	}
+
+	@Test
+	@Tag("ERROR")
+	public void testCrtCopyObjectNoSuchKey() {
+		var client = getClient();
+		var bucketName = createBucket(client, 35);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// CRT 는 원본을 HeadObject 로 먼저 보므로 본문 없는 404 가 온다
+			assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> crtJoin(crt.copyObject(c -> c.sourceBucket(bucketName)
+					.sourceKey("missing").destinationBucket(bucketName).destinationKey("target"))));
+		}
+	}
+
+	// endregion
+
+	// region 파일 경로 업·다운로드
+
+	@Test
+	@Tag("File")
+	public void testCrtPutObjectFromFile() throws IOException {
+		var client = getClient();
+		var bucketName = createBucket(client, 36);
+		var file = Files.createTempFile("crt-put-", ".bin");
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			for (var size : List.of(1000, 2 * PART_SIZE + 1)) {
+				var key = "file-" + size;
+				var data = randomBytes(size);
+				Files.write(file, data);
+
+				// 파일 경로를 주면 CRT 가 파일을 직접 읽어 올린다
+				var response = crtJoin(crt.putObject(p -> p.bucket(bucketName).key(key), file));
+				assertEquals(size < PART_SIZE ? 0 : 3, etagParts(response.eTag()), key);
+				checkContent(client, crt, bucketName, key, data);
+			}
+		} finally {
+			Files.deleteIfExists(file);
+		}
+	}
+
+	@Test
+	@Tag("File")
+	public void testCrtGetObjectToFile() throws IOException {
+		var client = getClient();
+		var bucketName = createBucket(client, 37);
+		var dir = Files.createTempDirectory("crt-get-");
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			for (var size : List.of(0, 1000, 2 * PART_SIZE + 1)) {
+				var key = "file-" + size;
+				var data = randomBytes(size);
+				client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromBytes(data));
+
+				// 파일 경로를 주면 CRT 가 받은 파트를 파일에 직접 쓴다
+				var file = dir.resolve(key);
+				var response = crtJoin(crt.getObject(g -> g.bucket(bucketName).key(key), file));
+				assertEquals((long) size, response.contentLength(), key);
+				assertArrayEquals(data, Files.readAllBytes(file), key);
+			}
+		} finally {
+			try (var files = Files.list(dir)) {
+				for (var file : files.toList())
+					Files.deleteIfExists(file);
+			}
+			Files.deleteIfExists(dir);
+		}
+	}
+
+	// endregion
+
+	// region 서명 호환
+
+	@Test
+	@Tag("Auth")
+	public void testCrtAnonymous() {
+		var client = getClient();
+		var bucketName = createBucket(client, 38, ObjectOwnership.OBJECT_WRITER, null);
+		var data = randomBytes(2 * PART_SIZE + 1);
+		client.putObject(p -> p.bucket(bucketName).key("public").acl(ObjectCannedACL.PUBLIC_READ),
+				RequestBody.fromBytes(data));
+		client.putObject(p -> p.bucket(bucketName).key("private"), RequestBody.fromString("private"));
+
+		try (var crt = createCrtClient(config.isSecure, null, PART_SIZE, PART_SIZE,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED)) {
+			// 서명 없는 요청으로 public-read 오브젝트를 나눠 받는다
+			assertArrayEquals(data, crtGet(crt, bucketName, "public"));
+
+			// 비공개 오브젝트 조회와 업로드는 403
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED, () -> crtGet(crt, bucketName, "private"));
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED,
+					() -> crtPut(crt, bucketName, "upload", randomBytes(100)));
+		}
+	}
+
+	@Test
+	@Tag("Auth")
+	public void testCrtBadAuth() {
+		var client = getClient();
+		var bucketName = createObjects(client, 39, "object");
+
+		var badSecret = new UserData();
+		badSecret.accessKey = config.mainUser.accessKey;
+		badSecret.secretKey = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+		try (var crt = createCrtClient(config.isSecure, badSecret, PART_SIZE, PART_SIZE,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED)) {
+			// 비밀 키가 틀리면 403 SignatureDoesNotMatch
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.SIGNATURE_DOES_NOT_MATCH,
+					() -> crtGet(crt, bucketName, "object"));
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.SIGNATURE_DOES_NOT_MATCH,
+					() -> crtPut(crt, bucketName, "upload", randomBytes(100)));
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.SIGNATURE_DOES_NOT_MATCH,
+					() -> crtJoin(crt.listObjectsV2(l -> l.bucket(bucketName))));
+		}
+
+		var badAccess = new UserData();
+		badAccess.accessKey = "AKIAAAAAAAAAAAAAAAAA";
+		badAccess.secretKey = config.mainUser.secretKey;
+		try (var crt = createCrtClient(config.isSecure, badAccess, PART_SIZE, PART_SIZE,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED)) {
+			// 접근 키가 없으면 403 InvalidAccessKeyId
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.INVALID_ACCESS_KEY_ID,
+					() -> crtGet(crt, bucketName, "object"));
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.INVALID_ACCESS_KEY_ID,
+					() -> crtPut(crt, bucketName, "upload", randomBytes(PART_SIZE + 1)));
+		}
+	}
+
+	@Test
+	@Tag("Auth")
+	public void testCrtAltUser() {
+		var client = getClient();
+		var bucketName = createBucket(client, 40, ObjectOwnership.OBJECT_WRITER, null);
+		var data = randomBytes(PART_SIZE + 1);
+		client.putObject(p -> p.bucket(bucketName).key("private"), RequestBody.fromBytes(data));
+		client.putObject(p -> p.bucket(bucketName).key("shared").acl(ObjectCannedACL.AUTHENTICATED_READ),
+				RequestBody.fromBytes(data));
+
+		try (var crt = createCrtClient(config.isSecure, config.altUser, PART_SIZE, PART_SIZE,
+				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED)) {
+			// 다른 사용자는 비공개 오브젝트를 못 받고, authenticated-read 오브젝트는 나눠 받는다
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED, () -> crtGet(crt, bucketName, "private"));
+			assertArrayEquals(data, crtGet(crt, bucketName, "shared"));
+			// 쓰기 권한이 없는 버킷에 자동 멀티파트 업로드는 CreateMultipartUpload 에서 403
+			assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED,
+					() -> crtPut(crt, bucketName, "upload", randomBytes(PART_SIZE + 1)));
+		}
+	}
+
+	@Test
+	@Tag("Auth")
+	public void testCrtChecksumRequiredApis() {
+		var client = getClient();
+		var bucketName = createObjects(client, 41, "a", "b", "c");
+
+		// 체크섬(Content-MD5)이 꼭 있어야 하는 API 도 CRT 가 서명·전송해서 된다
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			crtJoin(crt.putObjectTagging(p -> p.bucket(bucketName).key("a")
+					.tagging(t -> t.tagSet(s -> s.key("k").value("v")))));
+			crtJoin(crt.putBucketLifecycleConfiguration(p -> p.bucket(bucketName)
+					.lifecycleConfiguration(l -> l.rules(r -> r.id("rule").status(ExpirationStatus.ENABLED)
+							.filter(f -> f.prefix("tmp/")).expiration(x -> x.days(1))))));
+			var deleted = crtJoin(crt.deleteObjects(d -> d.bucket(bucketName)
+					.delete(o -> o.objects(i -> i.key("b"), i -> i.key("c")))));
+			assertEquals(2, deleted.deleted().size());
+
+			assertEquals("v", client.getObjectTagging(g -> g.bucket(bucketName).key("a")).tagSet().get(0).value());
+			assertEquals(1, client.getBucketLifecycleConfiguration(g -> g.bucket(bucketName)).rules().size());
+			assertEquals(List.of("a"), getKeys(client.listObjectsV2(l -> l.bucket(bucketName)).contents()));
+		}
+	}
+
+	// endregion
+
+	// region 추가 확인
+
+	@Test
+	@Tag("Checksum")
+	public void testCrtMultipartFullObjectChecksum() {
+		var client = getClient();
+		var bucketName = createBucket(client, 42);
+		var data = randomBytes(2 * PART_SIZE + 1);
+		var full = checksumOf(ChecksumAlgorithm.CRC32, data);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 미리 계산한 전체 체크섬을 주면 FULL_OBJECT 로 완료하고 그 값을 저장한다
+			crtPut(crt, p -> p.bucket(bucketName).key("full").checksumCRC32(full), data);
+			var head = client.headObject(h -> h.bucket(bucketName).key("full").checksumMode(ChecksumMode.ENABLED));
+			assertEquals(ChecksumType.FULL_OBJECT, head.checksumType());
+			assertEquals(full, head.checksumCRC32());
+
+			// 값이 틀리면 업로드가 실패하고 오브젝트가 생기지 않는다
+			var wrong = checksumOf(ChecksumAlgorithm.CRC32, randomBytes(10));
+			var e = assertThrows(AwsServiceException.class,
+					() -> crtPut(crt, p -> p.bucket(bucketName).key("wrong").checksumCRC32(wrong), data));
+			assertEquals(HttpStatus.SC_BAD_REQUEST, e.statusCode());
+			assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key("wrong")));
+		}
+	}
+
+	@Test
+	@Tag("Versioning")
+	public void testCrtMultipartVersioning() {
+		var client = getClient();
+		var bucketName = createBucket(client, 43);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var key = "versioned";
+		var first = randomBytes(PART_SIZE + 1);
+		var second = randomBytes(100);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE)) {
+			// 자동 멀티파트와 단일 PUT 모두 응답에 버전 ID 가 온다
+			var firstVersion = crtPut(crt, bucketName, key, first).versionId();
+			var secondVersion = crtPut(crt, bucketName, key, second).versionId();
+			assertTrue(firstVersion != null && secondVersion != null && !firstVersion.equals(secondVersion),
+					firstVersion + " / " + secondVersion);
+
+			var versions = client.listObjectVersions(l -> l.bucket(bucketName)).versions();
+			assertEquals(List.of(secondVersion, firstVersion), versions.stream().map(v -> v.versionId()).toList());
+			assertArrayEquals(first, crtGet(crt, g -> g.bucket(bucketName).key(key).versionId(firstVersion))
+					.asByteArray());
+			assertArrayEquals(second, crtGet(crt, bucketName, key));
+		}
+	}
+
+	@Test
+	@Tag("ParallelGet")
+	public void testCrtGetObjectSseCRange() {
+		var client = getClientHttps(false);
+		var bucketName = createBucket(client, 44);
+		unblockSseC(bucketName);
+		var key = "sse-c-range";
+		var size = 3 * PART_SIZE + 1000;
+		var data = randomBytes(size);
+		client.putObject(p -> p.bucket(bucketName).key(key).sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+				.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5), RequestBody.fromBytes(data));
+
+		try (var crt = getCrtClientHttps(PART_SIZE, PART_SIZE)) {
+			// 여러 파트에 걸친 사용자 Range 를 나눠 받을 때도 Range 요청마다 SSE-C 헤더가 붙어야 한다
+			var start = PART_SIZE - 10;
+			var end = 2 * PART_SIZE + 10;
+			var get = crtGet(crt, g -> g.bucket(bucketName).key(key).range("bytes=" + start + "-" + end)
+					.sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM).sseCustomerKey(SSE_KEY)
+					.sseCustomerKeyMD5(SSE_KEY_MD5));
+			assertEquals(String.format("bytes %d-%d/%d", start, end, size), get.response().contentRange());
+			assertArrayEquals(Arrays.copyOfRange(data, start, end + 1), get.asByteArray());
+		}
+	}
+
+	@Test
+	@Tag("Checksum")
+	public void testCrtPutObjectTrailerOnly() {
+		var client = getClient();
+		var bucketName = createBucket(client, 45);
+		var data = randomBytes(1000);
+		var expected = checksumOf(ChecksumAlgorithm.CRC32, data);
+
+		try (var crt = getCrtClient(PART_SIZE, PART_SIZE, RequestChecksumCalculation.WHEN_SUPPORTED,
+				ResponseChecksumValidation.WHEN_SUPPORTED)) {
+			// 알고리즘을 주면 x-amz-sdk-checksum-algorithm 과 x-amz-trailer 가 함께 간다
+			crtPut(crt, p -> p.bucket(bucketName).key("with-header").checksumAlgorithm(ChecksumAlgorithm.CRC32), data);
+			// 기본값이면 x-amz-trailer 만 간다. 서버는 트레일러만 보고도 체크섬을 저장해야 한다
+			crtPut(crt, bucketName, "trailer-only", data);
+		}
+		for (var key : List.of("with-header", "trailer-only")) {
+			var head = client.headObject(h -> h.bucket(bucketName).key(key).checksumMode(ChecksumMode.ENABLED));
+			assertEquals(expected, head.checksumCRC32(), key);
+			assertEquals(ChecksumType.FULL_OBJECT, head.checksumType(), key);
 		}
 	}
 
