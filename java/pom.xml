@@ -103,6 +103,11 @@
 		</dependency>
 		<dependency>
 			<groupId>software.amazon.awssdk</groupId>
+			<artifactId>s3-transfer-manager</artifactId>
+			<version>${aws.java.sdk.version}</version>
+		</dependency>
+		<dependency>
+			<groupId>software.amazon.awssdk</groupId>
 			<artifactId>apache-client</artifactId>
 			<version>${aws.java.sdk.version}</version>
 		</dependency>
@@ -186,6 +191,7 @@
 						<include>SSE_C.java</include>
 						<include>SSE_S3.java</include>
 						<include>Taggings.java</include>
+						<include>Transfer.java</include>
 						<include>Versioning.java</include>
 						<include>Website.java</include>
 					</includes>

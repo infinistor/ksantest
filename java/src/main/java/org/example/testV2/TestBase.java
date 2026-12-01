@@ -96,6 +96,7 @@ import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.SdkHttpConfigurationOption;
 import software.amazon.awssdk.http.SdkHttpRequest;
+import software.amazon.awssdk.http.async.SdkAsyncHttpClient;
 import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.http.nio.netty.NettyNioAsyncHttpClient;
 import software.amazon.awssdk.regions.Region;
@@ -442,6 +443,61 @@ public class TestBase {
 	public S3AsyncClient getCrtClientHttps(long thresholdInBytes, long partSize) {
 		return createCrtClient(true, config.mainUser, thresholdInBytes, partSize,
 				RequestChecksumCalculation.WHEN_REQUIRED, ResponseChecksumValidation.WHEN_REQUIRED);
+	}
+
+	/**
+	 * 자동 멀티파트를 켠 Java 기반 비동기 클라이언트를 만든다 (S3AsyncClient.builder().multipartEnabled(true)).
+	 * CRT 가 아니라 Netty 와 SDK 서명기를 쓴다. S3TransferManager 의 기준 구성이다.
+	 * PutObject·CopyObject 는 thresholdInBytes 이상이면 partSize 단위 멀티파트로, GetObject 는 멀티파트로 올린
+	 * 오브젝트만 partNumber 단위로 나눠 받는다. 동시에 보내는 파트 요청은 concurrency 개다.
+	 */
+	public S3AsyncClient createMultipartClient(boolean isSecure, UserData user, long thresholdInBytes,
+			long partSize, int concurrency, RequestChecksumCalculation request, ResponseChecksumValidation response) {
+		String address;
+		var httpBuilder = NettyNioAsyncHttpClient.builder().writeTimeout(Duration.ofSeconds(300))
+				.readTimeout(Duration.ofSeconds(300)).connectionTimeout(Duration.ofSeconds(300));
+		SdkAsyncHttpClient httpClient;
+		if (isSecure) {
+			address = config.url.isEmpty() ? NetUtils.createRegion2Https(config.regionName)
+					: NetUtils.createURLToHTTPS(config.url, config.sslPort);
+			// 자체 서명 인증서를 쓰는 서버는 인증서 검증을 끈다
+			httpClient = config.url.isEmpty() ? httpBuilder.build()
+					: httpBuilder.buildWithDefaults(AttributeMap.builder()
+							.put(SdkHttpConfigurationOption.TRUST_ALL_CERTIFICATES, java.lang.Boolean.TRUE).build());
+		} else {
+			address = config.url.isEmpty() ? NetUtils.createRegion2Http(config.regionName)
+					: NetUtils.createURLToHTTP(config.url, config.port);
+			httpClient = httpBuilder.build();
+		}
+
+		AwsCredentialsProvider awsCred = user == null ? AnonymousCredentialsProvider.create()
+				: StaticCredentialsProvider.create(AwsBasicCredentials.create(user.accessKey, user.secretKey));
+
+		var configBuilder = ClientOverrideConfiguration.builder().retryStrategy(r -> r.maxAttempts(1));
+		if (user != null && StringUtils.isNotBlank(user.xAuthToken)) {
+			final String authToken = user.xAuthToken;
+			configBuilder.addExecutionInterceptor(new ExecutionInterceptor() {
+				@Override
+				public SdkHttpRequest modifyHttpRequest(Context.ModifyHttpRequest context,
+						ExecutionAttributes executionAttributes) {
+					return context.httpRequest().toBuilder().putHeader("X-Auth-Token", authToken).build();
+				}
+			});
+		}
+
+		return S3AsyncClient.builder()
+				.region(config.regionName != null ? Region.of(config.regionName) : Region.AP_NORTHEAST_2)
+				.httpClient(httpClient)
+				.credentialsProvider(awsCred)
+				.serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
+				.requestChecksumCalculation(request)
+				.responseChecksumValidation(response)
+				.endpointOverride(URI.create(address))
+				.overrideConfiguration(configBuilder.build())
+				.multipartEnabled(true)
+				.multipartConfiguration(m -> m.thresholdInBytes(thresholdInBytes).minimumPartSizeInBytes(partSize)
+						.parallelConfiguration(p -> p.maxInFlightParts(concurrency)))
+				.build();
 	}
 
 	/**
