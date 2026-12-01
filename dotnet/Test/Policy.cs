@@ -4049,6 +4049,41 @@ namespace s3tests.Test
 			AssertMalformedPolicy(client, bucketName, " " + PolicyOfLength(bucketName, 400));
 			AssertSamePolicy(limit, client.GetBucketPolicy(bucketName).Policy);
 		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:x-amz-server-side-encryption 조건(StringNotEquals AES256, Null true)으로 암호화 헤더 없는 업로드만 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyServerSideEncryption()
+		{
+			TestId = 113;
+			var client = GetClient();
+			// 서브 사용자의 업로드를 허용하고, 암호화 헤더 조건으로 거부하는 문장을 더한다
+			var notEquals = GetNewBucket(client);
+			var isNull = GetNewBucket(client);
+			var conditions = new List<(string BucketName, JObject Condition)>()
+			{
+				(notEquals, Condition("StringNotEquals", "s3:x-amz-server-side-encryption", "AES256")),
+				(isNull, Condition("Null", "s3:x-amz-server-side-encryption", "true")),
+			};
+			foreach (var (bucketName, condition) in conditions)
+				PutPolicy(client, bucketName, Statement("Allow", "s3:PutObject", ObjectArn(bucketName)),
+					Statement("Deny", "s3:PutObject", ObjectArn(bucketName), condition: condition));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (bucketName, _) in conditions)
+			{
+				var label = bucketName == notEquals ? "StringNotEquals " : "Null ";
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, label + "AES256", true,
+					() => altClient.PutObject(bucketName, "aes256", body: "x", sseKey: ServerSideEncryptionMethod.AES256));
+				// 헤더가 없으면 키가 없다. StringNotEquals 는 키가 없어도 참이고, Null true 도 참이다
+				CheckAccess(unexpected, label + "헤더 없음", false, () => altClient.PutObject(bucketName, "none", body: "x"));
+			}
+			Assert.Empty(unexpected);
+		}
 		#endregion
 	}
 }

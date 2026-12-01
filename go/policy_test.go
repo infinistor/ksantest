@@ -4030,3 +4030,39 @@ func TestBucketPolicySizeBoundary(t *testing.T) {
 	assertMalformedPolicy(t, s, bucket, " "+policyOfLength(t, bucket, 400))
 	assertStoredPolicy(t, s, bucket, limit)
 }
+
+func TestBucketPolicyServerSideEncryption(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	// 서브 사용자의 업로드를 허용하고, 암호화 헤더 조건으로 거부하는 문장을 더한다
+	notEquals := s.bucket(t, 113)
+	isNull := s.bucket(t, 113)
+	cases := []struct {
+		bucket, label string
+		condition     map[string]any
+	}{
+		{notEquals, "StringNotEquals ", policyConditionOf("StringNotEquals", "s3:x-amz-server-side-encryption", "AES256")},
+		{isNull, "Null ", policyConditionOf("Null", "s3:x-amz-server-side-encryption", "true")},
+	}
+	for _, c := range cases {
+		resource := bucketARN(c.bucket) + "/*"
+		putPolicyStatements(t, s, c.bucket, effectStatement(s, "Allow", "s3:PutObject", resource, nil),
+			effectStatement(s, "Deny", "s3:PutObject", resource, map[string]any{"Condition": c.condition}))
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for _, c := range cases {
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, c.label+"AES256", true, func() error {
+			return putObjectErr(alt, c.bucket, "aes256", "x", func(input *s3.PutObjectInput) {
+				input.ServerSideEncryption = types.ServerSideEncryptionAes256
+			})
+		})
+		// 헤더가 없으면 키가 없다. StringNotEquals 는 키가 없어도 참이고, Null true 도 참이다
+		checkAccess(&unexpected, c.label+"헤더 없음", false, func() error { return putObjectErr(alt, c.bucket, "none", "x", nil) })
+	}
+	assertNoUnexpected(t, unexpected)
+}

@@ -3631,5 +3631,35 @@ public class Policy extends TestBase {
 		assertEquals(JsonParser.parseString(limit),
 				JsonParser.parseString(client.getBucketPolicy(bucketName).getPolicyText()));
 	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyServerSideEncryption() {
+		var client = getClient();
+		// 서브 사용자의 업로드를 허용하고, 암호화 헤더 조건으로 거부하는 문장을 더한다
+		var notEquals = createBucket(client, 113);
+		var isNull = createBucket(client, 113);
+		var conditions = new LinkedHashMap<String, JsonObject>();
+		conditions.put(notEquals, conditionOf("StringNotEquals", "s3:x-amz-server-side-encryption", "AES256"));
+		conditions.put(isNull, conditionOf("Null", "s3:x-amz-server-side-encryption", "true"));
+		for (var entry : conditions.entrySet()) {
+			var bucketName = entry.getKey();
+			putPolicy(client, bucketName, statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*")),
+					with(statementOf("Deny", "s3:PutObject", arnOf(bucketName + "/*")), MainData.POLICY_CONDITION,
+							entry.getValue()));
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var bucketName : conditions.keySet()) {
+			var label = bucketName.equals(notEquals) ? "StringNotEquals " : "Null ";
+			var altClient = getAltClient();
+			checkAccess(unexpected, label + "AES256", true, () -> altClient.putObject(
+					putRequestOf(bucketName, "aes256", "x", ObjectMetadata.AES_256_SERVER_SIDE_ENCRYPTION)));
+			// 헤더가 없으면 키가 없다. StringNotEquals 는 키가 없어도 참이고, Null true 도 참이다
+			checkAccess(unexpected, label + "헤더 없음", false, () -> altClient.putObject(bucketName, "none", "x"));
+		}
+		assertEquals(List.of(), unexpected);
+	}
 	// endregion
 }

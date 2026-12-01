@@ -3808,4 +3808,45 @@ class TestPolicy(S3TestBase):
         self._assert_malformed_policy(client, bucket_name, " " + self._policy_of_length(bucket_name, 400))
         assert self._stored_policy(client, bucket_name) == json.loads(limit)
 
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_server_side_encryption(self):
+        client = self.get_client()
+        # 서브 사용자의 업로드를 허용하고, 암호화 헤더 조건으로 거부하는 문장을 더한다
+        not_equals = self.create_bucket(client, 113)
+        is_null = self.create_bucket(client, 113)
+        conditions = {
+            not_equals: {"StringNotEquals": {"s3:x-amz-server-side-encryption": "AES256"}},
+            is_null: {"Null": {"s3:x-amz-server-side-encryption": "true"}},
+        }
+        for bucket_name, condition in conditions.items():
+            resource = utils.make_arn_resource(f"{bucket_name}/*")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement("Allow", "s3:PutObject", resource),
+                self._statement("Deny", "s3:PutObject", resource, condition=condition),
+            )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for bucket_name in conditions:
+            label = "StringNotEquals " if bucket_name == not_equals else "Null "
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                label + "AES256",
+                True,
+                lambda: alt_client.put_object(
+                    Bucket=bucket_name, Key="aes256", Body=b"x", ServerSideEncryption="AES256"
+                ),
+            )
+            # 헤더가 없으면 키가 없다. StringNotEquals 는 키가 없어도 참이고, Null true 도 참이다
+            self._check_access(
+                unexpected,
+                label + "헤더 없음",
+                False,
+                lambda: alt_client.put_object(Bucket=bucket_name, Key="none", Body=b"x"),
+            )
+        assert unexpected == []
+
     # endregion

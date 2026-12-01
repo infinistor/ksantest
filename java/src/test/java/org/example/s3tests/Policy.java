@@ -1173,4 +1173,14 @@ class Policy {
 		test.testBucketPolicySizeBoundary();
 		testV2.testBucketPolicySizeBoundary();
 	}
+
+	/**
+	 * s3:x-amz-server-side-encryption 조건으로 암호화 헤더 없는 업로드를 막는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyServerSideEncryption() {
+		test.testBucketPolicyServerSideEncryption();
+		testV2.testBucketPolicyServerSideEncryption();
+	}
 }
