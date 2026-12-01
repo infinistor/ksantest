@@ -3399,3 +3399,293 @@ func TestBucketPolicyPostObject(t *testing.T) {
 	checkResult(&unexpected, "alt public/a", true, 204, result.status, result.body)
 	assertNoUnexpected(t, unexpected)
 }
+
+// Object Lock (AWS 실측 기준)
+// 정리 단계는 보존·Legal Hold 를 풀지 않으므로, 테스트가 끝나면 unlockAllPolicyLock 으로 직접 지운다.
+// COMPLIANCE 는 지울 수 없으므로 쓰지 않는다. Object Lock 헤더를 붙인 PutObject 는 체크섬 헤더가 있어야 한다.
+
+// 지금부터 days 일 뒤. AWS 는 하루를 더하고 자정으로 자른다(java getExpiredDate 와 같다)
+func policyExpiredDate(s *suite, days int) time.Time {
+	date := time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour)
+	if s.cfg.Endpoint() == "" {
+		date = date.Add(24 * time.Hour).Truncate(24 * time.Hour)
+	}
+	return date
+}
+
+// Object Lock 을 켠 새 버킷
+func createPolicyLockBucket(t *testing.T, s *suite, testID int) string {
+	t.Helper()
+	name := buildBucketName(s.cfg.BucketPrefix, s.suiteID, testID)
+	input := createBucketInput(s.cfg, name)
+	input.ObjectLockEnabledForBucket = aws.Bool(true)
+	if _, err := s.client.CreateBucket(context.Background(), input); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	t.Cleanup(func() {
+		if !s.cfg.NotDelete {
+			cleanupBucket(t, s, name)
+		}
+	})
+	return name
+}
+
+// Object Lock 헤더를 붙인 업로드. 체크섬(CRC32)을 명시한다
+func putLockHeaderObject(client *s3.Client, bucket, key string, mutate func(*s3.PutObjectInput)) error {
+	input := &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("x"), ChecksumAlgorithm: types.ChecksumAlgorithmCrc32}
+	mutate(input)
+	_, err := client.PutObject(context.Background(), input)
+	return err
+}
+
+// 소유자가 GOVERNANCE 보존(하루)을 걸어 올린 오브젝트
+func putPolicyLockedObject(t *testing.T, s *suite, bucket, key string) {
+	t.Helper()
+	until := policyExpiredDate(s, 1)
+	_, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader("content"),
+		ObjectLockMode: types.ObjectLockModeGovernance, ObjectLockRetainUntilDate: &until, ChecksumAlgorithm: types.ChecksumAlgorithmCrc32})
+	if err != nil {
+		t.Fatalf("PutObject %s: %v", key, err)
+	}
+}
+
+// 모든 버전의 Legal Hold 를 풀고 GOVERNANCE 를 우회해 지운다
+func unlockAllPolicyLock(t *testing.T, s *suite, bucket string) {
+	t.Helper()
+	ctx := context.Background()
+	listed, err := s.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Errorf("ListObjectVersions cleanup %s: %v", bucket, err)
+		return
+	}
+	for _, version := range listed.Versions {
+		// Legal Hold 를 건 적이 없으면 실패해도 무시한다
+		_, _ = s.client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{Bucket: aws.String(bucket), Key: version.Key, VersionId: version.VersionId,
+			LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff}})
+		if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: version.Key, VersionId: version.VersionId,
+			BypassGovernanceRetention: aws.Bool(true)}); err != nil {
+			t.Errorf("DeleteObject cleanup %s/%s: %v", bucket, aws.ToString(version.Key), err)
+		}
+	}
+}
+
+// 보존·Legal Hold 조회·설정 액션
+func TestBucketPolicyObjectLockActions(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "testBucketPolicyObjectLockActions"
+	// 정책마다 버킷을 따로 만든다
+	read := createPolicyLockBucket(t, s, 101)
+	write := createPolicyLockBucket(t, s, 101)
+	defer unlockAllPolicyLock(t, s, write)
+	defer unlockAllPolicyLock(t, s, read)
+	for _, bucket := range []string{read, write} {
+		putPolicyLockedObject(t, s, bucket, key)
+		if _, err := s.client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{Bucket: aws.String(bucket), Key: aws.String(key),
+			LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff}}); err != nil {
+			t.Fatalf("PutObjectLegalHold: %v", err)
+		}
+	}
+	putPolicyStatements(t, s, read, effectStatement(s, "Allow", []string{"s3:GetObjectRetention", "s3:GetObjectLegalHold"}, bucketARN(read)+"/*", nil))
+	putPolicyStatements(t, s, write, effectStatement(s, "Allow", []string{"s3:PutObjectRetention", "s3:PutObjectLegalHold"}, bucketARN(write)+"/*", nil))
+
+	var unexpected []string
+	extended := policyExpiredDate(s, 2)
+	waitPolicyPropagation(s)
+	for _, bucket := range []string{read, write} {
+		// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		canRead := bucket == read
+		label := "Put 허용 "
+		if canRead {
+			label = "Get 허용 "
+		}
+		checkAccess(&unexpected, label+"GetObjectRetention", canRead, func() error {
+			_, err := alt.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			return err
+		})
+		checkAccess(&unexpected, label+"GetObjectLegalHold", canRead, func() error {
+			_, err := alt.GetObjectLegalHold(ctx, &s3.GetObjectLegalHoldInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+			return err
+		})
+		checkAccess(&unexpected, label+"PutObjectLegalHold ON", !canRead, func() error {
+			_, err := alt.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{Bucket: aws.String(bucket), Key: aws.String(key),
+				LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOn}})
+			return err
+		})
+		// 보존 기한 연장은 우회 권한이 없어도 된다
+		checkAccess(&unexpected, label+"PutObjectRetention 연장", !canRead, func() error {
+			_, err := alt.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(bucket), Key: aws.String(key),
+				Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: &extended}})
+			return err
+		})
+	}
+	assertNoUnexpected(t, unexpected)
+	hold, err := s.client.GetObjectLegalHold(ctx, &s3.GetObjectLegalHoldInput{Bucket: aws.String(write), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold.LegalHold == nil || hold.LegalHold.Status != types.ObjectLockLegalHoldStatusOn {
+		t.Fatalf("legal hold = %v, want ON", hold.LegalHold)
+	}
+}
+
+// Object Lock 조건 키: 모드, Legal Hold, 보존 기한, 남은 보존 일수
+func TestBucketPolicyObjectLockConditions(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	var unexpected []string
+	oneDay := policyExpiredDate(s, 1)
+	threeDays := policyExpiredDate(s, 3)
+	var buckets []string
+	defer func() {
+		for _, bucket := range buckets {
+			unlockAllPolicyLock(t, s, bucket)
+		}
+	}()
+
+	// 보존 모드: GOVERNANCE 만 허용하면 보존 헤더가 없는 업로드는 키가 없어 맞지 않는다
+	mode := createPolicyLockBucket(t, s, 102)
+	buckets = append(buckets, mode)
+	putPolicyStatements(t, s, mode, effectStatement(s, "Allow", []string{"s3:PutObject", "s3:PutObjectRetention"}, bucketARN(mode)+"/*",
+		map[string]any{"Condition": policyConditionOf("StringEquals", "s3:object-lock-mode", "GOVERNANCE")}))
+
+	// Legal Hold: OFF 만 허용
+	legalHold := createPolicyLockBucket(t, s, 102)
+	buckets = append(buckets, legalHold)
+	putPolicyStatements(t, s, legalHold, effectStatement(s, "Allow", []string{"s3:PutObject", "s3:PutObjectLegalHold"}, bucketARN(legalHold)+"/*",
+		map[string]any{"Condition": policyConditionOf("StringEquals", "s3:object-lock-legal-hold", "OFF")}))
+
+	// 보존 기한: 이틀 뒤보다 이른 기한만 허용
+	until := createPolicyLockBucket(t, s, 102)
+	buckets = append(buckets, until)
+	putPolicyStatements(t, s, until, effectStatement(s, "Allow", []string{"s3:PutObject", "s3:PutObjectRetention"}, bucketARN(until)+"/*",
+		map[string]any{"Condition": policyConditionOf("DateLessThan", "s3:object-lock-retain-until-date", policyExpiredDate(s, 2).Format(time.RFC3339))}))
+
+	// 남은 보존 일수: 5일 이하만 허용
+	remaining := createPolicyLockBucket(t, s, 102)
+	buckets = append(buckets, remaining)
+	putPolicyLockedObject(t, s, remaining, "locked")
+	putPolicyStatements(t, s, remaining, effectStatement(s, "Allow", "s3:PutObjectRetention", bucketARN(remaining)+"/*",
+		map[string]any{"Condition": policyConditionOf("NumericLessThanEquals", "s3:object-lock-remaining-retention-days", "5")}))
+
+	// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+	waitPolicyPropagation(s)
+	modeClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "mode GOVERNANCE", true, func() error {
+		return putLockHeaderObject(modeClient, mode, "governance", func(p *s3.PutObjectInput) {
+			p.ObjectLockMode = types.ObjectLockModeGovernance
+			p.ObjectLockRetainUntilDate = &oneDay
+		})
+	})
+	checkAccess(&unexpected, "mode 없음", false, func() error { return putObjectErr(modeClient, mode, "none", "x", nil) })
+
+	legalHoldClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "legal-hold OFF", true, func() error {
+		return putLockHeaderObject(legalHoldClient, legalHold, "off", func(p *s3.PutObjectInput) {
+			p.ObjectLockLegalHoldStatus = types.ObjectLockLegalHoldStatusOff
+		})
+	})
+	checkAccess(&unexpected, "legal-hold ON", false, func() error {
+		return putLockHeaderObject(legalHoldClient, legalHold, "on", func(p *s3.PutObjectInput) {
+			p.ObjectLockLegalHoldStatus = types.ObjectLockLegalHoldStatusOn
+		})
+	})
+	checkAccess(&unexpected, "legal-hold 없음", false, func() error { return putObjectErr(legalHoldClient, legalHold, "none", "x", nil) })
+
+	untilClient := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "retain-until 하루 뒤", true, func() error {
+		return putLockHeaderObject(untilClient, until, "one", func(p *s3.PutObjectInput) {
+			p.ObjectLockMode = types.ObjectLockModeGovernance
+			p.ObjectLockRetainUntilDate = &oneDay
+		})
+	})
+	checkAccess(&unexpected, "retain-until 사흘 뒤", false, func() error {
+		return putLockHeaderObject(untilClient, until, "three", func(p *s3.PutObjectInput) {
+			p.ObjectLockMode = types.ObjectLockModeGovernance
+			p.ObjectLockRetainUntilDate = &threeDays
+		})
+	})
+
+	remainingClient := s3Client(s.cfg, s.cfg.Alt)
+	putRetention := func(date time.Time) error {
+		_, err := remainingClient.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(remaining), Key: aws.String("locked"),
+			Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: &date}})
+		return err
+	}
+	checkAccess(&unexpected, "remaining-retention-days 3", true, func() error { return putRetention(threeDays) })
+	checkAccess(&unexpected, "remaining-retention-days 10", false, func() error { return putRetention(policyExpiredDate(s, 10)) })
+	assertNoUnexpected(t, unexpected)
+}
+
+// GOVERNANCE 우회 권한(s3:BypassGovernanceRetention)
+func TestBucketPolicyBypassGovernance(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	key := "testBucketPolicyBypassGovernance"
+	// 정책마다 버킷을 따로 만든다. 우회 권한이 없는 버킷과 있는 버킷
+	noBypass := createPolicyLockBucket(t, s, 103)
+	bypass := createPolicyLockBucket(t, s, 103)
+	defer unlockAllPolicyLock(t, s, bypass)
+	defer unlockAllPolicyLock(t, s, noBypass)
+	var versionIDs []*string
+	for _, bucket := range []string{noBypass, bypass} {
+		putPolicyLockedObject(t, s, bucket, key)
+		head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		versionIDs = append(versionIDs, head.VersionId)
+	}
+	actions := []string{"s3:DeleteObjectVersion", "s3:PutObjectRetention"}
+	putPolicyStatements(t, s, noBypass, effectStatement(s, "Allow", actions, bucketARN(noBypass)+"/*", nil))
+	withBypass := append(append([]string{}, actions...), "s3:BypassGovernanceRetention")
+	putPolicyStatements(t, s, bypass, effectStatement(s, "Allow", withBypass, bucketARN(bypass)+"/*", nil))
+
+	var unexpected []string
+	oneHour := time.Now().UTC().Add(time.Hour)
+	waitPolicyPropagation(s)
+	for i, bucket := range []string{noBypass, bypass} {
+		// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		versionID := versionIDs[i]
+		canBypass := i == 1
+		label := "우회 권한 없음 "
+		if canBypass {
+			label = "우회 권한 있음 "
+		}
+		// 우회 헤더가 없으면 보존 중인 버전은 누구도 지울 수 없다
+		checkAccess(&unexpected, label+"DeleteObject version", false, func() error {
+			_, err := alt.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versionID})
+			return err
+		})
+		checkAccess(&unexpected, label+"PutObjectRetention 단축 + 우회", canBypass, func() error {
+			_, err := alt.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versionID,
+				BypassGovernanceRetention: aws.Bool(true),
+				Retention:                 &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: &oneHour}})
+			return err
+		})
+		checkAccess(&unexpected, label+"DeleteObject version + 우회", canBypass, func() error {
+			_, err := alt.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versionID,
+				BypassGovernanceRetention: aws.Bool(true)})
+			return err
+		})
+	}
+	assertNoUnexpected(t, unexpected)
+	listed, err := s.client.ListObjectVersions(ctx, &s3.ListObjectVersionsInput{Bucket: aws.String(bypass)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Versions) != 0 {
+		t.Fatalf("versions = %d, want 0", len(listed.Versions))
+	}
+}

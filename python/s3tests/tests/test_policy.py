@@ -3156,3 +3156,351 @@ class TestPolicy(S3TestBase):
         assert unexpected == []
 
     # endregion
+
+    # region Object Lock (AWS 실측 기준)
+    # 정리 단계는 보존·Legal Hold 를 풀지 않으므로, 테스트가 끝나면 _unlock_all 로 직접 지운다.
+    # COMPLIANCE 는 지울 수 없으므로 쓰지 않는다. Object Lock 헤더를 붙인 PutObject 는 체크섬 헤더가 있어야 한다.
+
+    def _create_lock_bucket(self, client, test_id: int) -> str:
+        """Object Lock 을 켠 새 버킷"""
+        bucket_name = self.get_new_bucket_name(test_id)
+        self._do_create_bucket(client, bucket_name, ObjectLockEnabledForBucket=True)
+        return bucket_name
+
+    def _put_locked_object(self, client, bucket_name: str, key: str) -> None:
+        """소유자가 GOVERNANCE 보존(하루)을 걸어 올린 오브젝트"""
+        client.put_object(
+            Bucket=bucket_name,
+            Key=key,
+            Body=b"content",
+            ObjectLockMode="GOVERNANCE",
+            ObjectLockRetainUntilDate=self.get_expired_date_instant(datetime.now(timezone.utc), 1),
+            ChecksumAlgorithm="CRC32",
+        )
+
+    @staticmethod
+    def _unlock_all(client, bucket_name: str) -> None:
+        """모든 버전의 Legal Hold 를 풀고 GOVERNANCE 를 우회해 지운다"""
+        for version in client.list_object_versions(Bucket=bucket_name).get("Versions", []):
+            try:
+                client.put_object_legal_hold(
+                    Bucket=bucket_name,
+                    Key=version["Key"],
+                    VersionId=version["VersionId"],
+                    LegalHold={"Status": "OFF"},
+                )
+            except ClientError:
+                pass  # Legal Hold 를 건 적이 없으면 무시한다
+            client.delete_object(
+                Bucket=bucket_name,
+                Key=version["Key"],
+                VersionId=version["VersionId"],
+                BypassGovernanceRetention=True,
+            )
+
+    @pytest.mark.tag("ObjectLock")
+    def test_bucket_policy_object_lock_actions(self):
+        key = "testBucketPolicyObjectLockActions"
+        client = self.get_client()
+        # 정책마다 버킷을 따로 만든다
+        read = self._create_lock_bucket(client, 101)
+        write = self._create_lock_bucket(client, 101)
+        try:
+            for bucket_name in [read, write]:
+                self._put_locked_object(client, bucket_name, key)
+                client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={"Status": "OFF"})
+            self._put_policy(
+                client,
+                read,
+                self._statement(
+                    "Allow",
+                    ["s3:GetObjectRetention", "s3:GetObjectLegalHold"],
+                    utils.make_arn_resource(f"{read}/*"),
+                ),
+            )
+            self._put_policy(
+                client,
+                write,
+                self._statement(
+                    "Allow",
+                    ["s3:PutObjectRetention", "s3:PutObjectLegalHold"],
+                    utils.make_arn_resource(f"{write}/*"),
+                ),
+            )
+
+            unexpected = []
+            extended = self.get_expired_date_instant(datetime.now(timezone.utc), 2)
+            self._wait_policy_propagation()
+            for bucket_name in [read, write]:
+                # 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+                alt_client = self.get_alt_client()
+                can_read = bucket_name == read
+                label = "Get 허용 " if can_read else "Put 허용 "
+                self._check_access(
+                    unexpected,
+                    label + "GetObjectRetention",
+                    can_read,
+                    lambda b=bucket_name, c=alt_client: c.get_object_retention(Bucket=b, Key=key),
+                )
+                self._check_access(
+                    unexpected,
+                    label + "GetObjectLegalHold",
+                    can_read,
+                    lambda b=bucket_name, c=alt_client: c.get_object_legal_hold(Bucket=b, Key=key),
+                )
+                self._check_access(
+                    unexpected,
+                    label + "PutObjectLegalHold ON",
+                    not can_read,
+                    lambda b=bucket_name, c=alt_client: c.put_object_legal_hold(
+                        Bucket=b, Key=key, LegalHold={"Status": "ON"}
+                    ),
+                )
+                # 보존 기한 연장은 우회 권한이 없어도 된다
+                self._check_access(
+                    unexpected,
+                    label + "PutObjectRetention 연장",
+                    not can_read,
+                    lambda b=bucket_name, c=alt_client: c.put_object_retention(
+                        Bucket=b, Key=key, Retention={"Mode": "GOVERNANCE", "RetainUntilDate": extended}
+                    ),
+                )
+            assert unexpected == []
+            assert client.get_object_legal_hold(Bucket=write, Key=key)["LegalHold"]["Status"] == "ON"
+        finally:
+            self._unlock_all(client, read)
+            self._unlock_all(client, write)
+
+    @pytest.mark.tag("ObjectLock")
+    def test_bucket_policy_object_lock_conditions(self):
+        client = self.get_client()
+        unexpected = []
+        one_day = self.get_expired_date_instant(datetime.now(timezone.utc), 1)
+        three_days = self.get_expired_date_instant(datetime.now(timezone.utc), 3)
+        buckets = []
+        try:
+            # 보존 모드: GOVERNANCE 만 허용하면 보존 헤더가 없는 업로드는 키가 없어 맞지 않는다
+            mode = self._create_lock_bucket(client, 102)
+            buckets.append(mode)
+            self._put_policy(
+                client,
+                mode,
+                self._statement(
+                    "Allow",
+                    ["s3:PutObject", "s3:PutObjectRetention"],
+                    utils.make_arn_resource(f"{mode}/*"),
+                    condition={"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}},
+                ),
+            )
+
+            # Legal Hold: OFF 만 허용
+            legal_hold = self._create_lock_bucket(client, 102)
+            buckets.append(legal_hold)
+            self._put_policy(
+                client,
+                legal_hold,
+                self._statement(
+                    "Allow",
+                    ["s3:PutObject", "s3:PutObjectLegalHold"],
+                    utils.make_arn_resource(f"{legal_hold}/*"),
+                    condition={"StringEquals": {"s3:object-lock-legal-hold": "OFF"}},
+                ),
+            )
+
+            # 보존 기한: 이틀 뒤보다 이른 기한만 허용
+            until = self._create_lock_bucket(client, 102)
+            buckets.append(until)
+            two_days = self.get_expired_date_instant(datetime.now(timezone.utc), 2)
+            self._put_policy(
+                client,
+                until,
+                self._statement(
+                    "Allow",
+                    ["s3:PutObject", "s3:PutObjectRetention"],
+                    utils.make_arn_resource(f"{until}/*"),
+                    condition={
+                        "DateLessThan": {
+                            "s3:object-lock-retain-until-date": two_days.isoformat().replace("+00:00", "Z")
+                        }
+                    },
+                ),
+            )
+
+            # 남은 보존 일수: 5일 이하만 허용
+            remaining = self._create_lock_bucket(client, 102)
+            buckets.append(remaining)
+            self._put_locked_object(client, remaining, "locked")
+            self._put_policy(
+                client,
+                remaining,
+                self._statement(
+                    "Allow",
+                    "s3:PutObjectRetention",
+                    utils.make_arn_resource(f"{remaining}/*"),
+                    condition={"NumericLessThanEquals": {"s3:object-lock-remaining-retention-days": "5"}},
+                ),
+            )
+
+            # 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+            self._wait_policy_propagation()
+            mode_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                "mode GOVERNANCE",
+                True,
+                lambda: mode_client.put_object(
+                    Bucket=mode,
+                    Key="governance",
+                    Body=b"x",
+                    ObjectLockMode="GOVERNANCE",
+                    ObjectLockRetainUntilDate=one_day,
+                    ChecksumAlgorithm="CRC32",
+                ),
+            )
+            self._check_access(
+                unexpected, "mode 없음", False, lambda: mode_client.put_object(Bucket=mode, Key="none", Body=b"x")
+            )
+
+            legal_hold_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                "legal-hold OFF",
+                True,
+                lambda: legal_hold_client.put_object(
+                    Bucket=legal_hold, Key="off", Body=b"x", ObjectLockLegalHoldStatus="OFF", ChecksumAlgorithm="CRC32"
+                ),
+            )
+            self._check_access(
+                unexpected,
+                "legal-hold ON",
+                False,
+                lambda: legal_hold_client.put_object(
+                    Bucket=legal_hold, Key="on", Body=b"x", ObjectLockLegalHoldStatus="ON", ChecksumAlgorithm="CRC32"
+                ),
+            )
+            self._check_access(
+                unexpected,
+                "legal-hold 없음",
+                False,
+                lambda: legal_hold_client.put_object(Bucket=legal_hold, Key="none", Body=b"x"),
+            )
+
+            until_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                "retain-until 하루 뒤",
+                True,
+                lambda: until_client.put_object(
+                    Bucket=until,
+                    Key="one",
+                    Body=b"x",
+                    ObjectLockMode="GOVERNANCE",
+                    ObjectLockRetainUntilDate=one_day,
+                    ChecksumAlgorithm="CRC32",
+                ),
+            )
+            self._check_access(
+                unexpected,
+                "retain-until 사흘 뒤",
+                False,
+                lambda: until_client.put_object(
+                    Bucket=until,
+                    Key="three",
+                    Body=b"x",
+                    ObjectLockMode="GOVERNANCE",
+                    ObjectLockRetainUntilDate=three_days,
+                    ChecksumAlgorithm="CRC32",
+                ),
+            )
+
+            remaining_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                "remaining-retention-days 3",
+                True,
+                lambda: remaining_client.put_object_retention(
+                    Bucket=remaining, Key="locked", Retention={"Mode": "GOVERNANCE", "RetainUntilDate": three_days}
+                ),
+            )
+            ten_days = self.get_expired_date_instant(datetime.now(timezone.utc), 10)
+            self._check_access(
+                unexpected,
+                "remaining-retention-days 10",
+                False,
+                lambda: remaining_client.put_object_retention(
+                    Bucket=remaining, Key="locked", Retention={"Mode": "GOVERNANCE", "RetainUntilDate": ten_days}
+                ),
+            )
+            assert unexpected == []
+        finally:
+            for bucket_name in buckets:
+                self._unlock_all(client, bucket_name)
+
+    @pytest.mark.tag("ObjectLock")
+    def test_bucket_policy_bypass_governance(self):
+        key = "testBucketPolicyBypassGovernance"
+        client = self.get_client()
+        # 정책마다 버킷을 따로 만든다. 우회 권한이 없는 버킷과 있는 버킷
+        no_bypass = self._create_lock_bucket(client, 103)
+        bypass = self._create_lock_bucket(client, 103)
+        try:
+            version_ids = []
+            for bucket_name in [no_bypass, bypass]:
+                self._put_locked_object(client, bucket_name, key)
+                version_ids.append(client.head_object(Bucket=bucket_name, Key=key)["VersionId"])
+            actions = ["s3:DeleteObjectVersion", "s3:PutObjectRetention"]
+            self._put_policy(
+                client, no_bypass, self._statement("Allow", actions, utils.make_arn_resource(f"{no_bypass}/*"))
+            )
+            self._put_policy(
+                client,
+                bypass,
+                self._statement(
+                    "Allow", actions + ["s3:BypassGovernanceRetention"], utils.make_arn_resource(f"{bypass}/*")
+                ),
+            )
+
+            unexpected = []
+            one_hour = datetime.now(timezone.utc) + timedelta(hours=1)
+            self._wait_policy_propagation()
+            for i in range(2):
+                # 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+                alt_client = self.get_alt_client()
+                bucket_name = no_bypass if i == 0 else bypass
+                version_id = version_ids[i]
+                can_bypass = i == 1
+                label = "우회 권한 있음 " if can_bypass else "우회 권한 없음 "
+                # 우회 헤더가 없으면 보존 중인 버전은 누구도 지울 수 없다
+                self._check_access(
+                    unexpected,
+                    label + "DeleteObject version",
+                    False,
+                    lambda b=bucket_name, v=version_id, c=alt_client: c.delete_object(Bucket=b, Key=key, VersionId=v),
+                )
+                self._check_access(
+                    unexpected,
+                    label + "PutObjectRetention 단축 + 우회",
+                    can_bypass,
+                    lambda b=bucket_name, v=version_id, c=alt_client: c.put_object_retention(
+                        Bucket=b,
+                        Key=key,
+                        VersionId=v,
+                        BypassGovernanceRetention=True,
+                        Retention={"Mode": "GOVERNANCE", "RetainUntilDate": one_hour},
+                    ),
+                )
+                self._check_access(
+                    unexpected,
+                    label + "DeleteObject version + 우회",
+                    can_bypass,
+                    lambda b=bucket_name, v=version_id, c=alt_client: c.delete_object(
+                        Bucket=b, Key=key, VersionId=v, BypassGovernanceRetention=True
+                    ),
+                )
+            assert unexpected == []
+            assert client.list_object_versions(Bucket=bypass).get("Versions", []) == []
+        finally:
+            self._unlock_all(client, no_bypass)
+            self._unlock_all(client, bypass)
+
+    # endregion

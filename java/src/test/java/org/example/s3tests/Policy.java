@@ -1053,4 +1053,34 @@ class Policy {
 		test.testBucketPolicyPostObject();
 		testV2.testBucketPolicyPostObject();
 	}
+
+	/**
+	 * 보존·Legal Hold 조회와 설정이 각각의 액션으로 판정되는지 확인
+	 */
+	@Test
+	@Tag("ObjectLock")
+	void testBucketPolicyObjectLockActions() {
+		test.testBucketPolicyObjectLockActions();
+		testV2.testBucketPolicyObjectLockActions();
+	}
+
+	/**
+	 * Object Lock 조건 키(모드, Legal Hold, 보존 기한, 남은 보존 일수)가 판정되는지 확인
+	 */
+	@Test
+	@Tag("ObjectLock")
+	void testBucketPolicyObjectLockConditions() {
+		test.testBucketPolicyObjectLockConditions();
+		testV2.testBucketPolicyObjectLockConditions();
+	}
+
+	/**
+	 * GOVERNANCE 우회는 s3:BypassGovernanceRetention 이 있어야 되는지 확인
+	 */
+	@Test
+	@Tag("ObjectLock")
+	void testBucketPolicyBypassGovernance() {
+		test.testBucketPolicyBypassGovernance();
+		testV2.testBucketPolicyBypassGovernance();
+	}
 }

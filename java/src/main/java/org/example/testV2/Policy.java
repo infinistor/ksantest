@@ -46,6 +46,11 @@ import software.amazon.awssdk.services.s3.model.ExpirationStatus;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
 import software.amazon.awssdk.services.s3.model.ObjectLockEnabled;
 import software.amazon.awssdk.services.s3.model.Permission;
+import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import java.time.Instant;
+import software.amazon.awssdk.services.s3.model.ObjectLockMode;
+import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
+import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -2993,6 +2998,214 @@ public class Policy extends TestBase {
 		checkResult(unexpected, "alt public/a", true, HttpStatus.SC_NO_CONTENT,
 				postAs(config.altUser, bucketName, "public/b"));
 		assertEquals(List.of(), unexpected);
+	}
+	// endregion
+
+	// region Object Lock (AWS 실측 기준)
+	// 정리 단계는 보존·Legal Hold 를 풀지 않으므로, 테스트가 끝나면 unlockAll 로 직접 지운다.
+	// COMPLIANCE 는 지울 수 없으므로 쓰지 않는다. Object Lock 헤더를 붙인 PutObject 는 체크섬 헤더가 있어야 한다.
+
+	/** Object Lock 을 켠 새 버킷 */
+	String createLockBucket(S3Client client, int testId) {
+		var bucketName = getNewBucketName(testId);
+		client.createBucket(c -> c.bucket(bucketName).objectLockEnabledForBucket(true));
+		return bucketName;
+	}
+
+	/** 소유자가 GOVERNANCE 보존(하루)을 걸어 올린 오브젝트 */
+	void putLockedObject(S3Client client, String bucketName, String key) {
+		client.putObject(p -> p.bucket(bucketName).key(key).objectLockMode(ObjectLockMode.GOVERNANCE)
+				.objectLockRetainUntilDate(getExpiredDate(Instant.now(), 1)).checksumAlgorithm(ChecksumAlgorithm.CRC32),
+				RequestBody.fromString("content"));
+	}
+
+	/** 모든 버전의 Legal Hold 를 풀고 GOVERNANCE 를 우회해 지운다 */
+	static void unlockAll(S3Client client, String bucketName) {
+		for (var version : client.listObjectVersions(l -> l.bucket(bucketName)).versions()) {
+			try {
+				client.putObjectLegalHold(p -> p.bucket(bucketName).key(version.key()).versionId(version.versionId())
+						.legalHold(h -> h.status(ObjectLockLegalHoldStatus.OFF)));
+			} catch (AwsServiceException e) {
+				// Legal Hold 를 건 적이 없으면 무시한다
+			}
+			client.deleteObject(d -> d.bucket(bucketName).key(version.key()).versionId(version.versionId())
+					.bypassGovernanceRetention(true));
+		}
+	}
+
+	@Test
+	@Tag("ObjectLock")
+	public void testBucketPolicyObjectLockActions() {
+		var key = "testBucketPolicyObjectLockActions";
+		var client = getClient();
+		// 정책마다 버킷을 따로 만든다
+		var read = createLockBucket(client, 101);
+		var write = createLockBucket(client, 101);
+		try {
+			for (var bucketName : List.of(read, write)) {
+				putLockedObject(client, bucketName, key);
+				client.putObjectLegalHold(p -> p.bucket(bucketName).key(key)
+						.legalHold(h -> h.status(ObjectLockLegalHoldStatus.OFF)));
+			}
+			putPolicy(client, read, statementOf("Allow", List.of("s3:GetObjectRetention", "s3:GetObjectLegalHold"),
+					arnOf(read + "/*")));
+			putPolicy(client, write, statementOf("Allow", List.of("s3:PutObjectRetention", "s3:PutObjectLegalHold"),
+					arnOf(write + "/*")));
+
+			var unexpected = new ArrayList<String>();
+			var extended = getExpiredDate(Instant.now(), 2);
+			waitPolicyPropagation();
+			for (var bucketName : List.of(read, write)) {
+				// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+				var altClient = getAltClient();
+				var canRead = bucketName.equals(read);
+				var label = canRead ? "Get 허용 " : "Put 허용 ";
+				checkAccess(unexpected, label + "GetObjectRetention", canRead,
+						() -> altClient.getObjectRetention(g -> g.bucket(bucketName).key(key)));
+				checkAccess(unexpected, label + "GetObjectLegalHold", canRead,
+						() -> altClient.getObjectLegalHold(g -> g.bucket(bucketName).key(key)));
+				checkAccess(unexpected, label + "PutObjectLegalHold ON", !canRead,
+						() -> altClient.putObjectLegalHold(p -> p.bucket(bucketName).key(key)
+								.legalHold(h -> h.status(ObjectLockLegalHoldStatus.ON))));
+				// 보존 기한 연장은 우회 권한이 없어도 된다
+				checkAccess(unexpected, label + "PutObjectRetention 연장", !canRead,
+						() -> altClient.putObjectRetention(p -> p.bucket(bucketName).key(key).retention(
+								r -> r.mode(ObjectLockRetentionMode.GOVERNANCE).retainUntilDate(extended))));
+			}
+			assertEquals(List.of(), unexpected);
+			assertEquals(ObjectLockLegalHoldStatus.ON,
+					client.getObjectLegalHold(g -> g.bucket(write).key(key)).legalHold().status());
+		} finally {
+			unlockAll(client, read);
+			unlockAll(client, write);
+		}
+	}
+
+	@Test
+	@Tag("ObjectLock")
+	public void testBucketPolicyObjectLockConditions() {
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		var oneDay = getExpiredDate(Instant.now(), 1);
+		var threeDays = getExpiredDate(Instant.now(), 3);
+		var buckets = new ArrayList<String>();
+		try {
+			// 보존 모드: GOVERNANCE 만 허용하면 보존 헤더가 없는 업로드는 키가 없어 맞지 않는다
+			var mode = createLockBucket(client, 102);
+			buckets.add(mode);
+			putPolicy(client, mode, with(statementOf("Allow", List.of("s3:PutObject", "s3:PutObjectRetention"),
+					arnOf(mode + "/*")), MainData.POLICY_CONDITION,
+					conditionOf("StringEquals", "s3:object-lock-mode", "GOVERNANCE")));
+
+			// Legal Hold: OFF 만 허용
+			var legalHold = createLockBucket(client, 102);
+			buckets.add(legalHold);
+			putPolicy(client, legalHold, with(statementOf("Allow", List.of("s3:PutObject", "s3:PutObjectLegalHold"),
+					arnOf(legalHold + "/*")), MainData.POLICY_CONDITION,
+					conditionOf("StringEquals", "s3:object-lock-legal-hold", "OFF")));
+
+			// 보존 기한: 이틀 뒤보다 이른 기한만 허용
+			var until = createLockBucket(client, 102);
+			buckets.add(until);
+			putPolicy(client, until, with(statementOf("Allow", List.of("s3:PutObject", "s3:PutObjectRetention"),
+					arnOf(until + "/*")), MainData.POLICY_CONDITION, conditionOf("DateLessThan",
+							"s3:object-lock-retain-until-date", getExpiredDate(Instant.now(), 2).toString())));
+
+			// 남은 보존 일수: 5일 이하만 허용
+			var remaining = createLockBucket(client, 102);
+			buckets.add(remaining);
+			putLockedObject(client, remaining, "locked");
+			putPolicy(client, remaining, with(statementOf("Allow", "s3:PutObjectRetention", arnOf(remaining + "/*")),
+					MainData.POLICY_CONDITION,
+					conditionOf("NumericLessThanEquals", "s3:object-lock-remaining-retention-days", "5")));
+
+			// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+			waitPolicyPropagation();
+			var modeClient = getAltClient();
+			checkAccess(unexpected, "mode GOVERNANCE", true, () -> modeClient.putObject(p -> p.bucket(mode).key("governance")
+					.objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(oneDay).checksumAlgorithm(ChecksumAlgorithm.CRC32),
+					RequestBody.fromString("x")));
+			checkAccess(unexpected, "mode 없음", false,
+					() -> modeClient.putObject(p -> p.bucket(mode).key("none"), RequestBody.fromString("x")));
+
+			var legalHoldClient = getAltClient();
+			checkAccess(unexpected, "legal-hold OFF", true, () -> legalHoldClient.putObject(p -> p.bucket(legalHold)
+					.key("off").objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.OFF).checksumAlgorithm(ChecksumAlgorithm.CRC32), RequestBody.fromString("x")));
+			checkAccess(unexpected, "legal-hold ON", false, () -> legalHoldClient.putObject(p -> p.bucket(legalHold)
+					.key("on").objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.ON).checksumAlgorithm(ChecksumAlgorithm.CRC32), RequestBody.fromString("x")));
+			checkAccess(unexpected, "legal-hold 없음", false,
+					() -> legalHoldClient.putObject(p -> p.bucket(legalHold).key("none"), RequestBody.fromString("x")));
+
+			var untilClient = getAltClient();
+			checkAccess(unexpected, "retain-until 하루 뒤", true, () -> untilClient.putObject(p -> p.bucket(until)
+					.key("one").objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(oneDay).checksumAlgorithm(ChecksumAlgorithm.CRC32),
+					RequestBody.fromString("x")));
+			checkAccess(unexpected, "retain-until 사흘 뒤", false, () -> untilClient.putObject(p -> p.bucket(until)
+					.key("three").objectLockMode(ObjectLockMode.GOVERNANCE).objectLockRetainUntilDate(threeDays).checksumAlgorithm(ChecksumAlgorithm.CRC32),
+					RequestBody.fromString("x")));
+
+			var remainingClient = getAltClient();
+			checkAccess(unexpected, "remaining-retention-days 3", true,
+					() -> remainingClient.putObjectRetention(p -> p.bucket(remaining).key("locked").retention(
+							r -> r.mode(ObjectLockRetentionMode.GOVERNANCE).retainUntilDate(threeDays))));
+			checkAccess(unexpected, "remaining-retention-days 10", false,
+					() -> remainingClient.putObjectRetention(p -> p.bucket(remaining).key("locked").retention(
+							r -> r.mode(ObjectLockRetentionMode.GOVERNANCE)
+									.retainUntilDate(getExpiredDate(Instant.now(), 10)))));
+			assertEquals(List.of(), unexpected);
+		} finally {
+			for (var bucketName : buckets)
+				unlockAll(client, bucketName);
+		}
+	}
+
+	@Test
+	@Tag("ObjectLock")
+	public void testBucketPolicyBypassGovernance() {
+		var key = "testBucketPolicyBypassGovernance";
+		var client = getClient();
+		// 정책마다 버킷을 따로 만든다. 우회 권한이 없는 버킷과 있는 버킷
+		var noBypass = createLockBucket(client, 103);
+		var bypass = createLockBucket(client, 103);
+		try {
+			var versionIds = new ArrayList<String>();
+			for (var bucketName : List.of(noBypass, bypass)) {
+				putLockedObject(client, bucketName, key);
+				versionIds.add(client.headObject(h -> h.bucket(bucketName).key(key)).versionId());
+			}
+			var actions = List.of("s3:DeleteObjectVersion", "s3:PutObjectRetention");
+			putPolicy(client, noBypass, statementOf("Allow", actions, arnOf(noBypass + "/*")));
+			var withBypass = new ArrayList<>(actions);
+			withBypass.add("s3:BypassGovernanceRetention");
+			putPolicy(client, bypass, statementOf("Allow", withBypass, arnOf(bypass + "/*")));
+
+			var unexpected = new ArrayList<String>();
+			var oneHour = Instant.now().plusSeconds(3600);
+			waitPolicyPropagation();
+			for (int i = 0; i < 2; i++) {
+				// 버킷마다 새 클라이언트로 본다(AWS 는 같은 연결에서 앞 판정을 이어 쓸 수 있다)
+				var altClient = getAltClient();
+				var bucketName = i == 0 ? noBypass : bypass;
+				var versionId = versionIds.get(i);
+				var canBypass = i == 1;
+				var label = canBypass ? "우회 권한 있음 " : "우회 권한 없음 ";
+				// 우회 헤더가 없으면 보존 중인 버전은 누구도 지울 수 없다
+				checkAccess(unexpected, label + "DeleteObject version", false,
+						() -> altClient.deleteObject(d -> d.bucket(bucketName).key(key).versionId(versionId)));
+				checkAccess(unexpected, label + "PutObjectRetention 단축 + 우회", canBypass,
+						() -> altClient.putObjectRetention(p -> p.bucket(bucketName).key(key).versionId(versionId)
+								.bypassGovernanceRetention(true).retention(
+										r -> r.mode(ObjectLockRetentionMode.GOVERNANCE).retainUntilDate(oneHour))));
+				checkAccess(unexpected, label + "DeleteObject version + 우회", canBypass,
+						() -> altClient.deleteObject(d -> d.bucket(bucketName).key(key).versionId(versionId)
+								.bypassGovernanceRetention(true)));
+			}
+			assertEquals(List.of(), unexpected);
+			assertTrue(client.listObjectVersions(l -> l.bucket(bypass)).versions().isEmpty());
+		} finally {
+			unlockAll(client, noBypass);
+			unlockAll(client, bypass);
+		}
 	}
 	// endregion
 }
