@@ -4018,3 +4018,354 @@ class TestPolicy(S3TestBase):
         assert unexpected == []
 
     # endregion
+
+    # region 액션·조건 보충 (AWS 실측 기준)
+
+    @staticmethod
+    def _ignoring(error_code: str, func):
+        """설정이 없어서 나는 오류(error_code)는 권한 판정을 통과한 것으로 본다"""
+
+        def _call():
+            try:
+                func()
+            except ClientError as e:
+                if e.response["Error"]["Code"] != error_code:
+                    raise
+
+        return _call
+
+    def _bucket_config_calls(self, client, bucket_name: str) -> dict:
+        """버킷 설정 액션과 그 액션으로 판정되는 서브 사용자의 요청"""
+        c = client
+        b = bucket_name
+        return {
+            "s3:GetBucketWebsite": self._ignoring("NoSuchWebsiteConfiguration", lambda: c.get_bucket_website(Bucket=b)),
+            "s3:PutBucketWebsite": lambda: c.put_bucket_website(
+                Bucket=b, WebsiteConfiguration={"IndexDocument": {"Suffix": "index.html"}}
+            ),
+            "s3:DeleteBucketWebsite": lambda: c.delete_bucket_website(Bucket=b),
+            "s3:GetBucketLogging": lambda: c.get_bucket_logging(Bucket=b),
+            "s3:PutBucketLogging": lambda: c.put_bucket_logging(Bucket=b, BucketLoggingStatus={}),
+            "s3:GetBucketNotification": lambda: c.get_bucket_notification_configuration(Bucket=b),
+            "s3:PutBucketNotification": lambda: c.put_bucket_notification_configuration(
+                Bucket=b, NotificationConfiguration={}
+            ),
+            "s3:GetReplicationConfiguration": self._ignoring(
+                "ReplicationConfigurationNotFoundError", lambda: c.get_bucket_replication(Bucket=b)
+            ),
+            "s3:GetBucketOwnershipControls": lambda: c.get_bucket_ownership_controls(Bucket=b),
+            "s3:PutBucketOwnershipControls": lambda: c.put_bucket_ownership_controls(
+                Bucket=b, OwnershipControls={"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
+            ),
+            "s3:GetBucketPublicAccessBlock": lambda: c.get_public_access_block(Bucket=b),
+            "s3:PutBucketPublicAccessBlock": lambda: c.put_public_access_block(
+                Bucket=b,
+                PublicAccessBlockConfiguration={
+                    "BlockPublicAcls": False,
+                    "IgnorePublicAcls": False,
+                    "BlockPublicPolicy": False,
+                    "RestrictPublicBuckets": False,
+                },
+            ),
+            "s3:GetBucketPolicyStatus": lambda: c.get_bucket_policy_status(Bucket=b),
+            "s3:PutBucketVersioning": lambda: c.put_bucket_versioning(
+                Bucket=b, VersioningConfiguration={"Status": "Enabled"}
+            ),
+            "s3:GetInventoryConfiguration": lambda: c.list_bucket_inventory_configurations(Bucket=b),
+            "s3:PutInventoryConfiguration": lambda: c.put_bucket_inventory_configuration(
+                Bucket=b,
+                Id="inventory",
+                InventoryConfiguration={
+                    "Id": "inventory",
+                    "IsEnabled": False,
+                    "IncludedObjectVersions": "Current",
+                    "Schedule": {"Frequency": "Daily"},
+                    "Destination": {"S3BucketDestination": {"Bucket": utils.make_arn_resource(b), "Format": "CSV"}},
+                },
+            ),
+            "s3:GetMetricsConfiguration": lambda: c.list_bucket_metrics_configurations(Bucket=b),
+            "s3:PutMetricsConfiguration": lambda: c.put_bucket_metrics_configuration(
+                Bucket=b, Id="metrics", MetricsConfiguration={"Id": "metrics"}
+            ),
+        }
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_bucket_config_actions_extra(self):
+        client = self.get_client()
+        # 액션마다 그 액션 하나만 허용한 버킷을 만든다. 아무 설정 액션도 허용하지 않은 버킷과 비교한다
+        none = self.create_bucket(client, 119)
+        self._put_policy(client, none, self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{none}/*")))
+        buckets = {}
+        for action in self._bucket_config_calls(client, none):
+            bucket_name = self.create_bucket(client, 119)
+            self._put_policy(client, bucket_name, self._statement("Allow", action, utils.make_arn_resource(bucket_name)))
+            buckets[action] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        none_calls = self._bucket_config_calls(self.get_alt_client(), none)
+        for action, bucket_name in buckets.items():
+            self._check_access(
+                unexpected, action, True, self._bucket_config_calls(self.get_alt_client(), bucket_name)[action]
+            )
+            self._check_access(unexpected, action + " 허용 없음", False, none_calls[action])
+        assert unexpected == []
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_delete_bucket(self):
+        client = self.get_client()
+        # 다른 사용자도 s3:DeleteBucket 을 받으면 빈 버킷을 지울 수 있다
+        allowed = self.create_bucket(client, 120)
+        denied = self.create_bucket(client, 120)
+        self._put_policy(client, allowed, self._statement("Allow", "s3:DeleteBucket", utils.make_arn_resource(allowed)))
+        self._put_policy(
+            client, denied, self._statement("Allow", "s3:GetObject", utils.make_arn_resource(f"{denied}/*"))
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        alt_client = self.get_alt_client()
+        self._check_access(unexpected, "허용 없음", False, lambda: alt_client.delete_bucket(Bucket=denied))
+        allowed_client = self.get_alt_client()
+        self._check_access(
+            unexpected, "DeleteBucket 허용", True, lambda: allowed_client.delete_bucket(Bucket=allowed)
+        )
+        assert unexpected == []
+        self.assert_client_error(lambda: client.get_bucket_policy(Bucket=allowed), 404, md.NO_SUCH_BUCKET)
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_delete_objects(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 121)
+        for key in ["a/1", "b/1"]:
+            client.put_object(Bucket=bucket_name, Key=key, Body=b"x")
+        # DeleteObjects 는 키마다 s3:DeleteObject 로 판정한다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:DeleteObject", utils.make_arn_resource(f"{bucket_name}/a/*")),
+        )
+        self._wait_policy_propagation()
+
+        alt_client = self.get_alt_client()
+        response = None
+        for _ in range(ACCESS_RETRY_COUNT + 1):
+            response = alt_client.delete_objects(
+                Bucket=bucket_name, Delete={"Objects": [{"Key": "a/1"}, {"Key": "b/1"}]}
+            )
+            if response.get("Deleted"):
+                break
+            time.sleep(ACCESS_RETRY_DELAY_SECONDS)
+        deleted = [item["Key"] for item in response.get("Deleted", [])]
+        errors = [item["Key"] + " " + item["Code"] for item in response.get("Errors", [])]
+        assert deleted == ["a/1"]
+        assert errors == ["b/1 " + md.ACCESS_DENIED]
+        assert self.get_keys(client.list_objects_v2(Bucket=bucket_name).get("Contents")) == ["b/1"]
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_version_actions_more(self):
+        client = self.get_client()
+        # 버전을 지정한 요청은 버전 액션으로 판정한다
+        cases = {
+            "copy GetObject": ["s3:GetObject", "s3:PutObject"],
+            "copy GetObjectVersion": ["s3:GetObjectVersion", "s3:PutObject"],
+            "tagging DeleteObjectTagging": ["s3:DeleteObjectTagging"],
+            "tagging DeleteObjectVersionTagging": ["s3:DeleteObjectVersionTagging"],
+            "acl PutObjectAcl": ["s3:PutObjectAcl"],
+            "acl PutObjectVersionAcl": ["s3:PutObjectVersionAcl"],
+        }
+        buckets = {}
+        versions = {}
+        for label, actions in cases.items():
+            bucket_name = self.create_bucket_canned_acl(client, 122)
+            client.put_bucket_versioning(Bucket=bucket_name, VersioningConfiguration={"Status": "Enabled"})
+            extra = {"Tagging": "a=b"} if label.startswith("tagging") else {}
+            versions[label] = client.put_object(Bucket=bucket_name, Key="k", Body=b"v1", **extra)["VersionId"]
+            client.put_object(Bucket=bucket_name, Key="k", Body=b"v2", **extra)
+            self._put_policy(
+                client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(f"{bucket_name}/*"))
+            )
+            buckets[label] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            version_id = versions[label]
+            version_action = (
+                label.endswith("Version") or label.endswith("VersionTagging") or label.endswith("VersionAcl")
+            )
+            alt_client = self.get_alt_client()
+            if label.startswith("copy"):
+                by_version = lambda b=bucket_name, v=version_id, c=alt_client: c.copy_object(  # noqa: E731
+                    CopySource={"Bucket": b, "Key": "k", "VersionId": v}, Bucket=b, Key="copy1"
+                )
+                current = lambda b=bucket_name, c=alt_client: c.copy_object(  # noqa: E731
+                    CopySource={"Bucket": b, "Key": "k"}, Bucket=b, Key="copy2"
+                )
+            elif label.startswith("tagging"):
+                by_version = lambda b=bucket_name, v=version_id, c=alt_client: c.delete_object_tagging(  # noqa: E731
+                    Bucket=b, Key="k", VersionId=v
+                )
+                current = lambda b=bucket_name, c=alt_client: c.delete_object_tagging(Bucket=b, Key="k")  # noqa: E731
+            else:
+                by_version = lambda b=bucket_name, v=version_id, c=alt_client: c.put_object_acl(  # noqa: E731
+                    Bucket=b, Key="k", VersionId=v, ACL="private"
+                )
+                current = lambda b=bucket_name, c=alt_client: c.put_object_acl(  # noqa: E731
+                    Bucket=b, Key="k", ACL="private"
+                )
+            self._check_access(unexpected, label + " 버전 지정", version_action, by_version)
+            self._check_access(unexpected, label + " 최신", not version_action, current)
+        assert unexpected == []
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_copy_tagging(self):
+        client = self.get_client()
+        # 태그가 있는 원본을 태그째 복사하려면 s3:GetObjectTagging 과 s3:PutObjectTagging 이 모두 필요하다
+        cases = {
+            "Get·Put": ["s3:GetObject", "s3:PutObject"],
+            "+GetObjectTagging": ["s3:GetObject", "s3:PutObject", "s3:GetObjectTagging"],
+            "+PutObjectTagging": ["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"],
+            "+둘 다": ["s3:GetObject", "s3:PutObject", "s3:GetObjectTagging", "s3:PutObjectTagging"],
+        }
+        buckets = {}
+        for label, actions in cases.items():
+            bucket_name = self.create_bucket(client, 123)
+            client.put_object(Bucket=bucket_name, Key="tagged", Tagging="a=b", Body=b"x")
+            self._put_policy(
+                client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(f"{bucket_name}/*"))
+            )
+            buckets[label] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                label + " 태그 복사",
+                label == "+둘 다",
+                lambda b=bucket_name, c=alt_client: c.copy_object(
+                    CopySource={"Bucket": b, "Key": "tagged"}, Bucket=b, Key="copy"
+                ),
+            )
+            # 태그를 바꿔 넣으면(태그 없이) 태그 권한이 필요 없다
+            self._check_access(
+                unexpected,
+                label + " 태그 REPLACE",
+                True,
+                lambda b=bucket_name, c=alt_client: c.copy_object(
+                    CopySource={"Bucket": b, "Key": "tagged"}, Bucket=b, Key="replace", TaggingDirective="REPLACE"
+                ),
+            )
+        assert unexpected == []
+        tagged = buckets["+둘 다"]
+        assert client.get_object_tagging(Bucket=tagged, Key="copy")["TagSet"] == [{"Key": "a", "Value": "b"}]
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_resource_account(self):
+        client = self.get_client()
+        # 리소스(버킷)를 가진 계정으로 판정한다
+        conditions = {
+            "aws:ResourceAccount 소유자": {"StringEquals": {"aws:ResourceAccount": self.get_owner()}},
+            "s3:ResourceAccount 소유자": {"StringEquals": {"s3:ResourceAccount": self.get_owner()}},
+            "aws:ResourceAccount 다른 계정": {"StringEquals": {"aws:ResourceAccount": self.get_wrong_owner()}},
+        }
+        buckets = {}
+        for label, condition in conditions.items():
+            bucket_name = self.create_bucket(client, 124)
+            client.put_object(Bucket=bucket_name, Key="k", Body=b"x")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement(
+                    "Allow", "s3:GetObject", utils.make_arn_resource(f"{bucket_name}/*"), condition=condition
+                ),
+            )
+            buckets[label] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                label,
+                label.endswith("소유자"),
+                lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key="k"),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_conditional_write_key(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 125)
+        resource = utils.make_arn_resource(f"{bucket_name}/*")
+        # s3:if-none-match 가 없는 업로드를 거부해 조건부 쓰기만 받는다
+        self._put_policy(
+            client,
+            bucket_name,
+            self._statement("Allow", "s3:PutObject", resource),
+            self._statement("Deny", "s3:PutObject", resource, condition={"Null": {"s3:if-none-match": "true"}}),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "If-None-Match:*",
+            True,
+            lambda: alt_client.put_object(Bucket=bucket_name, Key="conditional", IfNoneMatch="*", Body=b"x"),
+        )
+        self._check_access(
+            unexpected, "헤더 없음", False, lambda: alt_client.put_object(Bucket=bucket_name, Key="plain", Body=b"x")
+        )
+        assert unexpected == []
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_operators_more(self):
+        client = self.get_client()
+        alt_id = self.get_wrong_owner()
+        conditions = {
+            "ArnNotEquals 다른 계정": {"ArnNotEquals": {"aws:PrincipalArn": "arn:aws:iam::111122223333:root"}},
+            "ArnNotLike 서브 사용자 계정": {"ArnNotLike": {"aws:PrincipalArn": f"arn:aws:iam::{alt_id}:*"}},
+            "DateEquals 과거": {"DateEquals": {"aws:CurrentTime": "2020-01-01T00:00:00Z"}},
+            "DateNotEquals 과거": {"DateNotEquals": {"aws:CurrentTime": "2020-01-01T00:00:00Z"}},
+            # 키가 없으면 ForAllValues 는 참이다. 태그 없는 업로드는 허용된다
+            "ForAllValues 태그 없음": {"ForAllValues:StringEquals": {"s3:RequestObjectTagKeys": ["a"]}},
+            # IfExists 는 키가 없으면 참이다
+            "StringNotEqualsIfExists 헤더 없음": {"StringNotEqualsIfExists": {"s3:x-amz-storage-class": "GLACIER"}},
+        }
+        allowed = [
+            "ArnNotEquals 다른 계정",
+            "DateNotEquals 과거",
+            "ForAllValues 태그 없음",
+            "StringNotEqualsIfExists 헤더 없음",
+        ]
+        put_cases = ["ForAllValues 태그 없음", "StringNotEqualsIfExists 헤더 없음"]
+
+        buckets = {}
+        for label, condition in conditions.items():
+            bucket_name = self.create_bucket(client, 126)
+            client.put_object(Bucket=bucket_name, Key="k", Body=b"x")
+            action = "s3:PutObject" if label in put_cases else "s3:GetObject"
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement("Allow", action, utils.make_arn_resource(f"{bucket_name}/*"), condition=condition),
+            )
+            buckets[label] = bucket_name
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            if label in put_cases:
+                call = lambda b=bucket_name, c=alt_client: c.put_object(Bucket=b, Key="new", Body=b"x")  # noqa: E731
+            else:
+                call = lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key="k")  # noqa: E731
+            self._check_access(unexpected, label, label in allowed, call)
+        assert unexpected == []
+
+    # endregion

@@ -1233,4 +1233,84 @@ class Policy {
 		test.testBucketPolicyIpv6();
 		testV2.testBucketPolicyIpv6();
 	}
+
+	/**
+	 * 웹사이트·로그·알림·복제·소유권·공개 차단·버전 관리·인벤토리·메트릭 설정 액션이 각 API 와 맞는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyBucketConfigActionsExtra() {
+		test.testBucketPolicyBucketConfigActionsExtra();
+		testV2.testBucketPolicyBucketConfigActionsExtra();
+	}
+
+	/**
+	 * s3:DeleteBucket 을 받은 다른 사용자가 빈 버킷을 지울 수 있는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyDeleteBucket() {
+		test.testBucketPolicyDeleteBucket();
+		testV2.testBucketPolicyDeleteBucket();
+	}
+
+	/**
+	 * DeleteObjects 가 키마다 s3:DeleteObject 로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyDeleteObjects() {
+		test.testBucketPolicyDeleteObjects();
+		testV2.testBucketPolicyDeleteObjects();
+	}
+
+	/**
+	 * 버전 지정 복사·태그 삭제·ACL 설정이 버전 액션으로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyVersionActionsMore() {
+		test.testBucketPolicyVersionActionsMore();
+		testV2.testBucketPolicyVersionActionsMore();
+	}
+
+	/**
+	 * 태그 있는 원본 복사에 s3:GetObjectTagging·s3:PutObjectTagging 이 필요한지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyCopyTagging() {
+		test.testBucketPolicyCopyTagging();
+		testV2.testBucketPolicyCopyTagging();
+	}
+
+	/**
+	 * aws:ResourceAccount·s3:ResourceAccount 조건 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyResourceAccount() {
+		test.testBucketPolicyResourceAccount();
+		testV2.testBucketPolicyResourceAccount();
+	}
+
+	/**
+	 * s3:if-none-match 조건으로 조건부 쓰기만 받는지 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyConditionalWriteKey() {
+		test.testBucketPolicyConditionalWriteKey();
+		testV2.testBucketPolicyConditionalWriteKey();
+	}
+
+	/**
+	 * ArnNotEquals·ArnNotLike·DateEquals·DateNotEquals·ForAllValues·IfExists 경계 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyOperatorsMore() {
+		test.testBucketPolicyOperatorsMore();
+		testV2.testBucketPolicyOperatorsMore();
+	}
 }

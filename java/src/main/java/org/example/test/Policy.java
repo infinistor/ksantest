@@ -3826,4 +3826,364 @@ public class Policy extends TestBase {
 		assertEquals(List.of(), unexpected);
 	}
 	// endregion
+
+	// region 액션·조건 보충 (AWS 실측 기준)
+
+	/** 설정이 없어서 나는 오류(errorCode)는 권한 판정을 통과한 것으로 본다 */
+	static Executable ignoring(String errorCode, Executable executable) {
+		return () -> {
+			try {
+				executable.execute();
+			} catch (AmazonServiceException e) {
+				if (!errorCode.equals(e.getErrorCode()))
+					throw e;
+			}
+		};
+	}
+
+	/** 버킷 설정 액션과 그 액션으로 판정되는 서브 사용자의 요청 */
+	static LinkedHashMap<String, Executable> bucketConfigCalls(AmazonS3 client, String bucketName) {
+		var calls = new LinkedHashMap<String, Executable>();
+		calls.put("s3:GetBucketWebsite",
+				ignoring("NoSuchWebsiteConfiguration", () -> client.getBucketWebsiteConfiguration(bucketName)));
+		calls.put("s3:PutBucketWebsite", () -> client.setBucketWebsiteConfiguration(bucketName,
+				new com.amazonaws.services.s3.model.BucketWebsiteConfiguration("index.html")));
+		calls.put("s3:DeleteBucketWebsite", () -> client.deleteBucketWebsiteConfiguration(bucketName));
+		calls.put("s3:GetBucketLogging", () -> client.getBucketLoggingConfiguration(bucketName));
+		calls.put("s3:PutBucketLogging", () -> client.setBucketLoggingConfiguration(
+				new com.amazonaws.services.s3.model.SetBucketLoggingConfigurationRequest(bucketName,
+						new com.amazonaws.services.s3.model.BucketLoggingConfiguration())));
+		calls.put("s3:GetBucketNotification", () -> client.getBucketNotificationConfiguration(bucketName));
+		calls.put("s3:PutBucketNotification", () -> client.setBucketNotificationConfiguration(bucketName,
+				new com.amazonaws.services.s3.model.BucketNotificationConfiguration()));
+		calls.put("s3:GetReplicationConfiguration", ignoring("ReplicationConfigurationNotFoundError",
+				() -> client.getBucketReplicationConfiguration(bucketName)));
+		calls.put("s3:GetBucketOwnershipControls", () -> client.getBucketOwnershipControls(
+				new com.amazonaws.services.s3.model.GetBucketOwnershipControlsRequest()
+						.withBucketName(bucketName)));
+		calls.put("s3:PutBucketOwnershipControls", () -> client.setBucketOwnershipControls(
+				new com.amazonaws.services.s3.model.SetBucketOwnershipControlsRequest()
+						.withBucketName(bucketName)
+						.withOwnershipControls(new com.amazonaws.services.s3.model.ownership.OwnershipControls()
+								.withRules(List.of(new com.amazonaws.services.s3.model.ownership.OwnershipControlsRule()
+										.withOwnership(ObjectOwnership.BucketOwnerEnforced))))));
+		calls.put("s3:GetBucketPublicAccessBlock", () -> client.getPublicAccessBlock(
+				new com.amazonaws.services.s3.model.GetPublicAccessBlockRequest().withBucketName(bucketName)));
+		calls.put("s3:PutBucketPublicAccessBlock", () -> client.setPublicAccessBlock(
+				new com.amazonaws.services.s3.model.SetPublicAccessBlockRequest().withBucketName(bucketName)
+						.withPublicAccessBlockConfiguration(
+								new com.amazonaws.services.s3.model.PublicAccessBlockConfiguration()
+										.withBlockPublicAcls(false).withIgnorePublicAcls(false)
+										.withBlockPublicPolicy(false).withRestrictPublicBuckets(false))));
+		calls.put("s3:GetBucketPolicyStatus",
+				() -> client.getBucketPolicyStatus(new GetBucketPolicyStatusRequest().withBucketName(bucketName)));
+		calls.put("s3:PutBucketVersioning", () -> client.setBucketVersioningConfiguration(
+				new SetBucketVersioningConfigurationRequest(bucketName,
+						new BucketVersioningConfiguration(BucketVersioningConfiguration.ENABLED))));
+		calls.put("s3:GetInventoryConfiguration", () -> client.listBucketInventoryConfigurations(
+				new com.amazonaws.services.s3.model.ListBucketInventoryConfigurationsRequest()
+						.withBucketName(bucketName)));
+		calls.put("s3:PutInventoryConfiguration", () -> client.setBucketInventoryConfiguration(bucketName,
+				new com.amazonaws.services.s3.model.inventory.InventoryConfiguration().withId("inventory")
+						.withEnabled(false)
+						.withIncludedObjectVersions(
+								com.amazonaws.services.s3.model.inventory.InventoryIncludedObjectVersions.Current)
+						.withSchedule(new com.amazonaws.services.s3.model.inventory.InventorySchedule()
+								.withFrequency(com.amazonaws.services.s3.model.inventory.InventoryFrequency.Daily))
+						.withDestination(new com.amazonaws.services.s3.model.inventory.InventoryDestination()
+								.withS3BucketDestination(
+										new com.amazonaws.services.s3.model.inventory.InventoryS3BucketDestination()
+												.withBucketArn(arnOf(bucketName))
+												.withFormat(com.amazonaws.services.s3.model.inventory.InventoryFormat.CSV)))));
+		calls.put("s3:GetMetricsConfiguration", () -> client.listBucketMetricsConfigurations(
+				new com.amazonaws.services.s3.model.ListBucketMetricsConfigurationsRequest().withBucketName(bucketName)));
+		calls.put("s3:PutMetricsConfiguration", () -> client.setBucketMetricsConfiguration(bucketName,
+				new com.amazonaws.services.s3.model.metrics.MetricsConfiguration().withId("metrics")));
+		return calls;
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyBucketConfigActionsExtra() {
+		var client = getClient();
+		// 액션마다 그 액션 하나만 허용한 버킷을 만든다. 아무 설정 액션도 허용하지 않은 버킷과 비교한다
+		var none = createBucket(client, 119);
+		putPolicy(client, none, statementOf("Allow", "s3:GetObject", arnOf(none + "/*")));
+		var buckets = new LinkedHashMap<String, String>();
+		for (var action : bucketConfigCalls(client, none).keySet()) {
+			var bucketName = createBucket(client, 119);
+			putPolicy(client, bucketName, statementOf("Allow", action, arnOf(bucketName)));
+			buckets.put(action, bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var noneClient = getAltClient();
+		var noneCalls = bucketConfigCalls(noneClient, none);
+		for (var entry : buckets.entrySet()) {
+			var action = entry.getKey();
+			checkAccess(unexpected, action, true, bucketConfigCalls(getAltClient(), entry.getValue()).get(action));
+			checkAccess(unexpected, action + " 허용 없음", false, noneCalls.get(action));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyDeleteBucket() {
+		var client = getClient();
+		// 다른 사용자도 s3:DeleteBucket 을 받으면 빈 버킷을 지울 수 있다
+		var allowed = createBucket(client, 120);
+		var denied = createBucket(client, 120);
+		putPolicy(client, allowed, statementOf("Allow", "s3:DeleteBucket", arnOf(allowed)));
+		putPolicy(client, denied, statementOf("Allow", "s3:GetObject", arnOf(denied + "/*")));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "허용 없음", false, () -> altClient.deleteBucket(denied));
+		var allowedClient = getAltClient();
+		checkAccess(unexpected, "DeleteBucket 허용", true, () -> allowedClient.deleteBucket(allowed));
+		assertEquals(List.of(), unexpected);
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_BUCKET, () -> client.getBucketPolicy(allowed));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyDeleteObjects() {
+		var client = getClient();
+		var bucketName = createBucket(client, 121);
+		for (var key : List.of("a/1", "b/1"))
+			client.putObject(bucketName, key, "x");
+		// DeleteObjects 는 키마다 s3:DeleteObject 로 판정한다
+		putPolicy(client, bucketName, statementOf("Allow", "s3:DeleteObject", arnOf(bucketName + "/a/*")));
+		waitPolicyPropagation();
+
+		var altClient = getAltClient();
+		var deleted = new ArrayList<String>();
+		var errors = new ArrayList<String>();
+		for (int attempt = 0; attempt <= ACCESS_RETRY_COUNT; attempt++) {
+			deleted.clear();
+			errors.clear();
+			var request = new DeleteObjectsRequest(bucketName).withKeys("a/1", "b/1");
+			try {
+				for (var object : altClient.deleteObjects(request).getDeletedObjects())
+					deleted.add(object.getKey());
+			} catch (MultiObjectDeleteException e) {
+				// SDK v1 은 Errors 가 하나라도 있으면 예외로 알린다
+				for (var object : e.getDeletedObjects())
+					deleted.add(object.getKey());
+				for (var error : e.getErrors())
+					errors.add(error.getKey() + " " + error.getCode());
+			}
+			if (!deleted.isEmpty())
+				break;
+			sleep(ACCESS_RETRY_DELAY_MS);
+		}
+		assertEquals(List.of("a/1"), deleted);
+		assertEquals(List.of("b/1 " + MainData.ACCESS_DENIED), errors);
+		assertEquals(List.of("b/1"), getKeys(client.listObjectsV2(bucketName).getObjectSummaries()));
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyVersionActionsMore() {
+		var client = getClient();
+		// 버전을 지정한 요청은 버전 액션으로 판정한다
+		var cases = new LinkedHashMap<String, List<String>>();
+		cases.put("copy GetObject", List.of("s3:GetObject", "s3:PutObject"));
+		cases.put("copy GetObjectVersion", List.of("s3:GetObjectVersion", "s3:PutObject"));
+		cases.put("tagging DeleteObjectTagging", List.of("s3:DeleteObjectTagging"));
+		cases.put("tagging DeleteObjectVersionTagging", List.of("s3:DeleteObjectVersionTagging"));
+		cases.put("acl PutObjectAcl", List.of("s3:PutObjectAcl"));
+		cases.put("acl PutObjectVersionAcl", List.of("s3:PutObjectVersionAcl"));
+		var buckets = new LinkedHashMap<String, String>();
+		var versions = new LinkedHashMap<String, String>();
+		for (var entry : cases.entrySet()) {
+			var bucketName = createBucketCannedAcl(client, 122);
+			client.setBucketVersioningConfiguration(new SetBucketVersioningConfigurationRequest(bucketName,
+					new BucketVersioningConfiguration(BucketVersioningConfiguration.ENABLED)));
+			var tagged = entry.getKey().startsWith("tagging");
+			var first = putRequestOf(bucketName, "k", "v1", null);
+			var second = putRequestOf(bucketName, "k", "v2", null);
+			if (tagged) {
+				first.setTagging(taggingOf("a", "b"));
+				second.setTagging(taggingOf("a", "b"));
+			}
+			versions.put(entry.getKey(), client.putObject(first).getVersionId());
+			client.putObject(second);
+			putPolicy(client, bucketName, statementOf("Allow", entry.getValue(), arnOf(bucketName + "/*")));
+			buckets.put(entry.getKey(), bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var label = entry.getKey();
+			var bucketName = entry.getValue();
+			var versionId = versions.get(label);
+			var versionAction = label.endsWith("Version") || label.endsWith("VersionTagging")
+					|| label.endsWith("VersionAcl");
+			var altClient = getAltClient();
+			Executable byVersion;
+			Executable current;
+			if (label.startsWith("copy")) {
+				byVersion = () -> altClient
+						.copyObject(new CopyObjectRequest(bucketName, "k", versionId, bucketName, "copy1"));
+				current = () -> altClient.copyObject(bucketName, "k", bucketName, "copy2");
+			} else if (label.startsWith("tagging")) {
+				byVersion = () -> altClient
+						.deleteObjectTagging(new DeleteObjectTaggingRequest(bucketName, "k").withVersionId(versionId));
+				current = () -> altClient.deleteObjectTagging(new DeleteObjectTaggingRequest(bucketName, "k"));
+			} else {
+				byVersion = () -> altClient.setObjectAcl(new com.amazonaws.services.s3.model.SetObjectAclRequest(
+						bucketName, "k", versionId, CannedAccessControlList.Private));
+				current = () -> altClient.setObjectAcl(bucketName, "k", CannedAccessControlList.Private);
+			}
+			checkAccess(unexpected, label + " 버전 지정", versionAction, byVersion);
+			checkAccess(unexpected, label + " 최신", !versionAction, current);
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyCopyTagging() {
+		var client = getClient();
+		// 태그가 있는 원본을 태그째 복사하려면 s3:GetObjectTagging 과 s3:PutObjectTagging 이 모두 필요하다
+		var cases = new LinkedHashMap<String, List<String>>();
+		cases.put("Get·Put", List.of("s3:GetObject", "s3:PutObject"));
+		cases.put("+GetObjectTagging", List.of("s3:GetObject", "s3:PutObject", "s3:GetObjectTagging"));
+		cases.put("+PutObjectTagging", List.of("s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"));
+		cases.put("+둘 다", List.of("s3:GetObject", "s3:PutObject", "s3:GetObjectTagging", "s3:PutObjectTagging"));
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : cases.entrySet()) {
+			var bucketName = createBucket(client, 123);
+			client.putObject(putRequestOf(bucketName, "tagged", "x", null).withTagging(taggingOf("a", "b")));
+			putPolicy(client, bucketName, statementOf("Allow", entry.getValue(), arnOf(bucketName + "/*")));
+			buckets.put(entry.getKey(), bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var label = entry.getKey();
+			var bucketName = entry.getValue();
+			var altClient = getAltClient();
+			checkAccess(unexpected, label + " 태그 복사", label.equals("+둘 다"),
+					() -> altClient.copyObject(bucketName, "tagged", bucketName, "copy"));
+			// 태그를 바꿔 넣으면(태그 없이) 태그 권한이 필요 없다
+			checkAccess(unexpected, label + " 태그 REPLACE", true, () -> {
+				var request = new CopyObjectRequest(bucketName, "tagged", bucketName, "replace");
+				// SDK v1 은 태그 없이 REPLACE 만 보낼 수 없어 헤더를 직접 넣는다
+				request.putCustomRequestHeader("x-amz-tagging-directive", "REPLACE");
+				altClient.copyObject(request);
+			});
+		}
+		assertEquals(List.of(), unexpected);
+		var tagged = buckets.get("+둘 다");
+		var tags = new ArrayList<String>();
+		for (var tag : client.getObjectTagging(new GetObjectTaggingRequest(tagged, "copy")).getTagSet())
+			tags.add(tag.getKey() + "=" + tag.getValue());
+		assertEquals(List.of("a=b"), tags);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyResourceAccount() {
+		var client = getClient();
+		// 리소스(버킷)를 가진 계정으로 판정한다
+		var conditions = new LinkedHashMap<String, JsonObject>();
+		conditions.put("aws:ResourceAccount 소유자", conditionOf("StringEquals", "aws:ResourceAccount", getOwner()));
+		conditions.put("s3:ResourceAccount 소유자", conditionOf("StringEquals", "s3:ResourceAccount", getOwner()));
+		conditions.put("aws:ResourceAccount 다른 계정",
+				conditionOf("StringEquals", "aws:ResourceAccount", getWrongOwner()));
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : conditions.entrySet()) {
+			var bucketName = createBucket(client, 124);
+			client.putObject(bucketName, "k", "x");
+			putPolicy(client, bucketName, with(statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/*")),
+					MainData.POLICY_CONDITION, entry.getValue()));
+			buckets.put(entry.getKey(), bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var altClient = getAltClient();
+			checkAccess(unexpected, entry.getKey(), entry.getKey().endsWith("소유자"),
+					() -> altClient.getObject(entry.getValue(), "k").close());
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyConditionalWriteKey() {
+		var client = getClient();
+		var bucketName = createBucket(client, 125);
+		// s3:if-none-match 가 없는 업로드를 거부해 조건부 쓰기만 받는다
+		putPolicy(client, bucketName, statementOf("Allow", "s3:PutObject", arnOf(bucketName + "/*")),
+				with(statementOf("Deny", "s3:PutObject", arnOf(bucketName + "/*")), MainData.POLICY_CONDITION,
+						conditionOf("Null", "s3:if-none-match", "true")));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "If-None-Match:*", true, () -> {
+			// SDK v1 PutObject 에는 If-None-Match 가 없어 헤더를 직접 넣는다
+			var request = putRequestOf(bucketName, "conditional", "x", null);
+			request.putCustomRequestHeader("If-None-Match", "*");
+			altClient.putObject(request);
+		});
+		checkAccess(unexpected, "헤더 없음", false, () -> altClient.putObject(bucketName, "plain", "x"));
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyOperatorsMore() {
+		var client = getClient();
+		var altId = getWrongOwner();
+		var conditions = new LinkedHashMap<String, JsonObject>();
+		conditions.put("ArnNotEquals 다른 계정",
+				conditionOf("ArnNotEquals", "aws:PrincipalArn", "arn:aws:iam::111122223333:root"));
+		conditions.put("ArnNotLike 서브 사용자 계정",
+				conditionOf("ArnNotLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":*"));
+		conditions.put("DateEquals 과거", conditionOf("DateEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z"));
+		conditions.put("DateNotEquals 과거", conditionOf("DateNotEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z"));
+		// 키가 없으면 ForAllValues 는 참이다. 태그 없는 업로드는 허용된다
+		conditions.put("ForAllValues 태그 없음",
+				jsonObjectOf("ForAllValues:StringEquals", jsonObjectOf("s3:RequestObjectTagKeys", List.of("a"))));
+		// IfExists 는 키가 없으면 참이다
+		conditions.put("StringNotEqualsIfExists 헤더 없음",
+				conditionOf("StringNotEqualsIfExists", "s3:x-amz-storage-class", "GLACIER"));
+		var allowed = List.of("ArnNotEquals 다른 계정", "DateNotEquals 과거", "ForAllValues 태그 없음",
+				"StringNotEqualsIfExists 헤더 없음");
+		var putCases = List.of("ForAllValues 태그 없음", "StringNotEqualsIfExists 헤더 없음");
+
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : conditions.entrySet()) {
+			var bucketName = createBucket(client, 126);
+			client.putObject(bucketName, "k", "x");
+			var action = putCases.contains(entry.getKey()) ? "s3:PutObject" : "s3:GetObject";
+			putPolicy(client, bucketName, with(statementOf("Allow", action, arnOf(bucketName + "/*")),
+					MainData.POLICY_CONDITION, entry.getValue()));
+			buckets.put(entry.getKey(), bucketName);
+		}
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var label = entry.getKey();
+			var bucketName = entry.getValue();
+			var altClient = getAltClient();
+			Executable call = putCases.contains(label)
+					? () -> altClient.putObject(bucketName, "new", "x")
+					: () -> altClient.getObject(bucketName, "k").close();
+			checkAccess(unexpected, label, allowed.contains(label), call);
+		}
+		assertEquals(List.of(), unexpected);
+	}
+	// endregion
 }

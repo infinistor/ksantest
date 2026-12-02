@@ -4248,3 +4248,478 @@ func TestBucketPolicyIpv6(t *testing.T) {
 	}
 	assertNoUnexpected(t, unexpected)
 }
+
+// region 액션·조건 보충 (AWS 실측 기준)
+
+// 설정이 없어서 나는 오류(errorCode)는 권한 판정을 통과한 것으로 본다
+func ignoringPolicyError(errorCode string, call func(ctx context.Context) error) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		err := call(ctx)
+		var apiErr smithy.APIError
+		if err != nil && errors.As(err, &apiErr) && apiErr.ErrorCode() == errorCode {
+			return nil
+		}
+		return err
+	}
+}
+
+// 버킷 설정 액션과 그 액션으로 판정되는 서브 사용자의 요청
+const policyCallTimeout = 30 * time.Second
+
+type policyActionCall struct {
+	action string
+	call   func() error
+}
+
+func bucketConfigCalls(client *s3.Client, bucket string) []policyActionCall {
+	b := aws.String(bucket)
+	calls := []struct {
+		action string
+		call   func(ctx context.Context) error
+	}{
+		{"s3:GetBucketWebsite", ignoringPolicyError("NoSuchWebsiteConfiguration", func(ctx context.Context) error {
+			_, err := client.GetBucketWebsite(ctx, &s3.GetBucketWebsiteInput{Bucket: b})
+			return err
+		})},
+		{"s3:PutBucketWebsite", func(ctx context.Context) error {
+			_, err := client.PutBucketWebsite(ctx, &s3.PutBucketWebsiteInput{Bucket: b,
+				WebsiteConfiguration: &types.WebsiteConfiguration{IndexDocument: &types.IndexDocument{Suffix: aws.String("index.html")}}})
+			return err
+		}},
+		{"s3:DeleteBucketWebsite", func(ctx context.Context) error {
+			_, err := client.DeleteBucketWebsite(ctx, &s3.DeleteBucketWebsiteInput{Bucket: b})
+			return err
+		}},
+		{"s3:GetBucketLogging", func(ctx context.Context) error {
+			_, err := client.GetBucketLogging(ctx, &s3.GetBucketLoggingInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutBucketLogging", func(ctx context.Context) error {
+			_, err := client.PutBucketLogging(ctx, &s3.PutBucketLoggingInput{Bucket: b, BucketLoggingStatus: &types.BucketLoggingStatus{}})
+			return err
+		}},
+		{"s3:GetBucketNotification", func(ctx context.Context) error {
+			_, err := client.GetBucketNotificationConfiguration(ctx, &s3.GetBucketNotificationConfigurationInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutBucketNotification", func(ctx context.Context) error {
+			_, err := client.PutBucketNotificationConfiguration(ctx, &s3.PutBucketNotificationConfigurationInput{Bucket: b,
+				NotificationConfiguration: &types.NotificationConfiguration{}})
+			return err
+		}},
+		{"s3:GetReplicationConfiguration", ignoringPolicyError("ReplicationConfigurationNotFoundError", func(ctx context.Context) error {
+			_, err := client.GetBucketReplication(ctx, &s3.GetBucketReplicationInput{Bucket: b})
+			return err
+		})},
+		{"s3:GetBucketOwnershipControls", func(ctx context.Context) error {
+			_, err := client.GetBucketOwnershipControls(ctx, &s3.GetBucketOwnershipControlsInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutBucketOwnershipControls", func(ctx context.Context) error {
+			_, err := client.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{Bucket: b,
+				OwnershipControls: &types.OwnershipControls{Rules: []types.OwnershipControlsRule{{ObjectOwnership: types.ObjectOwnershipBucketOwnerEnforced}}}})
+			return err
+		}},
+		{"s3:GetBucketPublicAccessBlock", func(ctx context.Context) error {
+			_, err := client.GetPublicAccessBlock(ctx, &s3.GetPublicAccessBlockInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutBucketPublicAccessBlock", func(ctx context.Context) error {
+			_, err := client.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{Bucket: b,
+				PublicAccessBlockConfiguration: &types.PublicAccessBlockConfiguration{BlockPublicAcls: aws.Bool(false), IgnorePublicAcls: aws.Bool(false),
+					BlockPublicPolicy: aws.Bool(false), RestrictPublicBuckets: aws.Bool(false)}})
+			return err
+		}},
+		{"s3:GetBucketPolicyStatus", func(ctx context.Context) error {
+			_, err := client.GetBucketPolicyStatus(ctx, &s3.GetBucketPolicyStatusInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutBucketVersioning", func(ctx context.Context) error {
+			_, err := client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{Bucket: b,
+				VersioningConfiguration: &types.VersioningConfiguration{Status: types.BucketVersioningStatusEnabled}})
+			return err
+		}},
+		{"s3:GetInventoryConfiguration", func(ctx context.Context) error {
+			_, err := client.ListBucketInventoryConfigurations(ctx, &s3.ListBucketInventoryConfigurationsInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutInventoryConfiguration", func(ctx context.Context) error {
+			_, err := client.PutBucketInventoryConfiguration(ctx, &s3.PutBucketInventoryConfigurationInput{Bucket: b, Id: aws.String("inventory"),
+				InventoryConfiguration: &types.InventoryConfiguration{Id: aws.String("inventory"), IsEnabled: aws.Bool(false),
+					IncludedObjectVersions: types.InventoryIncludedObjectVersionsCurrent,
+					Schedule:               &types.InventorySchedule{Frequency: types.InventoryFrequencyDaily},
+					Destination: &types.InventoryDestination{S3BucketDestination: &types.InventoryS3BucketDestination{
+						Bucket: aws.String(bucketARN(bucket)), Format: types.InventoryFormatCsv}}}})
+			return err
+		}},
+		{"s3:GetMetricsConfiguration", func(ctx context.Context) error {
+			_, err := client.ListBucketMetricsConfigurations(ctx, &s3.ListBucketMetricsConfigurationsInput{Bucket: b})
+			return err
+		}},
+		{"s3:PutMetricsConfiguration", func(ctx context.Context) error {
+			_, err := client.PutBucketMetricsConfiguration(ctx, &s3.PutBucketMetricsConfigurationInput{Bucket: b, Id: aws.String("metrics"),
+				MetricsConfiguration: &types.MetricsConfiguration{Id: aws.String("metrics")}})
+			return err
+		}},
+	}
+	// 답하지 않는 서버에서 멈추지 않도록 요청마다 제한 시간을 둔다
+	result := make([]policyActionCall, len(calls))
+	for i, c := range calls {
+		call := c.call
+		result[i] = policyActionCall{c.action, func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), policyCallTimeout)
+			defer cancel()
+			return call(ctx)
+		}}
+	}
+	return result
+}
+
+func TestBucketPolicyBucketConfigActionsExtra(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	// 액션마다 그 액션 하나만 허용한 버킷을 만든다. 아무 설정 액션도 허용하지 않은 버킷과 비교한다
+	none := s.bucket(t, 119)
+	putPolicyStatements(t, s, none, effectStatement(s, "Allow", "s3:GetObject", bucketARN(none)+"/*", nil))
+	var actions []string
+	for _, c := range bucketConfigCalls(s.client, none) {
+		actions = append(actions, c.action)
+	}
+	buckets := make([]string, len(actions))
+	for i, action := range actions {
+		bucket := s.bucket(t, 119)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", action, bucketARN(bucket), nil))
+		buckets[i] = bucket
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	noneCalls := bucketConfigCalls(s3Client(s.cfg, s.cfg.Alt), none)
+	for i, action := range actions {
+		allowedCalls := bucketConfigCalls(s3Client(s.cfg, s.cfg.Alt), buckets[i])
+		checkAccess(&unexpected, action, true, allowedCalls[i].call)
+		checkAccess(&unexpected, action+" 허용 없음", false, noneCalls[i].call)
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyDeleteBucket(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	// 다른 사용자도 s3:DeleteBucket 을 받으면 빈 버킷을 지울 수 있다
+	allowed := s.bucket(t, 120)
+	denied := s.bucket(t, 120)
+	putPolicyStatements(t, s, allowed, effectStatement(s, "Allow", "s3:DeleteBucket", bucketARN(allowed), nil))
+	putPolicyStatements(t, s, denied, effectStatement(s, "Allow", "s3:GetObject", bucketARN(denied)+"/*", nil))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	deleteBucket := func(client *s3.Client, bucket string) func() error {
+		return func() error {
+			_, err := client.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String(bucket)})
+			return err
+		}
+	}
+	checkAccess(&unexpected, "허용 없음", false, deleteBucket(s3Client(s.cfg, s.cfg.Alt), denied))
+	checkAccess(&unexpected, "DeleteBucket 허용", true, deleteBucket(s3Client(s.cfg, s.cfg.Alt), allowed))
+	assertNoUnexpected(t, unexpected)
+	_, err := s.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String(allowed)})
+	assertS3Error(t, err, 404, "NoSuchBucket")
+}
+
+func TestBucketPolicyDeleteObjects(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	bucket := s.bucket(t, 121)
+	for _, key := range []string{"a/1", "b/1"} {
+		put(t, s, bucket, key, "x", nil)
+	}
+	// DeleteObjects 는 키마다 s3:DeleteObject 로 판정한다
+	putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:DeleteObject", bucketARN(bucket)+"/a/*", nil))
+	waitPolicyPropagation(s)
+
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	var response *s3.DeleteObjectsOutput
+	for attempt := 0; attempt <= accessRetryCount; attempt++ {
+		out, err := alt.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(bucket), Delete: &types.Delete{Objects: []types.ObjectIdentifier{
+			{Key: aws.String("a/1")}, {Key: aws.String("b/1")}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response = out
+		if len(response.Deleted) != 0 {
+			break
+		}
+		time.Sleep(accessRetryDelay)
+	}
+	deleted := []string{}
+	for _, object := range response.Deleted {
+		deleted = append(deleted, aws.ToString(object.Key))
+	}
+	errorList := []string{}
+	for _, e := range response.Errors {
+		errorList = append(errorList, aws.ToString(e.Key)+" "+aws.ToString(e.Code))
+	}
+	if !reflect.DeepEqual(deleted, []string{"a/1"}) {
+		t.Errorf("Deleted = %q, want [a/1]", deleted)
+	}
+	if !reflect.DeepEqual(errorList, []string{"b/1 AccessDenied"}) {
+		t.Errorf("Errors = %q, want [b/1 AccessDenied]", errorList)
+	}
+	listed, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{}
+	for _, object := range listed.Contents {
+		keys = append(keys, aws.ToString(object.Key))
+	}
+	if !reflect.DeepEqual(keys, []string{"b/1"}) {
+		t.Errorf("keys = %q, want [b/1]", keys)
+	}
+}
+
+func TestBucketPolicyVersionActionsMore(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	// 버전을 지정한 요청은 버전 액션으로 판정한다
+	cases := []struct {
+		label   string
+		actions []string
+	}{
+		{"copy GetObject", []string{"s3:GetObject", "s3:PutObject"}},
+		{"copy GetObjectVersion", []string{"s3:GetObjectVersion", "s3:PutObject"}},
+		{"tagging DeleteObjectTagging", []string{"s3:DeleteObjectTagging"}},
+		{"tagging DeleteObjectVersionTagging", []string{"s3:DeleteObjectVersionTagging"}},
+		{"acl PutObjectAcl", []string{"s3:PutObjectAcl"}},
+		{"acl PutObjectVersionAcl", []string{"s3:PutObjectVersionAcl"}},
+	}
+	buckets := make([]string, len(cases))
+	versions := make([]*string, len(cases))
+	for i, c := range cases {
+		bucket := ownershipBucket(t, s, types.ObjectOwnershipObjectWriter, 122)
+		enableVersioning(t, s, bucket)
+		var tagging *string
+		if strings.HasPrefix(c.label, "tagging") {
+			tagging = aws.String("a=b")
+		}
+		first, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("k"), Body: strings.NewReader("v1"), Tagging: tagging})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := putObjectErr(s.client, bucket, "k", "v2", func(input *s3.PutObjectInput) { input.Tagging = tagging }); err != nil {
+			t.Fatal(err)
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", c.actions, bucketARN(bucket)+"/*", nil))
+		buckets[i] = bucket
+		versions[i] = first.VersionId
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		label, bucket, versionID := c.label, buckets[i], versions[i]
+		versionAction := strings.HasSuffix(label, "Version") || strings.HasSuffix(label, "VersionTagging") || strings.HasSuffix(label, "VersionAcl")
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		var byVersion, current func() error
+		switch {
+		case strings.HasPrefix(label, "copy"):
+			copyTo := func(source *string, key string) func() error {
+				return func() error {
+					_, err := alt.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), CopySource: source})
+					return err
+				}
+			}
+			byVersion = copyTo(copySource(bucket, "k", aws.ToString(versionID)), "copy1")
+			current = copyTo(copySource(bucket, "k", ""), "copy2")
+		case strings.HasPrefix(label, "tagging"):
+			deleteTagging := func(version *string) func() error {
+				return func() error {
+					_, err := alt.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(bucket), Key: aws.String("k"), VersionId: version})
+					return err
+				}
+			}
+			byVersion = deleteTagging(versionID)
+			current = deleteTagging(nil)
+		default:
+			putACL := func(version *string) func() error {
+				return func() error {
+					_, err := alt.PutObjectAcl(ctx, &s3.PutObjectAclInput{Bucket: aws.String(bucket), Key: aws.String("k"), VersionId: version, ACL: types.ObjectCannedACLPrivate})
+					return err
+				}
+			}
+			byVersion = putACL(versionID)
+			current = putACL(nil)
+		}
+		checkAccess(&unexpected, label+" 버전 지정", versionAction, byVersion)
+		checkAccess(&unexpected, label+" 최신", !versionAction, current)
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyCopyTagging(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	ctx := context.Background()
+	// 태그가 있는 원본을 태그째 복사하려면 s3:GetObjectTagging 과 s3:PutObjectTagging 이 모두 필요하다
+	cases := []struct {
+		label   string
+		actions []string
+	}{
+		{"Get·Put", []string{"s3:GetObject", "s3:PutObject"}},
+		{"+GetObjectTagging", []string{"s3:GetObject", "s3:PutObject", "s3:GetObjectTagging"}},
+		{"+PutObjectTagging", []string{"s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"}},
+		{"+둘 다", []string{"s3:GetObject", "s3:PutObject", "s3:GetObjectTagging", "s3:PutObjectTagging"}},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		bucket := s.bucket(t, 123)
+		if err := putObjectErr(s.client, bucket, "tagged", "x", func(input *s3.PutObjectInput) { input.Tagging = aws.String("a=b") }); err != nil {
+			t.Fatal(err)
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", c.actions, bucketARN(bucket)+"/*", nil))
+		buckets[i] = bucket
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, c.label+" 태그 복사", c.label == "+둘 다", func() error {
+			_, err := alt.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String("copy"), CopySource: copySource(bucket, "tagged", "")})
+			return err
+		})
+		// 태그를 바꿔 넣으면(태그 없이) 태그 권한이 필요 없다
+		checkAccess(&unexpected, c.label+" 태그 REPLACE", true, func() error {
+			_, err := alt.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String("replace"), CopySource: copySource(bucket, "tagged", ""),
+				TaggingDirective: types.TaggingDirectiveReplace})
+			return err
+		})
+	}
+	assertNoUnexpected(t, unexpected)
+	tags, err := s.client.GetObjectTagging(ctx, &s3.GetObjectTaggingInput{Bucket: aws.String(buckets[len(cases)-1]), Key: aws.String("copy")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tags.TagSet) != 1 || aws.ToString(tags.TagSet[0].Key) != "a" || aws.ToString(tags.TagSet[0].Value) != "b" {
+		t.Fatalf("TagSet = %v, want [a=b]", tags.TagSet)
+	}
+}
+
+func TestBucketPolicyResourceAccount(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	// 리소스(버킷)를 가진 계정으로 판정한다
+	owner, other := aws.ToString(s.owner()), aws.ToString(s.wrongOwner())
+	cases := []struct {
+		label     string
+		condition map[string]any
+	}{
+		{"aws:ResourceAccount 소유자", policyConditionOf("StringEquals", "aws:ResourceAccount", owner)},
+		{"s3:ResourceAccount 소유자", policyConditionOf("StringEquals", "s3:ResourceAccount", owner)},
+		{"aws:ResourceAccount 다른 계정", policyConditionOf("StringEquals", "aws:ResourceAccount", other)},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		bucket := s.bucket(t, 124)
+		put(t, s, bucket, "k", "x", nil)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/*", map[string]any{"Condition": c.condition}))
+		buckets[i] = bucket
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, c.label, strings.HasSuffix(c.label, "소유자"), func() error { return getObjectErr(alt, bucket, "k", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyConditionalWriteKey(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	bucket := s.bucket(t, 125)
+	// s3:if-none-match 가 없는 업로드를 거부해 조건부 쓰기만 받는다
+	putPolicyStatements(t, s, bucket,
+		effectStatement(s, "Allow", "s3:PutObject", bucketARN(bucket)+"/*", nil),
+		effectStatement(s, "Deny", "s3:PutObject", bucketARN(bucket)+"/*",
+			map[string]any{"Condition": policyConditionOf("Null", "s3:if-none-match", "true")}))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "If-None-Match:*", true, func() error {
+		return putObjectErr(alt, bucket, "conditional", "x", func(input *s3.PutObjectInput) { input.IfNoneMatch = aws.String("*") })
+	})
+	checkAccess(&unexpected, "헤더 없음", false, func() error { return putObjectErr(alt, bucket, "plain", "x", nil) })
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyOperatorsMore(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	altID := aws.ToString(s.wrongOwner())
+	cases := []struct {
+		label     string
+		condition map[string]any
+		allowed   bool
+		put       bool
+	}{
+		{"ArnNotEquals 다른 계정", policyConditionOf("ArnNotEquals", "aws:PrincipalArn", "arn:aws:iam::111122223333:root"), true, false},
+		{"ArnNotLike 서브 사용자 계정", policyConditionOf("ArnNotLike", "aws:PrincipalArn", "arn:aws:iam::"+altID+":*"), false, false},
+		{"DateEquals 과거", policyConditionOf("DateEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z"), false, false},
+		{"DateNotEquals 과거", policyConditionOf("DateNotEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z"), true, false},
+		// 키가 없으면 ForAllValues 는 참이다. 태그 없는 업로드는 허용된다
+		{"ForAllValues 태그 없음", policyConditionOf("ForAllValues:StringEquals", "s3:RequestObjectTagKeys", []string{"a"}), true, true},
+		// IfExists 는 키가 없으면 참이다
+		{"StringNotEqualsIfExists 헤더 없음", policyConditionOf("StringNotEqualsIfExists", "s3:x-amz-storage-class", "GLACIER"), true, true},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		bucket := s.bucket(t, 126)
+		put(t, s, bucket, "k", "x", nil)
+		action := "s3:GetObject"
+		if c.put {
+			action = "s3:PutObject"
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", action, bucketARN(bucket)+"/*", map[string]any{"Condition": c.condition}))
+		buckets[i] = bucket
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		call := func() error { return getObjectErr(alt, bucket, "k", "") }
+		if c.put {
+			call = func() error { return putObjectErr(alt, bucket, "new", "x", nil) }
+		}
+		checkAccess(&unexpected, c.label, c.allowed, call)
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+// endregion

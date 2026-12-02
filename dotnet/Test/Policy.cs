@@ -4258,5 +4258,359 @@ namespace s3tests.Test
 			Assert.Empty(unexpected);
 		}
 		#endregion
+
+		#region 액션·조건 보충 (AWS 실측 기준)
+
+		/// <summary>설정이 없어서 나는 오류(errorCode)는 권한 판정을 통과한 것으로 본다</summary>
+		private static Action Ignoring(string errorCode, Action call) => () =>
+		{
+			try { call(); }
+			catch (AggregateException e) when (e.InnerException is AmazonS3Exception s3 && s3.ErrorCode == errorCode) { }
+		};
+
+		/// <summary>버킷 설정 액션과 그 액션으로 판정되는 서브 사용자의 요청</summary>
+		private static List<(string Action, Action Call)> BucketConfigCalls(S3Client client, string bucketName) =>
+		[
+			("s3:GetBucketWebsite", Ignoring("NoSuchWebsiteConfiguration", () => client.GetBucketWebsite(bucketName))),
+			("s3:PutBucketWebsite", () => client.PutBucketWebsite(bucketName, new WebsiteConfiguration() { IndexDocumentSuffix = "index.html" })),
+			("s3:DeleteBucketWebsite", () => client.DeleteBucketWebsite(bucketName)),
+			("s3:GetBucketLogging", () => client.GetBucketLogging(bucketName)),
+			("s3:PutBucketLogging", () => client.PutBucketLogging(bucketName, new S3BucketLoggingConfig())),
+			("s3:GetBucketNotification", () => client.GetBucketNotificationConfiguration(bucketName)),
+			("s3:PutBucketNotification", () => client.PutBucketNotificationConfiguration(bucketName)),
+			("s3:GetReplicationConfiguration", Ignoring("ReplicationConfigurationNotFoundError", () => client.GetBucketReplication(bucketName))),
+			("s3:GetBucketOwnershipControls", () => client.GetBucketOwnershipControls(bucketName)),
+			("s3:PutBucketOwnershipControls", () => client.PutBucketOwnershipControls(bucketName, new OwnershipControls()
+			{
+				Rules = [new OwnershipControlsRule { ObjectOwnership = ObjectOwnership.BucketOwnerEnforced }]
+			})),
+			("s3:GetBucketPublicAccessBlock", () => client.GetPublicAccessBlock(bucketName)),
+			("s3:PutBucketPublicAccessBlock", () => client.PutPublicAccessBlock(bucketName, new PublicAccessBlockConfiguration()
+			{
+				BlockPublicAcls = false,
+				IgnorePublicAcls = false,
+				BlockPublicPolicy = false,
+				RestrictPublicBuckets = false,
+			})),
+			("s3:GetBucketPolicyStatus", () => client.GetBucketPolicyStatus(bucketName)),
+			("s3:PutBucketVersioning", () => client.PutBucketVersioning(bucketName, status: VersionStatus.Enabled)),
+			("s3:GetInventoryConfiguration", () => client.ListBucketInventoryConfigurations(bucketName)),
+			("s3:PutInventoryConfiguration", () => client.PutBucketInventoryConfiguration(bucketName, new InventoryConfiguration()
+			{
+				InventoryId = "inventory",
+				IsEnabled = false,
+				IncludedObjectVersions = InventoryIncludedObjectVersions.Current,
+				Schedule = new InventorySchedule() { Frequency = InventoryFrequency.Daily },
+				Destination = new InventoryDestination()
+				{
+					S3BucketDestination = new InventoryS3BucketDestination()
+					{
+						BucketName = S3Utils.MakeArnResource(bucketName),
+						InventoryFormat = InventoryFormat.CSV,
+					},
+				},
+			})),
+			("s3:GetMetricsConfiguration", () => client.ListBucketMetricsConfigurations(bucketName)),
+			("s3:PutMetricsConfiguration", () => client.PutBucketMetricsConfiguration(bucketName, "metrics",
+				new MetricsConfiguration() { MetricsId = "metrics" })),
+		];
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "웹사이트·로깅·알림·복제·소유권·공개 차단·인벤토리·메트릭 등 버킷 설정 액션을 하나씩 허용하면 그 요청만 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyBucketConfigActionsExtra()
+		{
+			TestId = 119;
+			var client = GetClient();
+			// 액션마다 그 액션 하나만 허용한 버킷을 만든다. 아무 설정 액션도 허용하지 않은 버킷과 비교한다
+			var none = GetNewBucket(client);
+			PutPolicy(client, none, Statement("Allow", "s3:GetObject", ObjectArn(none)));
+			var buckets = new List<(string Action, string BucketName)>();
+			foreach (var (action, _) in BucketConfigCalls(client, none))
+			{
+				var bucketName = GetNewBucket(client);
+				PutPolicy(client, bucketName, Statement("Allow", action, S3Utils.MakeArnResource(bucketName)));
+				buckets.Add((action, bucketName));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var noneCalls = BucketConfigCalls(GetAltClient(), none);
+			foreach (var (action, bucketName) in buckets)
+			{
+				CheckAccess(unexpected, action, true, BucketConfigCalls(GetAltClient(), bucketName).First(c => c.Action == action).Call);
+				CheckAccess(unexpected, action + " 허용 없음", false, noneCalls.First(c => c.Action == action).Call);
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "다른 사용자도 s3:DeleteBucket 을 받으면 빈 버킷을 지울 수 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyDeleteBucket()
+		{
+			TestId = 120;
+			var client = GetClient();
+			// 다른 사용자도 s3:DeleteBucket 을 받으면 빈 버킷을 지울 수 있다
+			var allowed = GetNewBucket(client);
+			var denied = GetNewBucket(client);
+			PutPolicy(client, allowed, Statement("Allow", "s3:DeleteBucket", S3Utils.MakeArnResource(allowed)));
+			PutPolicy(client, denied, Statement("Allow", "s3:GetObject", ObjectArn(denied)));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "허용 없음", false, () => altClient.DeleteBucket(denied));
+			var allowedClient = GetAltClient();
+			CheckAccess(unexpected, "DeleteBucket 허용", true, () => allowedClient.DeleteBucket(allowed));
+			Assert.Empty(unexpected);
+			// .NET SDK 의 GetBucketPolicy 는 404 에도 예외를 던지지 않아 목록 조회로 본다
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_BUCKET, () => client.ListObjectsV2(allowed));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "DeleteObjects 는 키마다 s3:DeleteObject 로 판정해 허용한 키만 지우는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyDeleteObjects()
+		{
+			TestId = 121;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			foreach (var key in new[] { "a/1", "b/1" })
+				client.PutObject(bucketName, key, body: "x");
+			// DeleteObjects 는 키마다 s3:DeleteObject 로 판정한다
+			PutPolicy(client, bucketName, Statement("Allow", "s3:DeleteObject", ObjectArn(bucketName, "a/*")));
+			WaitPolicyPropagation();
+
+			var altClient = GetAltClient();
+			DeleteObjectsResponse response = null;
+			for (int attempt = 0; attempt <= AccessRetryCount; attempt++)
+			{
+				response = DeleteObjectsResponseOf(altClient, bucketName, [new() { Key = "a/1" }, new() { Key = "b/1" }]);
+				if (response.DeletedObjects != null && response.DeletedObjects.Count > 0) break;
+				System.Threading.Thread.Sleep(AccessRetryDelayMs);
+			}
+			var deleted = (response.DeletedObjects ?? []).ConvertAll(d => d.Key);
+			var errors = (response.DeleteErrors ?? []).ConvertAll(e => $"{e.Key} {e.Code}");
+			Assert.Equal(["a/1"], deleted);
+			Assert.Equal(["b/1 " + MainData.ACCESS_DENIED], errors);
+			Assert.Equal(["b/1"], GetKeys(client.ListObjectsV2(bucketName)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "버전을 지정한 복사·태그 삭제·ACL 변경은 GetObjectVersion 등 버전 액션으로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyVersionActionsMore()
+		{
+			TestId = 122;
+			var client = GetClient();
+			// 버전을 지정한 요청은 버전 액션으로 판정한다
+			var cases = new List<(string Label, string[] Actions)>()
+			{
+				("copy GetObject", ["s3:GetObject", "s3:PutObject"]),
+				("copy GetObjectVersion", ["s3:GetObjectVersion", "s3:PutObject"]),
+				("tagging DeleteObjectTagging", ["s3:DeleteObjectTagging"]),
+				("tagging DeleteObjectVersionTagging", ["s3:DeleteObjectVersionTagging"]),
+				("acl PutObjectAcl", ["s3:PutObjectAcl"]),
+				("acl PutObjectVersionAcl", ["s3:PutObjectVersionAcl"]),
+			};
+			var buckets = new List<(string Label, string BucketName, string VersionId)>();
+			foreach (var (label, actions) in cases)
+			{
+				var bucketName = GetNewBucketCannedAcl(client);
+				client.PutBucketVersioning(bucketName, status: VersionStatus.Enabled);
+				var tagging = label.StartsWith("tagging") ? TagsOf("a=b") : null;
+				var versionId = client.PutObject(bucketName, "k", body: "v1", tagSet: tagging).VersionId;
+				client.PutObject(bucketName, "k", body: "v2", tagSet: tagging);
+				PutPolicy(client, bucketName, Statement("Allow", new JArray(actions), ObjectArn(bucketName)));
+				buckets.Add((label, bucketName, versionId));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName, versionId) in buckets)
+			{
+				var versionAction = label.EndsWith("Version") || label.EndsWith("VersionTagging") || label.EndsWith("VersionAcl");
+				var altClient = GetAltClient();
+				Action byVersion;
+				Action current;
+				if (label.StartsWith("copy"))
+				{
+					byVersion = () => altClient.CopyObject(bucketName, "k", bucketName, "copy1", versionId: versionId);
+					current = () => altClient.CopyObject(bucketName, "k", bucketName, "copy2");
+				}
+				else if (label.StartsWith("tagging"))
+				{
+					byVersion = () => altClient.DeleteObjectTagging(bucketName, "k", versionId);
+					current = () => altClient.DeleteObjectTagging(bucketName, "k");
+				}
+				else
+				{
+					byVersion = () => altClient.PutObjectACL(bucketName, "k", acl: S3CannedACL.Private, versionId: versionId);
+					current = () => altClient.PutObjectACL(bucketName, "k", acl: S3CannedACL.Private);
+				}
+				CheckAccess(unexpected, label + " 버전 지정", versionAction, byVersion);
+				CheckAccess(unexpected, label + " 최신", !versionAction, current);
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "태그가 있는 원본을 태그째 복사하려면 s3:GetObjectTagging 과 s3:PutObjectTagging 이 모두 필요하고, 태그를 REPLACE 하면 필요 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyCopyTagging()
+		{
+			TestId = 123;
+			var client = GetClient();
+			// 태그가 있는 원본을 태그째 복사하려면 s3:GetObjectTagging 과 s3:PutObjectTagging 이 모두 필요하다
+			var cases = new List<(string Label, string[] Actions)>()
+			{
+				("Get·Put", ["s3:GetObject", "s3:PutObject"]),
+				("+GetObjectTagging", ["s3:GetObject", "s3:PutObject", "s3:GetObjectTagging"]),
+				("+PutObjectTagging", ["s3:GetObject", "s3:PutObject", "s3:PutObjectTagging"]),
+				("+둘 다", ["s3:GetObject", "s3:PutObject", "s3:GetObjectTagging", "s3:PutObjectTagging"]),
+			};
+			var buckets = new List<(string Label, string BucketName)>();
+			foreach (var (label, actions) in cases)
+			{
+				var bucketName = GetNewBucket(client);
+				client.PutObject(bucketName, "tagged", body: "x", tagSet: TagsOf("a=b"));
+				PutPolicy(client, bucketName, Statement("Allow", new JArray(actions), ObjectArn(bucketName)));
+				buckets.Add((label, bucketName));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName) in buckets)
+			{
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, label + " 태그 복사", label == "+둘 다",
+					() => altClient.CopyObject(bucketName, "tagged", bucketName, "copy"));
+				// 태그를 바꿔 넣으면(태그 없이) 태그 권한이 필요 없다
+				CheckAccess(unexpected, label + " 태그 REPLACE", true,
+					() => altClient.CopyObject(bucketName, "tagged", bucketName, "replace", taggingDirective: TaggingDirective.REPLACE));
+			}
+			Assert.Empty(unexpected);
+			var tagged = buckets.First(b => b.Label == "+둘 다").BucketName;
+			var tagSet = client.GetObjectTagging(tagged, "copy").Tagging;
+			Assert.Single(tagSet);
+			Assert.Equal("a", tagSet[0].Key);
+			Assert.Equal("b", tagSet[0].Value);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "aws:ResourceAccount, s3:ResourceAccount 조건이 버킷을 가진 계정으로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyResourceAccount()
+		{
+			TestId = 124;
+			var client = GetClient();
+			// 리소스(버킷)를 가진 계정으로 판정한다
+			var conditions = new List<(string Label, JObject Condition)>()
+			{
+				("aws:ResourceAccount 소유자", Condition("StringEquals", "aws:ResourceAccount", Owner)),
+				("s3:ResourceAccount 소유자", Condition("StringEquals", "s3:ResourceAccount", Owner)),
+				("aws:ResourceAccount 다른 계정", Condition("StringEquals", "aws:ResourceAccount", WrongOwner)),
+			};
+			var buckets = new List<(string Label, string BucketName)>();
+			foreach (var (label, condition) in conditions)
+			{
+				var bucketName = GetNewBucket(client);
+				client.PutObject(bucketName, "k", body: "x");
+				PutPolicy(client, bucketName, Statement("Allow", "s3:GetObject", ObjectArn(bucketName), condition: condition));
+				buckets.Add((label, bucketName));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName) in buckets)
+			{
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, label, label.EndsWith("소유자"), () => altClient.GetObject(bucketName, "k"));
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "s3:if-none-match 가 없는 업로드를 거부하는 정책으로 조건부 쓰기(If-None-Match:*)만 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyConditionalWriteKey()
+		{
+			TestId = 125;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// s3:if-none-match 가 없는 업로드를 거부해 조건부 쓰기만 받는다
+			PutPolicy(client, bucketName, Statement("Allow", "s3:PutObject", ObjectArn(bucketName)),
+				Statement("Deny", "s3:PutObject", ObjectArn(bucketName), condition: Condition("Null", "s3:if-none-match", "true")));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "If-None-Match:*", true, () => altClient.PutObject(bucketName, "conditional", body: "x", ifNoneMatch: "*"));
+			CheckAccess(unexpected, "헤더 없음", false, () => altClient.PutObject(bucketName, "plain", body: "x"));
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "ArnNotEquals, ArnNotLike, DateEquals, DateNotEquals, ForAllValues, IfExists 연산자가 맞게 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBucketPolicyOperatorsMore()
+		{
+			TestId = 126;
+			var client = GetClient();
+			var altId = WrongOwner;
+			var conditions = new List<(string Label, JObject Condition)>()
+			{
+				("ArnNotEquals 다른 계정", Condition("ArnNotEquals", "aws:PrincipalArn", "arn:aws:iam::111122223333:root")),
+				("ArnNotLike 서브 사용자 계정", Condition("ArnNotLike", "aws:PrincipalArn", "arn:aws:iam::" + altId + ":*")),
+				("DateEquals 과거", Condition("DateEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z")),
+				("DateNotEquals 과거", Condition("DateNotEquals", "aws:CurrentTime", "2020-01-01T00:00:00Z")),
+				// 키가 없으면 ForAllValues 는 참이다. 태그 없는 업로드는 허용된다
+				("ForAllValues 태그 없음", Condition("ForAllValues:StringEquals", "s3:RequestObjectTagKeys", new JArray("a"))),
+				// IfExists 는 키가 없으면 참이다
+				("StringNotEqualsIfExists 헤더 없음", Condition("StringNotEqualsIfExists", "s3:x-amz-storage-class", "GLACIER")),
+			};
+			var allowed = new List<string>() { "ArnNotEquals 다른 계정", "DateNotEquals 과거", "ForAllValues 태그 없음", "StringNotEqualsIfExists 헤더 없음" };
+			var putCases = new List<string>() { "ForAllValues 태그 없음", "StringNotEqualsIfExists 헤더 없음" };
+
+			var buckets = new List<(string Label, string BucketName)>();
+			foreach (var (label, condition) in conditions)
+			{
+				var bucketName = GetNewBucket(client);
+				client.PutObject(bucketName, "k", body: "x");
+				var action = putCases.Contains(label) ? "s3:PutObject" : "s3:GetObject";
+				PutPolicy(client, bucketName, Statement("Allow", action, ObjectArn(bucketName), condition: condition));
+				buckets.Add((label, bucketName));
+			}
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName) in buckets)
+			{
+				var altClient = GetAltClient();
+				Action call = putCases.Contains(label)
+					? () => altClient.PutObject(bucketName, "new", body: "x")
+					: () => altClient.GetObject(bucketName, "k");
+				CheckAccess(unexpected, label, allowed.Contains(label), call);
+			}
+			Assert.Empty(unexpected);
+		}
+		#endregion
 	}
 }
