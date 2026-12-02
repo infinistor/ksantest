@@ -4723,3 +4723,103 @@ func TestBucketPolicyOperatorsMore(t *testing.T) {
 }
 
 // endregion
+
+// region 전역 조건 키·정책 변수 문법 (AWS 실측 기준)
+
+func TestBucketPolicyGlobalConditionKeys(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	region := policyRegion(s)
+	otherRegion := "us-west-1"
+	if region == "us-west-1" {
+		otherRegion = "eu-west-1"
+	}
+	// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다. 기대값: {서브 사용자, 익명}
+	cases := []struct {
+		label     string
+		condition map[string]any
+		expected  [2]bool
+	}{
+		{"PrincipalType Account", policyConditionOf("StringEquals", "aws:PrincipalType", "Account"), [2]bool{true, false}},
+		{"PrincipalType Anonymous", policyConditionOf("StringEquals", "aws:PrincipalType", "Anonymous"), [2]bool{false, true}},
+		{"PrincipalType User", policyConditionOf("StringEquals", "aws:PrincipalType", "User"), [2]bool{false, false}},
+		// 액세스 키 요청에는 MFA 키가 없다
+		{"MultiFactorAuthPresent Bool true", policyConditionOf("Bool", "aws:MultiFactorAuthPresent", "true"), [2]bool{false, false}},
+		{"MultiFactorAuthPresent BoolIfExists false", policyConditionOf("BoolIfExists", "aws:MultiFactorAuthPresent", "false"), [2]bool{true, true}},
+		{"MultiFactorAuthPresent Null true", policyConditionOf("Null", "aws:MultiFactorAuthPresent", "true"), [2]bool{true, true}},
+		{"PrincipalOrgID", policyConditionOf("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"), [2]bool{false, false}},
+		{"PrincipalIsAWSService false", policyConditionOf("Bool", "aws:PrincipalIsAWSService", "false"), [2]bool{true, false}},
+		{"SourceArn Null true", policyConditionOf("Null", "aws:SourceArn", "true"), [2]bool{true, true}},
+		{"RequestedRegion 요청 리전", policyConditionOf("StringEquals", "aws:RequestedRegion", region), [2]bool{true, true}},
+		{"RequestedRegion 다른 리전", policyConditionOf("StringEquals", "aws:RequestedRegion", otherRegion), [2]bool{false, false}},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		buckets[i] = createAnyPrincipalBucketWith(t, s, 127, c.condition)
+	}
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		public := freshAnonymousClient(s)
+		checkAccess(&unexpected, c.label+" 서브 사용자", c.expected[0], func() error { return getObjectErr(alt, bucket, "k", "") })
+		checkAccess(&unexpected, c.label+" 익명", c.expected[1], func() error { return getObjectErr(public, bucket, "k", "") })
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+func TestBucketPolicyVariableSpecialChars(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	altID := aws.ToString(s.wrongOwner())
+	// ${*}·${?}·${$} 는 글자 그대로, ${키, '기본값'} 은 키가 없을 때 기본값으로 바뀐다
+	cases := []struct {
+		variable string
+		keys     [2]string
+	}{
+		{"${*}", [2]string{"*/a", "x/a"}},
+		{"${?}", [2]string{"?/a", "x/a"}},
+		{"${$}", [2]string{"$/a", "x/a"}},
+		{"${aws:username, 'guest'}", [2]string{"guest/a", "other/a"}},
+	}
+	buckets := make([]string, len(cases))
+	for i, c := range cases {
+		bucket := s.bucket(t, 128)
+		for _, key := range c.keys {
+			put(t, s, bucket, key, "x", nil)
+		}
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", "s3:GetObject", bucketARN(bucket)+"/"+c.variable+"/*",
+			map[string]any{"Principal": altAccountPrincipal(s)}))
+		buckets[i] = bucket
+	}
+
+	// 조건 값의 정책 변수: 자기 ID 접두어만 목록을 볼 수 있다
+	listBucket := s.bucket(t, 128)
+	putPolicyStatements(t, s, listBucket, effectStatement(s, "Allow", "s3:ListBucket", bucketARN(listBucket),
+		map[string]any{"Principal": altAccountPrincipal(s), "Condition": policyConditionOf("StringLike", "s3:prefix", "${aws:userid}/*")}))
+	waitPolicyPropagation(s)
+
+	var unexpected []string
+	for i, c := range cases {
+		bucket := buckets[i]
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, c.variable+" "+c.keys[0], true, func() error { return getObjectErr(alt, bucket, c.keys[0], "") })
+		checkAccess(&unexpected, c.variable+" "+c.keys[1], false, func() error { return getObjectErr(alt, bucket, c.keys[1], "") })
+	}
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "s3:prefix 자기 ID", true, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(listBucket), Prefix: aws.String(altID + "/")})
+	})
+	checkAccess(&unexpected, "s3:prefix 다른 ID", false, func() error {
+		return listV2Err(alt, &s3.ListObjectsV2Input{Bucket: aws.String(listBucket), Prefix: aws.String("other/")})
+	})
+	assertNoUnexpected(t, unexpected)
+}
+
+// endregion

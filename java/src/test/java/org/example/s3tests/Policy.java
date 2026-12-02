@@ -1313,4 +1313,24 @@ class Policy {
 		test.testBucketPolicyOperatorsMore();
 		testV2.testBucketPolicyOperatorsMore();
 	}
+
+	/**
+	 * aws:PrincipalType·MultiFactorAuthPresent·PrincipalOrgID·PrincipalIsAWSService·SourceArn·RequestedRegion 전역 조건 키 확인
+	 */
+	@Test
+	@Tag("Condition")
+	void testBucketPolicyGlobalConditionKeys() {
+		test.testBucketPolicyGlobalConditionKeys();
+		testV2.testBucketPolicyGlobalConditionKeys();
+	}
+
+	/**
+	 * 정책 변수의 ${*}·${?}·${$}·기본값 문법과 조건 값의 정책 변수 확인
+	 */
+	@Test
+	@Tag("Variable")
+	void testBucketPolicyVariableSpecialChars() {
+		test.testBucketPolicyVariableSpecialChars();
+		testV2.testBucketPolicyVariableSpecialChars();
+	}
 }

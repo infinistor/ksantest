@@ -4612,5 +4612,100 @@ namespace s3tests.Test
 			Assert.Empty(unexpected);
 		}
 		#endregion
+
+		#region 전역 조건 키·정책 변수 문법 (AWS 실측 기준)
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Condition")]
+		[Trait(MainData.Explanation, "aws:PrincipalType, aws:MultiFactorAuthPresent, aws:PrincipalOrgID, aws:PrincipalIsAWSService, aws:SourceArn, aws:RequestedRegion 전역 조건 키가 서브 사용자와 익명 요청에서 맞게 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyGlobalConditionKeys()
+		{
+			TestId = 127;
+			var client = GetClient();
+			var region = RegionName;
+			var otherRegion = region == "us-west-1" ? "eu-west-1" : "us-west-1";
+			// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다. 라벨별 기대값: {서브 사용자, 익명}
+			var conditions = new List<(string Label, JObject Condition, bool Alt, bool Anonymous)>()
+			{
+				("PrincipalType Account", Condition("StringEquals", "aws:PrincipalType", "Account"), true, false),
+				("PrincipalType Anonymous", Condition("StringEquals", "aws:PrincipalType", "Anonymous"), false, true),
+				("PrincipalType User", Condition("StringEquals", "aws:PrincipalType", "User"), false, false),
+				// 액세스 키 요청에는 MFA 키가 없다
+				("MultiFactorAuthPresent Bool true", Condition("Bool", "aws:MultiFactorAuthPresent", "true"), false, false),
+				("MultiFactorAuthPresent BoolIfExists false", Condition("BoolIfExists", "aws:MultiFactorAuthPresent", "false"), true, true),
+				("MultiFactorAuthPresent Null true", Condition("Null", "aws:MultiFactorAuthPresent", "true"), true, true),
+				("PrincipalOrgID", Condition("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"), false, false),
+				("PrincipalIsAWSService false", Condition("Bool", "aws:PrincipalIsAWSService", "false"), true, false),
+				("SourceArn Null true", Condition("Null", "aws:SourceArn", "true"), true, true),
+				("RequestedRegion 요청 리전", Condition("StringEquals", "aws:RequestedRegion", region), true, true),
+				("RequestedRegion 다른 리전", Condition("StringEquals", "aws:RequestedRegion", otherRegion), false, false),
+			};
+
+			var buckets = new List<(string Label, string BucketName, bool Alt, bool Anonymous)>();
+			foreach (var (label, condition, alt, anonymous) in conditions)
+				buckets.Add((label, NewAnyPrincipalBucketWith(client, condition), alt, anonymous));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (label, bucketName, alt, anonymous) in buckets)
+			{
+				var altClient = GetAltClient();
+				var publicClient = GetPublicClient();
+				CheckAccess(unexpected, label + " 서브 사용자", alt, () => altClient.GetObject(bucketName, "k"));
+				CheckAccess(unexpected, label + " 익명", anonymous, () => publicClient.GetObject(bucketName, "k"));
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Variable")]
+		[Trait(MainData.Explanation, "${*}, ${?}, ${$} 는 글자 그대로, ${키, '기본값'} 은 키가 없을 때 기본값으로 바뀌고, 조건 값의 ${aws:userid} 도 요청한 주체로 바뀌는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyVariableSpecialChars()
+		{
+			TestId = 128;
+			var client = GetClient();
+			var altId = WrongOwner;
+			// ${*}·${?}·${$} 는 글자 그대로, ${키, '기본값'} 은 키가 없을 때 기본값으로 바뀐다
+			var cases = new List<(string Variable, string AllowedKey, string DeniedKey)>()
+			{
+				("${*}", "*/a", "x/a"),
+				("${?}", "?/a", "x/a"),
+				("${$}", "$/a", "x/a"),
+				("${aws:username, 'guest'}", "guest/a", "other/a"),
+			};
+			var buckets = new List<(string Variable, string BucketName, string AllowedKey, string DeniedKey)>();
+			foreach (var (variable, allowedKey, deniedKey) in cases)
+			{
+				var bucketName = GetNewBucket(client);
+				foreach (var key in new[] { allowedKey, deniedKey })
+					client.PutObject(bucketName, key, body: "x");
+				PutPolicy(client, bucketName,
+					Statement("Allow", "s3:GetObject", ObjectArn(bucketName, variable + "/*"), principal: AltAccountPrincipal()));
+				buckets.Add((variable, bucketName, allowedKey, deniedKey));
+			}
+
+			// 조건 값의 정책 변수: 자기 ID 접두어만 목록을 볼 수 있다
+			var listBucket = GetNewBucket(client);
+			PutPolicy(client, listBucket, Statement("Allow", "s3:ListBucket", S3Utils.MakeArnResource(listBucket),
+				principal: AltAccountPrincipal(), condition: Condition("StringLike", "s3:prefix", "${aws:userid}/*")));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			foreach (var (variable, bucketName, allowedKey, deniedKey) in buckets)
+			{
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, variable + " " + allowedKey, true, () => altClient.GetObject(bucketName, allowedKey));
+				CheckAccess(unexpected, variable + " " + deniedKey, false, () => altClient.GetObject(bucketName, deniedKey));
+			}
+			var listClient = GetAltClient();
+			CheckAccess(unexpected, "s3:prefix 자기 ID", true, () => listClient.ListObjectsV2(listBucket, prefix: altId + "/"));
+			CheckAccess(unexpected, "s3:prefix 다른 ID", false, () => listClient.ListObjectsV2(listBucket, prefix: "other/"));
+			Assert.Empty(unexpected);
+		}
+		#endregion
 	}
 }

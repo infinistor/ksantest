@@ -4369,3 +4369,141 @@ class TestPolicy(S3TestBase):
         assert unexpected == []
 
     # endregion
+
+    # region 전역 조건 키·정책 변수 문법 (AWS 실측 기준)
+
+    @pytest.mark.tag("Condition")
+    def test_bucket_policy_global_condition_keys(self):
+        client = self.get_client()
+        region = self.config.region_name
+        other_region = "eu-west-1" if region == "us-west-1" else "us-west-1"
+        # 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다
+        conditions = {
+            "PrincipalType Account": {"StringEquals": {"aws:PrincipalType": "Account"}},
+            "PrincipalType Anonymous": {"StringEquals": {"aws:PrincipalType": "Anonymous"}},
+            "PrincipalType User": {"StringEquals": {"aws:PrincipalType": "User"}},
+            # 액세스 키 요청에는 MFA 키가 없다
+            "MultiFactorAuthPresent Bool true": {"Bool": {"aws:MultiFactorAuthPresent": "true"}},
+            "MultiFactorAuthPresent BoolIfExists false": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}},
+            "MultiFactorAuthPresent Null true": {"Null": {"aws:MultiFactorAuthPresent": "true"}},
+            "PrincipalOrgID": {"StringEquals": {"aws:PrincipalOrgID": "o-a1b2c3d4e5"}},
+            "PrincipalIsAWSService false": {"Bool": {"aws:PrincipalIsAWSService": "false"}},
+            "SourceArn Null true": {"Null": {"aws:SourceArn": "true"}},
+            "RequestedRegion 요청 리전": {"StringEquals": {"aws:RequestedRegion": region}},
+            "RequestedRegion 다른 리전": {"StringEquals": {"aws:RequestedRegion": other_region}},
+        }
+
+        # 라벨별 기대값: (서브 사용자, 익명)
+        expected = {
+            "PrincipalType Account": (True, False),
+            "PrincipalType Anonymous": (False, True),
+            "PrincipalType User": (False, False),
+            "MultiFactorAuthPresent Bool true": (False, False),
+            "MultiFactorAuthPresent BoolIfExists false": (True, True),
+            "MultiFactorAuthPresent Null true": (True, True),
+            "PrincipalOrgID": (False, False),
+            "PrincipalIsAWSService false": (True, False),
+            "SourceArn Null true": (True, True),
+            "RequestedRegion 요청 리전": (True, True),
+            "RequestedRegion 다른 리전": (False, False),
+        }
+
+        buckets = {
+            label: self._create_any_principal_bucket_with(client, 127, condition)
+            for label, condition in conditions.items()
+        }
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for label, bucket_name in buckets.items():
+            alt_client = self.get_alt_client()
+            public_client = self.get_public_client()
+            self._check_access(
+                unexpected,
+                label + " 서브 사용자",
+                expected[label][0],
+                lambda b=bucket_name, c=alt_client: c.get_object(Bucket=b, Key="k"),
+            )
+            self._check_access(
+                unexpected,
+                label + " 익명",
+                expected[label][1],
+                lambda b=bucket_name, c=public_client: c.get_object(Bucket=b, Key="k"),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Variable")
+    def test_bucket_policy_variable_special_chars(self):
+        client = self.get_client()
+        alt_id = self.get_wrong_owner()
+        # ${*}·${?}·${$} 는 글자 그대로, ${키, '기본값'} 은 키가 없을 때 기본값으로 바뀐다
+        cases = {
+            "${*}": ["*/a", "x/a"],
+            "${?}": ["?/a", "x/a"],
+            "${$}": ["$/a", "x/a"],
+            "${aws:username, 'guest'}": ["guest/a", "other/a"],
+        }
+        buckets = {}
+        for variable, keys in cases.items():
+            bucket_name = self.create_bucket(client, 128)
+            for key in keys:
+                client.put_object(Bucket=bucket_name, Key=key, Body=b"x")
+            self._put_policy(
+                client,
+                bucket_name,
+                self._statement(
+                    "Allow",
+                    "s3:GetObject",
+                    utils.make_arn_resource(bucket_name + "/" + variable + "/*"),
+                    principal=self._alt_account_principal(),
+                ),
+            )
+            buckets[variable] = bucket_name
+
+        # 조건 값의 정책 변수: 자기 ID 접두어만 목록을 볼 수 있다
+        list_bucket = self.create_bucket(client, 128)
+        self._put_policy(
+            client,
+            list_bucket,
+            self._statement(
+                "Allow",
+                "s3:ListBucket",
+                utils.make_arn_resource(list_bucket),
+                principal=self._alt_account_principal(),
+                condition={"StringLike": {"s3:prefix": "${aws:userid}/*"}},
+            ),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        for variable, bucket_name in buckets.items():
+            keys = cases[variable]
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                variable + " " + keys[0],
+                True,
+                lambda b=bucket_name, c=alt_client, k=keys[0]: c.get_object(Bucket=b, Key=k),
+            )
+            self._check_access(
+                unexpected,
+                variable + " " + keys[1],
+                False,
+                lambda b=bucket_name, c=alt_client, k=keys[1]: c.get_object(Bucket=b, Key=k),
+            )
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "s3:prefix 자기 ID",
+            True,
+            lambda: alt_client.list_objects_v2(Bucket=list_bucket, Prefix=alt_id + "/"),
+        )
+        self._check_access(
+            unexpected,
+            "s3:prefix 다른 ID",
+            False,
+            lambda: alt_client.list_objects_v2(Bucket=list_bucket, Prefix="other/"),
+        )
+        assert unexpected == []
+
+    # endregion

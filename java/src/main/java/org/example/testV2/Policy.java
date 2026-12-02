@@ -3991,4 +3991,111 @@ public class Policy extends TestBase {
 		assertEquals(List.of(), unexpected);
 	}
 	// endregion
+
+	// region 전역 조건 키·정책 변수 문법 (AWS 실측 기준)
+
+	@Test
+	@Tag("Condition")
+	public void testBucketPolicyGlobalConditionKeys() {
+		var client = getClient();
+		var region = config.regionName;
+		var otherRegion = "us-west-1".equals(region) ? "eu-west-1" : "us-west-1";
+		// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다
+		var conditions = new LinkedHashMap<String, JsonObject>();
+		conditions.put("PrincipalType Account", conditionOf("StringEquals", "aws:PrincipalType", "Account"));
+		conditions.put("PrincipalType Anonymous", conditionOf("StringEquals", "aws:PrincipalType", "Anonymous"));
+		conditions.put("PrincipalType User", conditionOf("StringEquals", "aws:PrincipalType", "User"));
+		// 액세스 키 요청에는 MFA 키가 없다
+		conditions.put("MultiFactorAuthPresent Bool true", conditionOf("Bool", "aws:MultiFactorAuthPresent", "true"));
+		conditions.put("MultiFactorAuthPresent BoolIfExists false",
+				conditionOf("BoolIfExists", "aws:MultiFactorAuthPresent", "false"));
+		conditions.put("MultiFactorAuthPresent Null true", conditionOf("Null", "aws:MultiFactorAuthPresent", "true"));
+		conditions.put("PrincipalOrgID", conditionOf("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"));
+		conditions.put("PrincipalIsAWSService false", conditionOf("Bool", "aws:PrincipalIsAWSService", "false"));
+		conditions.put("SourceArn Null true", conditionOf("Null", "aws:SourceArn", "true"));
+		conditions.put("RequestedRegion 요청 리전", conditionOf("StringEquals", "aws:RequestedRegion", region));
+		conditions.put("RequestedRegion 다른 리전", conditionOf("StringEquals", "aws:RequestedRegion", otherRegion));
+
+		// 라벨별 기대값: {서브 사용자, 익명}
+		var expected = new LinkedHashMap<String, List<Boolean>>();
+		expected.put("PrincipalType Account", List.of(true, false));
+		expected.put("PrincipalType Anonymous", List.of(false, true));
+		expected.put("PrincipalType User", List.of(false, false));
+		expected.put("MultiFactorAuthPresent Bool true", List.of(false, false));
+		expected.put("MultiFactorAuthPresent BoolIfExists false", List.of(true, true));
+		expected.put("MultiFactorAuthPresent Null true", List.of(true, true));
+		expected.put("PrincipalOrgID", List.of(false, false));
+		expected.put("PrincipalIsAWSService false", List.of(true, false));
+		expected.put("SourceArn Null true", List.of(true, true));
+		expected.put("RequestedRegion 요청 리전", List.of(true, true));
+		expected.put("RequestedRegion 다른 리전", List.of(false, false));
+
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : conditions.entrySet())
+			buckets.put(entry.getKey(), createAnyPrincipalBucketWith(client, 127, entry.getValue()));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var label = entry.getKey();
+			var bucketName = entry.getValue();
+			var altClient = getAltClient();
+			var publicClient = getPublicClient();
+			checkAccess(unexpected, label + " 서브 사용자", expected.get(label).get(0),
+					() -> altClient.getObject(g -> g.bucket(bucketName).key("k")));
+			checkAccess(unexpected, label + " 익명", expected.get(label).get(1),
+					() -> publicClient.getObject(g -> g.bucket(bucketName).key("k")));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Variable")
+	public void testBucketPolicyVariableSpecialChars() {
+		var client = getClient();
+		var altId = getWrongOwner();
+		// ${*}·${?}·${$} 는 글자 그대로, ${키, '기본값'} 은 키가 없을 때 기본값으로 바뀐다
+		var cases = new LinkedHashMap<String, List<String>>();
+		cases.put("${*}", List.of("*/a", "x/a"));
+		cases.put("${?}", List.of("?/a", "x/a"));
+		cases.put("${$}", List.of("$/a", "x/a"));
+		cases.put("${aws:username, 'guest'}", List.of("guest/a", "other/a"));
+		var buckets = new LinkedHashMap<String, String>();
+		for (var entry : cases.entrySet()) {
+			var bucketName = createBucket(client, 128);
+			for (var key : entry.getValue())
+				client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("x"));
+			var statement = statementOf("Allow", "s3:GetObject", arnOf(bucketName + "/" + entry.getKey() + "/*"));
+			statement.add(MainData.POLICY_PRINCIPAL, altAccountPrincipal());
+			putPolicy(client, bucketName, statement);
+			buckets.put(entry.getKey(), bucketName);
+		}
+
+		// 조건 값의 정책 변수: 자기 ID 접두어만 목록을 볼 수 있다
+		var listBucket = createBucket(client, 128);
+		var listStatement = with(statementOf("Allow", "s3:ListBucket", arnOf(listBucket)), MainData.POLICY_CONDITION,
+				conditionOf("StringLike", "s3:prefix", "${aws:userid}/*"));
+		listStatement.add(MainData.POLICY_PRINCIPAL, altAccountPrincipal());
+		putPolicy(client, listBucket, listStatement);
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		for (var entry : buckets.entrySet()) {
+			var variable = entry.getKey();
+			var bucketName = entry.getValue();
+			var keys = cases.get(variable);
+			var altClient = getAltClient();
+			checkAccess(unexpected, variable + " " + keys.get(0), true,
+					() -> altClient.getObject(g -> g.bucket(bucketName).key(keys.get(0))));
+			checkAccess(unexpected, variable + " " + keys.get(1), false,
+					() -> altClient.getObject(g -> g.bucket(bucketName).key(keys.get(1))));
+		}
+		var altClient = getAltClient();
+		checkAccess(unexpected, "s3:prefix 자기 ID", true,
+				() -> altClient.listObjectsV2(l -> l.bucket(listBucket).prefix(altId + "/")));
+		checkAccess(unexpected, "s3:prefix 다른 ID", false,
+				() -> altClient.listObjectsV2(l -> l.bucket(listBucket).prefix("other/")));
+		assertEquals(List.of(), unexpected);
+	}
+	// endregion
 }
