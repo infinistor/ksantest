@@ -3232,6 +3232,81 @@ func TestBucketPolicyGetObjectAttributes(t *testing.T) {
 	assertNoUnexpected(t, unexpected)
 }
 
+// 버전을 지정하면 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 가 모두 있어야 하고,
+// 지정하지 않으면 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다
+func TestBucketPolicyGetObjectVersionAttributes(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyGetObjectVersionAttributes"
+	var unexpected []string
+	cases := []struct {
+		actions        []string
+		plain, version bool
+	}{
+		{[]string{"s3:GetObject", "s3:GetObjectAttributes"}, true, false},
+		{[]string{"s3:GetObjectVersion", "s3:GetObjectVersionAttributes"}, false, true},
+		{[]string{"s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersion"}, true, false},
+		{[]string{"s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"}, true, false},
+	}
+	// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+	var buckets []string
+	var versionIDs []*string
+	for _, c := range cases {
+		bucket := s.bucket(t, 129)
+		enableVersioning(t, s, bucket)
+		versionIDs = append(versionIDs, put(t, s, bucket, key, "content", nil).VersionId)
+		putPolicyStatements(t, s, bucket, effectStatement(s, "Allow", c.actions, bucketARN(bucket)+"/*", nil))
+		buckets = append(buckets, bucket)
+	}
+	waitPolicyPropagation(s)
+	for i, c := range cases {
+		bucket, versionID := buckets[i], versionIDs[i]
+		// AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 버킷마다 새 클라이언트로 본다
+		alt := s3Client(s.cfg, s.cfg.Alt)
+		checkAccess(&unexpected, fmt.Sprintf("%v 버전 없음", c.actions), c.plain, func() error {
+			_, err := alt.GetObjectAttributes(context.Background(), &s3.GetObjectAttributesInput{Bucket: aws.String(bucket), Key: aws.String(key),
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag}})
+			return err
+		})
+		checkAccess(&unexpected, fmt.Sprintf("%v 버전 지정", c.actions), c.version, func() error {
+			_, err := alt.GetObjectAttributes(context.Background(), &s3.GetObjectAttributesInput{Bucket: aws.String(bucket), Key: aws.String(key),
+				VersionId: versionID, ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag}})
+			return err
+		})
+	}
+	assertNoUnexpected(t, unexpected)
+}
+
+// 없는 키는 s3:ListBucket 이 없으면 403, 있으면 404 다
+func TestBucketPolicyGetObjectAttributesMissingKey(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	requireAltUser(t, s)
+	key := "TestBucketPolicyGetObjectAttributesMissingKey"
+	actions := []string{"s3:GetObject", "s3:GetObjectAttributes"}
+	withoutList := createObjectBucketWith(t, s, 130, key, actions, nil)
+	withList := ownershipBucket(t, s, types.ObjectOwnershipBucketOwnerEnforced, 130)
+	putPolicyStatements(t, s, withList, effectStatement(s, "Allow", actions, bucketARN(withList)+"/*", nil),
+		effectStatement(s, "Allow", "s3:ListBucket", bucketARN(withList), nil))
+	waitPolicyPropagation(s)
+
+	missing := func(bucket string) *s3.GetObjectAttributesInput {
+		return &s3.GetObjectAttributesInput{Bucket: aws.String(bucket), Key: aws.String("not-exist"), ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag}}
+	}
+	var unexpected []string
+	alt := s3Client(s.cfg, s.cfg.Alt)
+	checkAccess(&unexpected, "ListBucket 없음", false, func() error {
+		_, err := alt.GetObjectAttributes(context.Background(), missing(withoutList))
+		return err
+	})
+	assertNoUnexpected(t, unexpected)
+	_, err := s3Client(s.cfg, s.cfg.Alt).GetObjectAttributes(context.Background(), missing(withList))
+	assertS3Error(t, err, 404, "NoSuchKey")
+}
+
 // 수명주기, 암호화, Object Lock 설정과 버킷 ACL 액션
 func TestBucketPolicyBucketConfigActionsMore(t *testing.T) {
 	t.Parallel()

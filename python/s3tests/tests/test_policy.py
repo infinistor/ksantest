@@ -3011,6 +3011,83 @@ class TestPolicy(S3TestBase):
             )
         assert unexpected == []
 
+    @pytest.mark.tag("Version")
+    def test_bucket_policy_get_object_version_attributes(self):
+        key = "test_bucket_policy_get_object_version_attributes"
+        client = self.get_client()
+        unexpected = []
+        # 버전을 지정하면 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 가 모두 있어야 하고,
+        # 지정하지 않으면 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다.
+        # 각 항목: 허용 액션, 버전 없이 되는지, 버전을 지정하면 되는지
+        cases = [
+            (["s3:GetObject", "s3:GetObjectAttributes"], True, False),
+            (["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"], False, True),
+            (["s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersion"], True, False),
+            (["s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"], True, False),
+        ]
+        # 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+        buckets = []
+        version_ids = []
+        for actions, _, _ in cases:
+            bucket_name = self.create_bucket(client, 129)
+            self.check_configure_versioning_retry(bucket_name, "Enabled")
+            version_ids.append(client.put_object(Bucket=bucket_name, Key=key, Body=b"content")["VersionId"])
+            self._put_policy(
+                client, bucket_name, self._statement("Allow", actions, utils.make_arn_resource(f"{bucket_name}/*"))
+            )
+            buckets.append(bucket_name)
+        self._wait_policy_propagation()
+        for (actions, plain, version), bucket_name, version_id in zip(cases, buckets, version_ids):
+            # AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 버킷마다 새 클라이언트로 본다
+            alt_client = self.get_alt_client()
+            self._check_access(
+                unexpected,
+                f"{actions} 버전 없음",
+                plain,
+                lambda b=bucket_name, c=alt_client: c.get_object_attributes(Bucket=b, Key=key, ObjectAttributes=["ETag"]),
+            )
+            self._check_access(
+                unexpected,
+                f"{actions} 버전 지정",
+                version,
+                lambda b=bucket_name, v=version_id, c=alt_client: c.get_object_attributes(
+                    Bucket=b, Key=key, VersionId=v, ObjectAttributes=["ETag"]
+                ),
+            )
+        assert unexpected == []
+
+    @pytest.mark.tag("Action")
+    def test_bucket_policy_get_object_attributes_missing_key(self):
+        key = "test_bucket_policy_get_object_attributes_missing_key"
+        client = self.get_client()
+        actions = ["s3:GetObject", "s3:GetObjectAttributes"]
+        # 없는 키는 s3:ListBucket 이 없으면 403, 있으면 404 다
+        without_list = self._create_object_bucket_with(client, 130, key, actions, None)
+        with_list = self.create_bucket(client, 130, "BucketOwnerEnforced")
+        self._put_policy(
+            client,
+            with_list,
+            self._statement("Allow", actions, utils.make_arn_resource(f"{with_list}/*")),
+            self._statement("Allow", "s3:ListBucket", utils.make_arn_resource(with_list)),
+        )
+        self._wait_policy_propagation()
+
+        unexpected = []
+        alt_client = self.get_alt_client()
+        self._check_access(
+            unexpected,
+            "ListBucket 없음",
+            False,
+            lambda: alt_client.get_object_attributes(Bucket=without_list, Key="not-exist", ObjectAttributes=["ETag"]),
+        )
+        assert unexpected == []
+        list_client = self.get_alt_client()
+        self.assert_client_error(
+            lambda: list_client.get_object_attributes(Bucket=with_list, Key="not-exist", ObjectAttributes=["ETag"]),
+            404,
+            md.NO_SUCH_KEY,
+        )
+
     @pytest.mark.tag("Action")
     def test_bucket_policy_bucket_config_actions_more(self):
         client = self.get_client()

@@ -1962,7 +1962,8 @@ namespace s3tests.Test
 
 		public GetObjectAttributesResponse GetObjectAttributes(string bucketName, string key,
 			List<ObjectAttributes> objectAttributes = null, string versionId = null, string expectedBucketOwner = null,
-			int? maxParts = null, int? partNumberMarker = null)
+			int? maxParts = null, int? partNumberMarker = null, SSECustomerKey sseCustomerKey = null,
+			List<KeyValuePair<string, string>> headerList = null)
 		{
 			var request = new GetObjectAttributesRequest()
 			{
@@ -1974,6 +1975,13 @@ namespace s3tests.Test
 			if (maxParts != null) request.MaxParts = maxParts.Value;
 			if (partNumberMarker != null) request.PartNumberMarker = partNumberMarker.Value;
 			if (expectedBucketOwner != null) request.ExpectedBucketOwner = expectedBucketOwner;
+			if (sseCustomerKey != null)
+			{
+				request.SSECustomerAlgorithm = sseCustomerKey.Method;
+				request.SSECustomerKey = sseCustomerKey.ProvidedKey;
+				request.SSECustomerKeyMD5 = sseCustomerKey.MD5;
+			}
+			ApplyRequestHeaders(request, null, headerList);
 			return GetObjectAttributes(request);
 		}
 

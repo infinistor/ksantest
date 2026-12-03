@@ -3345,6 +3345,82 @@ namespace s3tests.Test
 
 		[Fact]
 		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Version")]
+		[Trait(MainData.Explanation, "버전을 지정한 GetObjectAttributes 는 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 로 판정되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyGetObjectVersionAttributes()
+		{
+			TestId = 129;
+			var key = "TestBucketPolicyGetObjectVersionAttributes";
+			var client = GetClient();
+			var unexpected = new List<string>();
+			// 버전을 지정하면 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 가 모두 있어야 하고,
+			// 지정하지 않으면 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다
+			var cases = new (string[] Actions, bool Plain, bool Version)[]
+			{
+				(["s3:GetObject", "s3:GetObjectAttributes"], true, false),
+				(["s3:GetObjectVersion", "s3:GetObjectVersionAttributes"], false, true),
+				(["s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersion"], true, false),
+				(["s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"], true, false),
+			};
+			// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+			var buckets = new List<string>();
+			var versionIds = new List<string>();
+			foreach (var (actions, _, _) in cases)
+			{
+				var bucketName = GetNewBucket(client);
+				CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+				versionIds.Add(client.PutObject(bucketName, key, body: "content").VersionId);
+				PutPolicy(client, bucketName, Statement("Allow", new JArray(actions), ObjectArn(bucketName)));
+				buckets.Add(bucketName);
+			}
+			WaitPolicyPropagation();
+			for (var i = 0; i < cases.Length; i++)
+			{
+				var (actions, plain, version) = cases[i];
+				var bucketName = buckets[i];
+				var versionId = versionIds[i];
+				var label = $"[{string.Join(", ", actions)}]";
+				// AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 버킷마다 새 클라이언트로 본다
+				var altClient = GetAltClient();
+				CheckAccess(unexpected, $"{label} 버전 없음", plain,
+					() => altClient.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag]));
+				CheckAccess(unexpected, $"{label} 버전 지정", version,
+					() => altClient.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], versionId: versionId));
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
+		[Trait(MainData.Minor, "Action")]
+		[Trait(MainData.Explanation, "없는 키의 GetObjectAttributes 가 s3:ListBucket 이 없으면 403, 있으면 404 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBucketPolicyGetObjectAttributesMissingKey()
+		{
+			TestId = 130;
+			var key = "TestBucketPolicyGetObjectAttributesMissingKey";
+			var client = GetClient();
+			var actions = new JArray("s3:GetObject", "s3:GetObjectAttributes");
+			// 없는 키는 s3:ListBucket 이 없으면 403, 있으면 404 다
+			var withoutList = NewObjectBucketWith(client, key, actions, null);
+			var withList = GetNewBucket(client, ObjectOwnership.BucketOwnerEnforced);
+			PutPolicy(client, withList, Statement("Allow", actions, ObjectArn(withList)),
+				Statement("Allow", "s3:ListBucket", S3Utils.MakeArnResource(withList)));
+			WaitPolicyPropagation();
+
+			var unexpected = new List<string>();
+			var altClient = GetAltClient();
+			CheckAccess(unexpected, "ListBucket 없음", false,
+				() => altClient.GetObjectAttributes(withoutList, "not-exist", [ObjectAttributes.ETag]));
+			Assert.Empty(unexpected);
+			var listClient = GetAltClient();
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY,
+				() => listClient.GetObjectAttributes(withList, "not-exist", [ObjectAttributes.ETag]));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Policy")]
 		[Trait(MainData.Minor, "Action")]
 		[Trait(MainData.Explanation, "수명주기, 암호화, Object Lock, 버킷 ACL 설정 액션이 그 설정의 조회·변경·삭제에만 적용되는지 확인")]
 		[Trait(MainData.Result, MainData.ResultFailure)]

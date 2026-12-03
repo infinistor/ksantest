@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import timedelta, timezone
+from email.utils import format_datetime
+
 import pytest
+from botocore.exceptions import ClientError
 
 from s3tests.data import main_data as md
-from s3tests.test_base import S3TestBase
+from s3tests.test_base import SSE_CUSTOMER_ALGORITHM, SSE_KEY, S3TestBase
 from s3tests.utils import checksum, utils
 
 
@@ -576,3 +580,299 @@ class TestGetObjectAttributes(S3TestBase):
         head = client.head_object(Bucket=bucket_name, Key="full-object", PartNumber=1, ChecksumMode="ENABLED")
         assert head.get("ChecksumCRC64NVME") is None
         assert head["ContentLength"] == self.PART_SIZES[0]
+
+    # 32바이트 0 으로 만든 다른 SSE-C 키와 그 MD5
+    OTHER_SSE_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    OTHER_SSE_KEY_MD5 = "cLyPS3KoaSFGi/joRB3OUQ=="
+
+    @staticmethod
+    def _sse_c(key, md5):
+        return {"SSECustomerAlgorithm": SSE_CUSTOMER_ALGORITHM, "SSECustomerKey": key, "SSECustomerKeyMD5": md5}
+
+    @staticmethod
+    def _http_date(time):
+        """조건부 헤더용 HTTP 날짜"""
+        return format_datetime(time.astimezone(timezone.utc), usegmt=True)
+
+    @pytest.mark.tag("ETag")
+    def test_get_object_attributes_etag(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 23)
+
+        # ETag 는 PutObject·CompleteMultipartUpload 응답의 값에서 따옴표를 뺀 값이다
+        put = client.put_object(Bucket=bucket_name, Key="single", Body=b"content")
+        single = client.get_object_attributes(Bucket=bucket_name, Key="single", ObjectAttributes=["ETag"])
+        assert single["ETag"] == put["ETag"].replace('"', "")
+
+        upload = self.setup_multipart_upload(client, bucket_name, "multipart", 6 * md.MB)
+        parts = upload.completed_multipart_upload()
+        complete = client.complete_multipart_upload(
+            Bucket=bucket_name, Key="multipart", UploadId=upload.upload_id, MultipartUpload=parts
+        )
+        multipart = client.get_object_attributes(Bucket=bucket_name, Key="multipart", ObjectAttributes=["ETag"])
+        assert multipart["ETag"] == complete["ETag"].replace('"', "")
+        assert multipart["ETag"].endswith(f"-{len(parts['Parts'])}")
+
+    @pytest.mark.tag("LastModified")
+    def test_get_object_attributes_last_modified(self):
+        key = "test_get_object_attributes_last_modified"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 24)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+
+        # 어떤 속성을 요청해도 Last-Modified 헤더가 오고 HeadObject 와 같다
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["ObjectSize"])
+        assert response.get("LastModified") == head["LastModified"]
+
+    @pytest.mark.tag("Versioning")
+    def test_get_object_attributes_unversioned(self):
+        key = "test_get_object_attributes_unversioned"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 25)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+
+        # 버전 관리를 켠 적 없는 버킷은 x-amz-version-id 를 주지 않는다
+        response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["ObjectSize"])
+        assert "VersionId" not in response
+
+        # 버전 관리를 켜면 그 전에 올린 오브젝트는 null 버전이라 versionId=null 로 조회된다.
+        # AWS 는 버전 관리를 켜기 전에 쓰던 연결에서는 계속 버전 ID 를 주지 않아 새 클라이언트로 본다
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        null_version = self.get_client().get_object_attributes(
+            Bucket=bucket_name, Key=key, VersionId="null", ObjectAttributes=["ObjectSize"]
+        )
+        assert null_version.get("VersionId") == "null"
+        assert null_version["ObjectSize"] == 7
+
+    @pytest.mark.tag("ObjectParts")
+    def test_get_object_attributes_single_part_object(self):
+        key = "test_get_object_attributes_single_part_object"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 26)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+
+        # 멀티파트로 올리지 않은 오브젝트는 ObjectParts 를 요청해도 주지 않는다
+        response = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["ObjectParts", "ObjectSize"]
+        )
+        assert "ObjectParts" not in response, response.get("ObjectParts")
+        assert response["ObjectSize"] == 7
+
+    @pytest.mark.tag("Checksum")
+    def test_get_object_attributes_checksum_algorithms(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 27)
+        unexpected = []
+
+        # 단일 PUT 의 체크섬은 알고리즘마다 PutObject 응답 값 그대로 FULL_OBJECT 로 돌려준다
+        for algorithm in ("CRC32", "CRC32C", "SHA1", "SHA256", "CRC64NVME"):
+            key = f"checksum-{algorithm}"
+            field = f"Checksum{algorithm}"
+            put = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"), ChecksumAlgorithm=algorithm)
+            response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["Checksum"])
+            expected = put.get(field)
+            actual = response.get("Checksum", {}).get(field)
+            checksum_type = response.get("Checksum", {}).get("ChecksumType")
+            if expected is None or expected != actual or checksum_type != "FULL_OBJECT":
+                unexpected.append(f"{algorithm} put={expected} got={actual} type={checksum_type}")
+        assert unexpected == []
+
+    @pytest.mark.tag("Checksum")
+    def test_get_object_attributes_default_checksum(self):
+        key = "test_get_object_attributes_default_checksum"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 28)
+        # 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+
+        response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["Checksum"])
+        assert "Checksum" in response
+        assert response["Checksum"].get("ChecksumCRC64NVME") == checksum.calculate_checksum("CRC64NVME", key)
+        assert response["Checksum"].get("ChecksumType") == "FULL_OBJECT"
+
+    @pytest.mark.tag("Basic")
+    def test_get_object_attributes_empty_object(self):
+        key = "test_get_object_attributes_empty_object"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 29)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"")
+
+        response = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["ETag", "ObjectSize", "StorageClass"]
+        )
+        assert response["ObjectSize"] == 0
+        assert response["ETag"] == "d41d8cd98f00b204e9800998ecf8427e"
+        assert response["StorageClass"] == "STANDARD"
+
+    @pytest.mark.tag("Version")
+    def test_get_object_attributes_delete_marker_version_id(self):
+        key = "test_get_object_attributes_delete_marker_version_id"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 30)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        marker_id = client.delete_object(Bucket=bucket_name, Key=key)["VersionId"]
+
+        # 최신 버전이 삭제 마커면 404 에 x-amz-delete-marker: true 와 마커의 버전 ID 를 붙인다
+        with pytest.raises(ClientError) as latest:
+            client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["ETag"])
+        assert latest.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+        assert latest.value.response["Error"]["Code"] == md.NO_SUCH_KEY
+        headers = latest.value.response["ResponseMetadata"]["HTTPHeaders"]
+        assert headers.get("x-amz-delete-marker") == "true"
+        assert headers.get("x-amz-version-id") == marker_id
+
+        # 삭제 마커의 버전 ID 를 지정하면 405 MethodNotAllowed 다
+        with pytest.raises(ClientError) as marker:
+            client.get_object_attributes(Bucket=bucket_name, Key=key, VersionId=marker_id, ObjectAttributes=["ETag"])
+        assert marker.value.response["ResponseMetadata"]["HTTPStatusCode"] == 405
+        assert marker.value.response["Error"]["Code"] == md.METHOD_NOT_ALLOWED
+        headers = marker.value.response["ResponseMetadata"]["HTTPHeaders"]
+        assert headers.get("x-amz-delete-marker") == "true"
+        assert headers.get("x-amz-version-id") == marker_id
+
+    @pytest.mark.tag("SSE-C")
+    def test_get_object_attributes_sse_c(self):
+        key = "test_get_object_attributes_sse_c"
+        client = self.get_client_https()
+        bucket_name = self.create_bucket(client, 31)
+        self.unblock_sse_c(bucket_name)
+        put = client.put_object(Bucket=bucket_name, Key=key, Body=b"content", **self.sse_c_extra_args())
+
+        # SSE-C 오브젝트는 키 없이 조회할 수 없다
+        self.assert_client_error(
+            lambda: client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["ETag"]),
+            400,
+            md.INVALID_REQUEST,
+        )
+        # 올린 키로는 조회된다
+        response = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["ETag", "ObjectSize"], **self.sse_c_extra_args()
+        )
+        assert response["ETag"] == put["ETag"].replace('"', "")
+        assert response["ObjectSize"] == 7
+        # 다른 키는 403, 키와 맞지 않는 MD5 는 400 이다
+        self.assert_client_error(
+            lambda: client.get_object_attributes(
+                Bucket=bucket_name,
+                Key=key,
+                ObjectAttributes=["ETag"],
+                **self._sse_c(self.OTHER_SSE_KEY, self.OTHER_SSE_KEY_MD5),
+            ),
+            403,
+            md.ACCESS_DENIED,
+        )
+        self.assert_client_error(
+            lambda: client.get_object_attributes(
+                Bucket=bucket_name, Key=key, ObjectAttributes=["ETag"], **self._sse_c(SSE_KEY, self.OTHER_SSE_KEY_MD5)
+            ),
+            400,
+            md.INVALID_ARGUMENT,
+        )
+
+    @pytest.mark.tag("SSE-C")
+    def test_get_object_attributes_sse_c_not_encrypted(self):
+        key = "test_get_object_attributes_sse_c_not_encrypted"
+        client = self.get_client_https()
+        bucket_name = self.create_bucket(client, 32)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+
+        # SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 이다
+        self.assert_client_error(
+            lambda: client.get_object_attributes(
+                Bucket=bucket_name, Key=key, ObjectAttributes=["ETag"], **self.sse_c_extra_args()
+            ),
+            400,
+            md.INVALID_REQUEST,
+        )
+
+    @pytest.mark.tag("Encryption")
+    def test_get_object_attributes_sse_s3_header(self):
+        key = "test_get_object_attributes_sse_s3_header"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 33)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content", ServerSideEncryption="AES256")
+
+        # 조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 이다
+        self.assert_client_error(
+            lambda: self.backend_call_with_headers(
+                client,
+                "GetObjectAttributes",
+                {"x-amz-server-side-encryption": "AES256"},
+                lambda: client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["ETag"]),
+            ),
+            400,
+            md.INVALID_ARGUMENT,
+        )
+
+    # 조건부 헤더: API 문서의 요청 문법에는 없지만 설명에 있고 AWS 가 반영한다.
+    # 304 가 되어야 하는 If-None-Match 일치·If-Modified-Since 이후 날짜는 AWS 가 500 InternalError 를 돌려주어
+    # 테스트하지 않는다(2026-12-03 실측).
+    def _attributes_with_headers(self, client, bucket_name, key, attributes, headers):
+        return self.backend_call_with_headers(
+            client,
+            "GetObjectAttributes",
+            headers,
+            lambda: client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=attributes),
+        )
+
+    @pytest.mark.tag("Conditional")
+    def test_get_object_attributes_if_match(self):
+        key = "test_get_object_attributes_if_match"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 34)
+        e_tag = client.put_object(Bucket=bucket_name, Key=key, Body=b"content")["ETag"]
+
+        response = self._attributes_with_headers(client, bucket_name, key, ["ETag"], {"If-Match": e_tag})
+        assert response["ETag"] == e_tag.replace('"', "")
+        self.assert_client_error(
+            lambda: self._attributes_with_headers(
+                client, bucket_name, key, ["ETag"], {"If-Match": '"00000000000000000000000000000000"'}
+            ),
+            412,
+            md.PRECONDITION_FAILED,
+        )
+
+    @pytest.mark.tag("Conditional")
+    def test_get_object_attributes_if_unmodified_since(self):
+        key = "test_get_object_attributes_if_unmodified_since"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 35)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"content")
+        last_modified = client.head_object(Bucket=bucket_name, Key=key)["LastModified"]
+
+        # 마지막 수정 시각 이후로 바뀌지 않았으면 200, 그 전 날짜면 412 다
+        response = self._attributes_with_headers(
+            client, bucket_name, key, ["ObjectSize"], {"If-Unmodified-Since": self._http_date(last_modified)}
+        )
+        assert response["ObjectSize"] == 7
+        self.assert_client_error(
+            lambda: self._attributes_with_headers(
+                client,
+                bucket_name,
+                key,
+                ["ObjectSize"],
+                {"If-Unmodified-Since": self._http_date(last_modified - timedelta(days=1))},
+            ),
+            412,
+            md.PRECONDITION_FAILED,
+        )
+
+    @pytest.mark.tag("Conditional")
+    def test_get_object_attributes_if_match_and_unmodified_since(self):
+        key = "test_get_object_attributes_if_match_and_unmodified_since"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 36)
+        e_tag = client.put_object(Bucket=bucket_name, Key=key, Body=b"content")["ETag"]
+        last_modified = client.head_object(Bucket=bucket_name, Key=key)["LastModified"]
+
+        # If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 이다
+        response = self._attributes_with_headers(
+            client,
+            bucket_name,
+            key,
+            ["ETag"],
+            {"If-Match": e_tag, "If-Unmodified-Since": self._http_date(last_modified - timedelta(days=1))},
+        )
+        assert response["ETag"] == e_tag.replace('"', "")

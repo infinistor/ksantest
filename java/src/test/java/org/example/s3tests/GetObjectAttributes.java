@@ -232,4 +232,130 @@ class GetObjectAttributes {
 	void testGetObjectAttributesPartNumberChecksum() {
 		testV2.testGetObjectAttributesPartNumberChecksum();
 	}
+
+	/**
+	 * ETag 가 PutObject·CompleteMultipartUpload 응답 값에서 따옴표를 뺀 값인지 확인
+	 */
+	@Test
+	@Tag("ETag")
+	void testGetObjectAttributesETag() {
+		testV2.testGetObjectAttributesETag();
+	}
+
+	/**
+	 * Last-Modified 헤더가 HeadObject 와 같은지 확인
+	 */
+	@Test
+	@Tag("LastModified")
+	void testGetObjectAttributesLastModified() {
+		testV2.testGetObjectAttributesLastModified();
+	}
+
+	/**
+	 * 버전 관리를 켠 적 없는 버킷은 버전 ID 가 없고, 켠 뒤 예전 오브젝트는 null 버전인지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testGetObjectAttributesUnversioned() {
+		testV2.testGetObjectAttributesUnversioned();
+	}
+
+	/**
+	 * 단일 PUT 오브젝트는 ObjectParts 를 요청해도 주지 않는지 확인
+	 */
+	@Test
+	@Tag("ObjectParts")
+	void testGetObjectAttributesSinglePartObject() {
+		testV2.testGetObjectAttributesSinglePartObject();
+	}
+
+	/**
+	 * 알고리즘별 단일 PUT 체크섬이 PutObject 응답 값과 같고 FULL_OBJECT 인지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testGetObjectAttributesChecksumAlgorithms() {
+		testV2.testGetObjectAttributesChecksumAlgorithms();
+	}
+
+	/**
+	 * 체크섬 없이 올린 오브젝트에 CRC64NVME 전체 체크섬이 있는지 확인
+	 */
+	@Test
+	@Tag("Checksum")
+	void testGetObjectAttributesDefaultChecksum() {
+		testV2.testGetObjectAttributesDefaultChecksum();
+	}
+
+	/**
+	 * 0바이트 오브젝트의 크기·ETag·스토리지 클래스 확인
+	 */
+	@Test
+	@Tag("Basic")
+	void testGetObjectAttributesEmptyObject() {
+		testV2.testGetObjectAttributesEmptyObject();
+	}
+
+	/**
+	 * 삭제 마커가 최신이면 404 에, 마커 버전을 지정하면 405 에 x-amz-delete-marker 헤더가 붙는지 확인
+	 */
+	@Test
+	@Tag("Version")
+	void testGetObjectAttributesDeleteMarkerVersionId() {
+		testV2.testGetObjectAttributesDeleteMarkerVersionId();
+	}
+
+	/**
+	 * SSE-C 오브젝트는 키가 없으면 400, 다른 키면 403, MD5 가 틀리면 400 인지 확인
+	 */
+	@Test
+	@Tag("SSE-C")
+	void testGetObjectAttributesSseC() {
+		testV2.testGetObjectAttributesSseC();
+	}
+
+	/**
+	 * SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 인지 확인
+	 */
+	@Test
+	@Tag("SSE-C")
+	void testGetObjectAttributesSseCNotEncrypted() {
+		testV2.testGetObjectAttributesSseCNotEncrypted();
+	}
+
+	/**
+	 * 조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 인지 확인
+	 */
+	@Test
+	@Tag("Encryption")
+	void testGetObjectAttributesSseS3Header() {
+		testV2.testGetObjectAttributesSseS3Header();
+	}
+
+	/**
+	 * If-Match 가 맞으면 200, 틀리면 412 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testGetObjectAttributesIfMatch() {
+		testV2.testGetObjectAttributesIfMatch();
+	}
+
+	/**
+	 * If-Unmodified-Since 가 마지막 수정 시각이면 200, 그 전이면 412 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testGetObjectAttributesIfUnmodifiedSince() {
+		testV2.testGetObjectAttributesIfUnmodifiedSince();
+	}
+
+	/**
+	 * If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 인지 확인
+	 */
+	@Test
+	@Tag("Conditional")
+	void testGetObjectAttributesIfMatchAndUnmodifiedSince() {
+		testV2.testGetObjectAttributesIfMatchAndUnmodifiedSince();
+	}
 }

@@ -16,6 +16,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -23,6 +27,7 @@ import java.util.concurrent.CompletionException;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
+import org.example.Utility.CheckSum;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -37,6 +42,7 @@ import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.StorageClass;
 import java.util.List;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
@@ -736,5 +742,291 @@ public class GetObjectAttributes extends TestBase {
 				.checksumMode(ChecksumMode.ENABLED));
 		assertNull(head.checksumCRC64NVME());
 		assertEquals(PART_SIZES.get(0).longValue(), head.contentLength());
+	}
+
+	/** 32바이트 0 으로 만든 다른 SSE-C 키와 그 MD5 */
+	static final String OTHER_SSE_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+	static final String OTHER_SSE_KEY_MD5 = "cLyPS3KoaSFGi/joRB3OUQ==";
+
+	/** 조건부 헤더용 HTTP 날짜 */
+	static String httpDate(Instant time) {
+		return DateTimeFormatter.RFC_1123_DATE_TIME.format(time.atOffset(ZoneOffset.UTC));
+	}
+
+	static String unquote(String eTag) {
+		return eTag.replace("\"", "");
+	}
+
+	@Test
+	@Tag("ETag")
+	public void testGetObjectAttributesETag() {
+		var client = getClient();
+		var bucketName = createBucket(client, 23);
+
+		// ETag 는 PutObject·CompleteMultipartUpload 응답의 값에서 따옴표를 뺀 값이다
+		var put = client.putObject(p -> p.bucket(bucketName).key("single"), RequestBody.fromString("content"));
+		var single = client.getObjectAttributes(g -> g.bucket(bucketName).key("single")
+				.objectAttributes(ObjectAttributes.E_TAG));
+		assertEquals(unquote(put.eTag()), single.eTag());
+
+		var upload = setupMultipartUpload(client, bucketName, "multipart", 6 * MainData.MB);
+		var complete = client.completeMultipartUpload(c -> c.bucket(bucketName).key("multipart")
+				.uploadId(upload.uploadId).multipartUpload(m -> m.parts(upload.parts)));
+		var multipart = client.getObjectAttributes(g -> g.bucket(bucketName).key("multipart")
+				.objectAttributes(ObjectAttributes.E_TAG));
+		assertEquals(unquote(complete.eTag()), multipart.eTag());
+		assertTrue(multipart.eTag().endsWith("-" + upload.parts.size()), multipart.eTag());
+	}
+
+	@Test
+	@Tag("LastModified")
+	public void testGetObjectAttributesLastModified() {
+		var key = "testGetObjectAttributesLastModified";
+		var client = getClient();
+		var bucketName = createBucket(client, 24);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+
+		// 어떤 속성을 요청해도 Last-Modified 헤더가 오고 HeadObject 와 같다
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_SIZE));
+		assertEquals(head.lastModified(), response.lastModified());
+	}
+
+	@Test
+	@Tag("Versioning")
+	public void testGetObjectAttributesUnversioned() {
+		var key = "testGetObjectAttributesUnversioned";
+		var client = getClient();
+		var bucketName = createBucket(client, 25);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+
+		// 버전 관리를 켠 적 없는 버킷은 x-amz-version-id 를 주지 않는다
+		var unversioned = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_SIZE));
+		assertNull(unversioned.versionId());
+
+		// 버전 관리를 켜면 그 전에 올린 오브젝트는 null 버전이라 versionId=null 로 조회된다.
+		// AWS 는 버전 관리를 켜기 전에 쓰던 연결에서는 계속 버전 ID 를 주지 않아 새 클라이언트로 본다
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var nullVersion = getClient().getObjectAttributes(g -> g.bucket(bucketName).key(key).versionId("null")
+				.objectAttributes(ObjectAttributes.OBJECT_SIZE));
+		assertEquals("null", nullVersion.versionId());
+		assertEquals(7, nullVersion.objectSize());
+	}
+
+	@Test
+	@Tag("ObjectParts")
+	public void testGetObjectAttributesSinglePartObject() {
+		var key = "testGetObjectAttributesSinglePartObject";
+		var client = getClient();
+		var bucketName = createBucket(client, 26);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+
+		// 멀티파트로 올리지 않은 오브젝트는 ObjectParts 를 요청해도 주지 않는다
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_PARTS, ObjectAttributes.OBJECT_SIZE));
+		assertNull(response.objectParts());
+		assertEquals(7, response.objectSize());
+	}
+
+	@Test
+	@Tag("Checksum")
+	public void testGetObjectAttributesChecksumAlgorithms() {
+		var client = getClient();
+		var bucketName = createBucket(client, 27);
+		var unexpected = new ArrayList<String>();
+
+		// 단일 PUT 의 체크섬은 알고리즘마다 PutObject 응답 값 그대로 FULL_OBJECT 로 돌려준다
+		for (var algorithm : List.of(ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32_C, ChecksumAlgorithm.SHA1,
+				ChecksumAlgorithm.SHA256, ChecksumAlgorithm.CRC64_NVME)) {
+			var key = "checksum-" + algorithm;
+			var put = client.putObject(p -> p.bucket(bucketName).key(key).checksumAlgorithm(algorithm),
+					RequestBody.fromString(key));
+			var checksum = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+					.objectAttributes(ObjectAttributes.CHECKSUM)).checksum();
+			var expected = CheckSum.getChecksum(put, algorithm);
+			var actual = checksum == null ? null : CheckSum.getChecksum(checksum, algorithm);
+			var type = checksum == null ? null : checksum.checksumType();
+			if (expected == null || !expected.equals(actual) || type != ChecksumType.FULL_OBJECT)
+				unexpected.add(algorithm + " put=" + expected + " got=" + actual + " type=" + type);
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Checksum")
+	public void testGetObjectAttributesDefaultChecksum() {
+		var key = "testGetObjectAttributesDefaultChecksum";
+		var client = getClient();
+		var bucketName = createBucket(client, 28);
+		// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.CHECKSUM));
+		assertNotNull(response.checksum());
+		assertEquals(CheckSum.calculateChecksum(ChecksumAlgorithm.CRC64_NVME, key),
+				response.checksum().checksumCRC64NVME());
+		assertEquals(ChecksumType.FULL_OBJECT, response.checksum().checksumType());
+	}
+
+	@Test
+	@Tag("Basic")
+	public void testGetObjectAttributesEmptyObject() {
+		var key = "testGetObjectAttributesEmptyObject";
+		var client = getClient();
+		var bucketName = createBucket(client, 29);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.empty());
+
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE, ObjectAttributes.STORAGE_CLASS));
+		assertEquals(0, response.objectSize());
+		assertEquals("d41d8cd98f00b204e9800998ecf8427e", response.eTag());
+		assertEquals(StorageClass.STANDARD, response.storageClass());
+	}
+
+	@Test
+	@Tag("Version")
+	public void testGetObjectAttributesDeleteMarkerVersionId() {
+		var key = "testGetObjectAttributesDeleteMarkerVersionId";
+		var client = getClient();
+		var bucketName = createBucket(client, 30);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+		var markerId = client.deleteObject(d -> d.bucket(bucketName).key(key)).versionId();
+
+		// 최신 버전이 삭제 마커면 404 에 x-amz-delete-marker: true 와 마커의 버전 ID 를 붙인다
+		var latest = assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).objectAttributes(ObjectAttributes.E_TAG)));
+		var latestHeaders = latest.awsErrorDetails().sdkHttpResponse();
+		assertEquals("true", latestHeaders.firstMatchingHeader("x-amz-delete-marker").orElse(null));
+		assertEquals(markerId, latestHeaders.firstMatchingHeader("x-amz-version-id").orElse(null));
+
+		// 삭제 마커의 버전 ID 를 지정하면 405 MethodNotAllowed 다
+		var marker = assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, MainData.METHOD_NOT_ALLOWED,
+				() -> client.getObjectAttributes(g -> g.bucket(bucketName).key(key).versionId(markerId)
+						.objectAttributes(ObjectAttributes.E_TAG)));
+		var markerHeaders = marker.awsErrorDetails().sdkHttpResponse();
+		assertEquals("true", markerHeaders.firstMatchingHeader("x-amz-delete-marker").orElse(null));
+		assertEquals(markerId, markerHeaders.firstMatchingHeader("x-amz-version-id").orElse(null));
+	}
+
+	@Test
+	@Tag("SSE-C")
+	public void testGetObjectAttributesSseC() {
+		var key = "testGetObjectAttributesSseC";
+		var client = getClientHttps(false);
+		var bucketName = createBucket(client, 31);
+		unblockSseC(bucketName);
+		var put = client.putObject(p -> p.bucket(bucketName).key(key).sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+				.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5), RequestBody.fromString("content"));
+
+		// SSE-C 오브젝트는 키 없이 조회할 수 없다
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_REQUEST, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).objectAttributes(ObjectAttributes.E_TAG)));
+		// 올린 키로는 조회된다
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM).sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5)
+				.objectAttributes(ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE));
+		assertEquals(unquote(put.eTag()), response.eTag());
+		assertEquals(7, response.objectSize());
+		// 다른 키는 403, 키와 맞지 않는 MD5 는 400 이다
+		assertS3Error(HttpStatus.SC_FORBIDDEN, MainData.ACCESS_DENIED, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+						.sseCustomerKey(OTHER_SSE_KEY).sseCustomerKeyMD5(OTHER_SSE_KEY_MD5)
+						.objectAttributes(ObjectAttributes.E_TAG)));
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_ARGUMENT, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+						.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(OTHER_SSE_KEY_MD5)
+						.objectAttributes(ObjectAttributes.E_TAG)));
+	}
+
+	@Test
+	@Tag("SSE-C")
+	public void testGetObjectAttributesSseCNotEncrypted() {
+		var key = "testGetObjectAttributesSseCNotEncrypted";
+		var client = getClientHttps(false);
+		var bucketName = createBucket(client, 32);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+
+		// SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 이다
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_REQUEST, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM)
+						.sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5)
+						.objectAttributes(ObjectAttributes.E_TAG)));
+	}
+
+	@Test
+	@Tag("Encryption")
+	public void testGetObjectAttributesSseS3Header() {
+		var key = "testGetObjectAttributesSseS3Header";
+		var client = getClient();
+		var bucketName = createBucket(client, 33);
+		client.putObject(p -> p.bucket(bucketName).key(key).serverSideEncryption(ServerSideEncryption.AES256),
+				RequestBody.fromString("content"));
+
+		// 조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 이다
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_ARGUMENT, () -> client.getObjectAttributes(
+				g -> g.bucket(bucketName).key(key).objectAttributes(ObjectAttributes.E_TAG)
+						.overrideConfiguration(o -> o.putHeader("x-amz-server-side-encryption", "AES256"))));
+	}
+
+	/*
+	 * 조건부 헤더: API 문서의 요청 문법에는 없지만 설명에 있고 AWS 가 반영한다.
+	 * 304 가 되어야 하는 If-None-Match 일치·If-Modified-Since 이후 날짜는 AWS 가 500 InternalError 를 돌려주어
+	 * 테스트하지 않는다(2026-12-03 실측).
+	 */
+	@Test
+	@Tag("Conditional")
+	public void testGetObjectAttributesIfMatch() {
+		var key = "testGetObjectAttributesIfMatch";
+		var client = getClient();
+		var bucketName = createBucket(client, 34);
+		var eTag = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content")).eTag();
+
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.E_TAG).overrideConfiguration(o -> o.putHeader("If-Match", eTag)));
+		assertEquals(unquote(eTag), response.eTag());
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+				() -> client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+						.objectAttributes(ObjectAttributes.E_TAG)
+						.overrideConfiguration(o -> o.putHeader("If-Match", "\"00000000000000000000000000000000\""))));
+	}
+
+	@Test
+	@Tag("Conditional")
+	public void testGetObjectAttributesIfUnmodifiedSince() {
+		var key = "testGetObjectAttributesIfUnmodifiedSince";
+		var client = getClient();
+		var bucketName = createBucket(client, 35);
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"));
+		var lastModified = client.headObject(h -> h.bucket(bucketName).key(key)).lastModified();
+
+		// 마지막 수정 시각 이후로 바뀌지 않았으면 200, 그 전 날짜면 412 다
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_SIZE)
+				.overrideConfiguration(o -> o.putHeader("If-Unmodified-Since", httpDate(lastModified))));
+		assertEquals(7, response.objectSize());
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+				() -> client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+						.objectAttributes(ObjectAttributes.OBJECT_SIZE).overrideConfiguration(o -> o.putHeader(
+								"If-Unmodified-Since", httpDate(lastModified.minus(Duration.ofDays(1)))))));
+	}
+
+	@Test
+	@Tag("Conditional")
+	public void testGetObjectAttributesIfMatchAndUnmodifiedSince() {
+		var key = "testGetObjectAttributesIfMatchAndUnmodifiedSince";
+		var client = getClient();
+		var bucketName = createBucket(client, 36);
+		var eTag = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content")).eTag();
+		var lastModified = client.headObject(h -> h.bucket(bucketName).key(key)).lastModified();
+
+		// If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 이다
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.E_TAG).overrideConfiguration(o -> o.putHeader("If-Match", eTag)
+						.putHeader("If-Unmodified-Since", httpDate(lastModified.minus(Duration.ofDays(1))))));
+		assertEquals(unquote(eTag), response.eTag());
 	}
 }

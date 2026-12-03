@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -490,5 +493,360 @@ func TestGetObjectAttributesPartNumberChecksum(t *testing.T) {
 	}
 	if head.ChecksumCRC64NVME != nil || aws.ToInt64(head.ContentLength) != attributesPartSizes[0] {
 		t.Fatalf("checksum=%q length=%d", aws.ToString(head.ChecksumCRC64NVME), aws.ToInt64(head.ContentLength))
+	}
+}
+
+// 32바이트 0 으로 만든 다른 SSE-C 키와 그 MD5
+const (
+	attributesOtherSseKey    = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	attributesOtherSseKeyMD5 = "cLyPS3KoaSFGi/joRB3OUQ=="
+)
+
+// attributesInput 은 key 의 attributes 를 요청하는 입력이다
+func attributesInput(b, key string, attributes ...types.ObjectAttributes) *s3.GetObjectAttributesInput {
+	return &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), ObjectAttributes: attributes}
+}
+
+// withSseC 는 입력에 SSE-C 키와 MD5 를 넣는다
+func withSseC(input *s3.GetObjectAttributesInput, key, md5 string) *s3.GetObjectAttributesInput {
+	input.SSECustomerAlgorithm = aws.String(sseCAlgorithm)
+	input.SSECustomerKey = aws.String(key)
+	input.SSECustomerKeyMD5 = aws.String(md5)
+	return input
+}
+
+func unquote(eTag *string) string {
+	return strings.ReplaceAll(aws.ToString(eTag), "\"", "")
+}
+
+// errorHeader 는 S3 오류 응답의 헤더 값을 돌려준다
+func errorHeader(t *testing.T, err error, name string) string {
+	t.Helper()
+	var responseErr *smithyhttp.ResponseError
+	if !errors.As(err, &responseErr) || responseErr.Response == nil {
+		t.Fatalf("HTTP 응답 오류가 아니다: %v", err)
+	}
+	return responseErr.Response.Header.Get(name)
+}
+
+// ETag 는 PutObject·CompleteMultipartUpload 응답의 값에서 따옴표를 뺀 값이다
+func TestGetObjectAttributesETag(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b := s.bucket(t, 23)
+
+	putOut := put(t, s, b, "single", "content", nil)
+	single := getAttributes(t, s.client, attributesInput(b, "single", types.ObjectAttributesEtag))
+	if aws.ToString(single.ETag) != unquote(putOut.ETag) {
+		t.Fatalf("ETag=%q want=%q", aws.ToString(single.ETag), unquote(putOut.ETag))
+	}
+
+	created, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b), Key: aws.String("multipart")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []types.CompletedPart
+	for index, size := range []int{5 * 1024 * 1024, 1024 * 1024} {
+		partNumber := aws.Int32(int32(index + 1))
+		out, err := s.client.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(b), Key: aws.String("multipart"), UploadId: created.UploadId, PartNumber: partNumber, Body: bytes.NewReader(randomTextToLong(size))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, types.CompletedPart{ETag: out.ETag, PartNumber: partNumber})
+	}
+	complete, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(b), Key: aws.String("multipart"), UploadId: created.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	multipart := getAttributes(t, s.client, attributesInput(b, "multipart", types.ObjectAttributesEtag))
+	if aws.ToString(multipart.ETag) != unquote(complete.ETag) || !strings.HasSuffix(aws.ToString(multipart.ETag), "-2") {
+		t.Fatalf("ETag=%q want=%q", aws.ToString(multipart.ETag), unquote(complete.ETag))
+	}
+}
+
+// 어떤 속성을 요청해도 Last-Modified 헤더가 오고 HeadObject 와 같다
+func TestGetObjectAttributesLastModified(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 24), "TestGetObjectAttributesLastModified"
+	put(t, s, b, key, "content", nil)
+
+	head, err := s.client.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesObjectSize))
+	if out.LastModified == nil || !out.LastModified.Equal(aws.ToTime(head.LastModified)) {
+		t.Fatalf("LastModified=%v want=%v", out.LastModified, head.LastModified)
+	}
+}
+
+// 버전 관리를 켠 적 없는 버킷은 버전 ID 가 없고, 켠 뒤 예전 오브젝트는 null 버전이다
+func TestGetObjectAttributesUnversioned(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 25), "TestGetObjectAttributesUnversioned"
+	put(t, s, b, key, "content", nil)
+
+	if out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesObjectSize)); out.VersionId != nil {
+		t.Fatalf("VersionId=%q want=nil", aws.ToString(out.VersionId))
+	}
+
+	// 버전 관리를 켜면 그 전에 올린 오브젝트는 null 버전이라 versionId=null 로 조회된다.
+	// AWS 는 버전 관리를 켜기 전에 쓰던 연결에서는 계속 버전 ID 를 주지 않아 새 클라이언트로 본다
+	enableVersioning(t, s, b)
+	input := attributesInput(b, key, types.ObjectAttributesObjectSize)
+	input.VersionId = aws.String("null")
+	out := getAttributes(t, newSuite(t).client, input)
+	if aws.ToString(out.VersionId) != "null" || aws.ToInt64(out.ObjectSize) != 7 {
+		t.Fatalf("VersionId=%q ObjectSize=%d", aws.ToString(out.VersionId), aws.ToInt64(out.ObjectSize))
+	}
+}
+
+// 멀티파트로 올리지 않은 오브젝트는 ObjectParts 를 요청해도 주지 않는다
+func TestGetObjectAttributesSinglePartObject(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 26), "TestGetObjectAttributesSinglePartObject"
+	put(t, s, b, key, "content", nil)
+
+	out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesObjectParts, types.ObjectAttributesObjectSize))
+	if out.ObjectParts != nil || aws.ToInt64(out.ObjectSize) != 7 {
+		t.Fatalf("ObjectParts=%#v ObjectSize=%d", out.ObjectParts, aws.ToInt64(out.ObjectSize))
+	}
+}
+
+// attributesChecksum 은 체크섬 묶음에서 algorithm 의 값을 꺼낸다
+func attributesChecksum(checksum *types.Checksum, algorithm types.ChecksumAlgorithm) string {
+	if checksum == nil {
+		return ""
+	}
+	switch algorithm {
+	case types.ChecksumAlgorithmCrc32:
+		return aws.ToString(checksum.ChecksumCRC32)
+	case types.ChecksumAlgorithmCrc32c:
+		return aws.ToString(checksum.ChecksumCRC32C)
+	case types.ChecksumAlgorithmSha1:
+		return aws.ToString(checksum.ChecksumSHA1)
+	case types.ChecksumAlgorithmSha256:
+		return aws.ToString(checksum.ChecksumSHA256)
+	case types.ChecksumAlgorithmCrc64nvme:
+		return aws.ToString(checksum.ChecksumCRC64NVME)
+	}
+	return ""
+}
+
+// 단일 PUT 의 체크섬은 알고리즘마다 PutObject 응답 값 그대로 FULL_OBJECT 로 돌려준다
+func TestGetObjectAttributesChecksumAlgorithms(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b := s.bucket(t, 27)
+	var unexpected []string
+	for _, algorithm := range []types.ChecksumAlgorithm{types.ChecksumAlgorithmCrc32, types.ChecksumAlgorithmCrc32c,
+		types.ChecksumAlgorithmSha1, types.ChecksumAlgorithmSha256, types.ChecksumAlgorithmCrc64nvme} {
+		key := "checksum-" + string(algorithm)
+		putOut, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader(key), ChecksumAlgorithm: algorithm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := attributesChecksum(&types.Checksum{ChecksumCRC32: putOut.ChecksumCRC32, ChecksumCRC32C: putOut.ChecksumCRC32C,
+			ChecksumSHA1: putOut.ChecksumSHA1, ChecksumSHA256: putOut.ChecksumSHA256, ChecksumCRC64NVME: putOut.ChecksumCRC64NVME}, algorithm)
+		out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesChecksum))
+		actual := attributesChecksum(out.Checksum, algorithm)
+		var checksumType types.ChecksumType
+		if out.Checksum != nil {
+			checksumType = out.Checksum.ChecksumType
+		}
+		if expected == "" || expected != actual || checksumType != types.ChecksumTypeFullObject {
+			unexpected = append(unexpected, fmt.Sprintf("%s put=%s got=%s type=%s", algorithm, expected, actual, checksumType))
+		}
+	}
+	if len(unexpected) > 0 {
+		t.Fatalf("unexpected: %v", unexpected)
+	}
+}
+
+// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
+func TestGetObjectAttributesDefaultChecksum(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 28), "TestGetObjectAttributesDefaultChecksum"
+	// Go SDK 는 기본으로 CRC32 를 붙이므로 필요할 때만 계산하게 한다
+	_, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader(key)},
+		func(o *s3.Options) { o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesChecksum))
+	if out.Checksum == nil {
+		t.Fatal("Checksum 이 없다")
+	}
+	if want := checksumValue(types.ChecksumAlgorithmCrc64nvme, []byte(key)); aws.ToString(out.Checksum.ChecksumCRC64NVME) != want || out.Checksum.ChecksumType != types.ChecksumTypeFullObject {
+		t.Fatalf("Checksum=%#v want CRC64NVME=%s", out.Checksum, want)
+	}
+}
+
+// 0바이트 오브젝트의 크기·ETag·스토리지 클래스
+func TestGetObjectAttributesEmptyObject(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 29), "TestGetObjectAttributesEmptyObject"
+	put(t, s, b, key, "", nil)
+
+	out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesEtag, types.ObjectAttributesObjectSize, types.ObjectAttributesStorageClass))
+	if aws.ToInt64(out.ObjectSize) != 0 || aws.ToString(out.ETag) != "d41d8cd98f00b204e9800998ecf8427e" || out.StorageClass != types.StorageClassStandard {
+		t.Fatalf("attributes=%#v", out)
+	}
+}
+
+// 최신 버전이 삭제 마커면 404 에, 마커의 버전 ID 를 지정하면 405 에 x-amz-delete-marker 와 마커의 버전 ID 를 붙인다
+func TestGetObjectAttributesDeleteMarkerVersionId(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b, key := s.bucket(t, 30), "TestGetObjectAttributesDeleteMarkerVersionId"
+	enableVersioning(t, s, b)
+	put(t, s, b, key, "content", nil)
+	deleted, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerID := aws.ToString(deleted.VersionId)
+
+	_, err = s.client.GetObjectAttributes(ctx, attributesInput(b, key, types.ObjectAttributesEtag))
+	assertS3Error(t, err, 404, "NoSuchKey")
+	if marker, version := errorHeader(t, err, "x-amz-delete-marker"), errorHeader(t, err, "x-amz-version-id"); marker != "true" || version != markerID {
+		t.Fatalf("x-amz-delete-marker=%q x-amz-version-id=%q want true, %q", marker, version, markerID)
+	}
+
+	input := attributesInput(b, key, types.ObjectAttributesEtag)
+	input.VersionId = aws.String(markerID)
+	_, err = s.client.GetObjectAttributes(ctx, input)
+	assertS3Error(t, err, 405, "MethodNotAllowed")
+	if marker, version := errorHeader(t, err, "x-amz-delete-marker"), errorHeader(t, err, "x-amz-version-id"); marker != "true" || version != markerID {
+		t.Fatalf("x-amz-delete-marker=%q x-amz-version-id=%q want true, %q", marker, version, markerID)
+	}
+}
+
+// SSE-C 오브젝트는 키가 없으면 400, 올린 키로는 조회되고, 다른 키는 403, 키와 맞지 않는 MD5 는 400 이다
+func TestGetObjectAttributesSseC(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b, key := ssecBucket(t, s, 31), "TestGetObjectAttributesSseC"
+	putOut, err := s.client.PutObject(ctx, sseCPutInput(b, key, []byte("content")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = s.client.GetObjectAttributes(ctx, attributesInput(b, key, types.ObjectAttributesEtag))
+	assertS3Error(t, err, 400, "InvalidRequest")
+	out := getAttributes(t, s.client, withSseC(attributesInput(b, key, types.ObjectAttributesEtag, types.ObjectAttributesObjectSize), sseCKey, sseCKeyMD5))
+	if aws.ToString(out.ETag) != unquote(putOut.ETag) || aws.ToInt64(out.ObjectSize) != 7 {
+		t.Fatalf("ETag=%q ObjectSize=%d want ETag=%q", aws.ToString(out.ETag), aws.ToInt64(out.ObjectSize), unquote(putOut.ETag))
+	}
+	_, err = s.client.GetObjectAttributes(ctx, withSseC(attributesInput(b, key, types.ObjectAttributesEtag), attributesOtherSseKey, attributesOtherSseKeyMD5))
+	assertS3Error(t, err, 403, "AccessDenied")
+	_, err = s.client.GetObjectAttributes(ctx, withSseC(attributesInput(b, key, types.ObjectAttributesEtag), sseCKey, attributesOtherSseKeyMD5))
+	assertS3Error(t, err, 400, "InvalidArgument")
+}
+
+// SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 이다
+func TestGetObjectAttributesSseCNotEncrypted(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 32), "TestGetObjectAttributesSseCNotEncrypted"
+	put(t, s, b, key, "content", nil)
+
+	_, err := s.client.GetObjectAttributes(context.Background(), withSseC(attributesInput(b, key, types.ObjectAttributesEtag), sseCKey, sseCKeyMD5))
+	assertS3Error(t, err, 400, "InvalidRequest")
+}
+
+// 조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 이다
+func TestGetObjectAttributesSseS3Header(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 33), "TestGetObjectAttributesSseS3Header"
+	if _, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader("content"), ServerSideEncryption: types.ServerSideEncryptionAes256}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := s.client.GetObjectAttributes(context.Background(), attributesInput(b, key, types.ObjectAttributesEtag),
+		headersOption("sse-header", map[string]string{"x-amz-server-side-encryption": "AES256"}))
+	assertS3Error(t, err, 400, "InvalidArgument")
+}
+
+// 조건부 헤더: API 문서의 요청 문법에는 없지만 설명에 있고 AWS 가 반영한다.
+// 304 가 되어야 하는 If-None-Match 일치·If-Modified-Since 이후 날짜는 AWS 가 500 InternalError 를 돌려주어
+// 테스트하지 않는다(2026-12-03 실측).
+
+// If-Match 가 맞으면 200, 틀리면 412 다
+func TestGetObjectAttributesIfMatch(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 34), "TestGetObjectAttributesIfMatch"
+	eTag := aws.ToString(put(t, s, b, key, "content", nil).ETag)
+
+	out, err := s.client.GetObjectAttributes(context.Background(), attributesInput(b, key, types.ObjectAttributesEtag),
+		headersOption("if-match", map[string]string{"If-Match": eTag}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToString(out.ETag) != unquote(&eTag) {
+		t.Fatalf("ETag=%q want=%q", aws.ToString(out.ETag), unquote(&eTag))
+	}
+	_, err = s.client.GetObjectAttributes(context.Background(), attributesInput(b, key, types.ObjectAttributesEtag),
+		headersOption("if-match", map[string]string{"If-Match": "\"00000000000000000000000000000000\""}))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+}
+
+// If-Unmodified-Since 가 마지막 수정 시각이면 200, 그 전 날짜면 412 다
+func TestGetObjectAttributesIfUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b, key := s.bucket(t, 35), "TestGetObjectAttributesIfUnmodifiedSince"
+	put(t, s, b, key, "content", nil)
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastModified := aws.ToTime(head.LastModified)
+
+	out, err := s.client.GetObjectAttributes(ctx, attributesInput(b, key, types.ObjectAttributesObjectSize),
+		headersOption("if-unmodified-since", map[string]string{"If-Unmodified-Since": lastModified.UTC().Format(http.TimeFormat)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToInt64(out.ObjectSize) != 7 {
+		t.Fatalf("ObjectSize=%d", aws.ToInt64(out.ObjectSize))
+	}
+	_, err = s.client.GetObjectAttributes(ctx, attributesInput(b, key, types.ObjectAttributesObjectSize),
+		headersOption("if-unmodified-since", map[string]string{"If-Unmodified-Since": lastModified.Add(-24 * time.Hour).UTC().Format(http.TimeFormat)}))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+}
+
+// If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 이다
+func TestGetObjectAttributesIfMatchAndUnmodifiedSince(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b, key := s.bucket(t, 36), "TestGetObjectAttributesIfMatchAndUnmodifiedSince"
+	eTag := aws.ToString(put(t, s, b, key, "content", nil).ETag)
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := s.client.GetObjectAttributes(ctx, attributesInput(b, key, types.ObjectAttributesEtag),
+		headersOption("if-match-unmodified", map[string]string{"If-Match": eTag,
+			"If-Unmodified-Since": aws.ToTime(head.LastModified).Add(-24 * time.Hour).UTC().Format(http.TimeFormat)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToString(out.ETag) != unquote(&eTag) {
+		t.Fatalf("ETag=%q want=%q", aws.ToString(out.ETag), unquote(&eTag))
 	}
 }

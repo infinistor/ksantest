@@ -2801,16 +2801,25 @@ public class Policy extends TestBase {
 
 	/** SDK V1 에는 GetObjectAttributes 가 없어 user 의 SigV4 헤더 서명으로 직접 보낸다(ETag, ObjectSize) */
 	MyResult getObjectAttributesAs(UserData user, String bucketName, String key) throws MalformedURLException {
+		return getObjectAttributesAs(user, bucketName, key, null);
+	}
+
+	/** versionId 가 null 이 아니면 그 버전을 조회한다 */
+	MyResult getObjectAttributesAs(UserData user, String bucketName, String key, String versionId)
+			throws MalformedURLException {
 		var endpoint = createURL(bucketName, key);
 		var parameters = new HashMap<String, String>();
 		parameters.put("attributes", "");
+		if (versionId != null)
+			parameters.put("versionId", versionId);
 		var headers = new HashMap<String, String>();
 		headers.put("x-amz-content-sha256", AWS4SignerBase.EMPTY_BODY_SHA256);
 		headers.put("x-amz-object-attributes", "ETag,ObjectSize");
 		var signer = new AWS4SignerForAuthorizationHeader(endpoint, "GET", "s3", config.regionName);
 		headers.put("Authorization", signer.computeSignature(headers, parameters, AWS4SignerBase.EMPTY_BODY_SHA256,
 				user.accessKey, user.secretKey));
-		return NetUtils.putUpload(new URL(endpoint + "?attributes"), "GET", headers, null);
+		var query = versionId == null ? "?attributes" : "?attributes&versionId=" + versionId;
+		return NetUtils.putUpload(new URL(endpoint + query), "GET", headers, null);
 	}
 
 	@Test
@@ -3001,6 +3010,63 @@ public class Policy extends TestBase {
 					getObjectAttributesAs(config.altUser, bucketName, key));
 		}
 		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Version")
+	public void testBucketPolicyGetObjectVersionAttributes() throws MalformedURLException {
+		var key = "testBucketPolicyGetObjectVersionAttributes";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 버전을 지정하면 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 가 모두 있어야 하고,
+		// 지정하지 않으면 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다.
+		// 각 항목: 허용 액션, 버전 없이 되는지, 버전을 지정하면 되는지
+		var cases = List.of(
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes"), true, false),
+				List.of(List.of("s3:GetObjectVersion", "s3:GetObjectVersionAttributes"), false, true),
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersion"), true, false),
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"), true, false));
+		// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+		var buckets = new ArrayList<String>();
+		var versionIds = new ArrayList<String>();
+		for (var c : cases) {
+			var bucketName = createBucket(client, 129);
+			checkConfigureVersioningRetry(bucketName, BucketVersioningConfiguration.ENABLED);
+			versionIds.add(client.putObject(putRequestOf(bucketName, key, "content", null)).getVersionId());
+			putPolicy(client, bucketName, statementOf("Allow", c.get(0), arnOf(bucketName + "/*")));
+			buckets.add(bucketName);
+		}
+		waitPolicyPropagation();
+		for (var i = 0; i < cases.size(); i++) {
+			var c = cases.get(i);
+			checkResult(unexpected, c.get(0) + " 버전 없음", (Boolean) c.get(1), HttpStatus.SC_OK,
+					getObjectAttributesAs(config.altUser, buckets.get(i), key));
+			checkResult(unexpected, c.get(0) + " 버전 지정", (Boolean) c.get(2), HttpStatus.SC_OK,
+					getObjectAttributesAs(config.altUser, buckets.get(i), key, versionIds.get(i)));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyGetObjectAttributesMissingKey() throws MalformedURLException {
+		var client = getClient();
+		var key = "testBucketPolicyGetObjectAttributesMissingKey";
+		var actions = List.of("s3:GetObject", "s3:GetObjectAttributes");
+		// 없는 키는 s3:ListBucket 이 없으면 403, 있으면 404 다
+		var withoutList = createObjectBucketWith(client, 130, key, actions, null);
+		var withList = createBucket(client, 130, ObjectOwnership.BucketOwnerEnforced);
+		putPolicy(client, withList, statementOf("Allow", actions, arnOf(withList + "/*")),
+				statementOf("Allow", "s3:ListBucket", arnOf(withList)));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		checkResult(unexpected, "ListBucket 없음", false, HttpStatus.SC_OK,
+				getObjectAttributesAs(config.altUser, withoutList, "not-exist"));
+		assertEquals(List.of(), unexpected);
+		var result = getObjectAttributesAs(config.altUser, withList, "not-exist");
+		assertEquals(HttpStatus.SC_NOT_FOUND, result.statusCode, result.message);
+		assertTrue(result.message.contains("<Code>" + MainData.NO_SUCH_KEY + "</Code>"), result.message);
 	}
 
 	@Test

@@ -1015,6 +1015,26 @@ class Policy {
 	}
 
 	/**
+	 * 버전을 지정한 GetObjectAttributes 는 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 로 판정되는지 확인
+	 */
+	@Test
+	@Tag("Version")
+	void testBucketPolicyGetObjectVersionAttributes() throws MalformedURLException {
+		test.testBucketPolicyGetObjectVersionAttributes();
+		testV2.testBucketPolicyGetObjectVersionAttributes();
+	}
+
+	/**
+	 * 없는 키의 GetObjectAttributes 가 s3:ListBucket 이 없으면 403, 있으면 404 인지 확인
+	 */
+	@Test
+	@Tag("Action")
+	void testBucketPolicyGetObjectAttributesMissingKey() throws MalformedURLException {
+		test.testBucketPolicyGetObjectAttributesMissingKey();
+		testV2.testBucketPolicyGetObjectAttributesMissingKey();
+	}
+
+	/**
 	 * 수명주기·암호화·Object Lock 설정과 PutBucketAcl 액션이 정책대로 판정되는지 확인
 	 */
 	@Test

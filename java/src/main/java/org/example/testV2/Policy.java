@@ -2884,6 +2884,71 @@ public class Policy extends TestBase {
 	}
 
 	@Test
+	@Tag("Version")
+	public void testBucketPolicyGetObjectVersionAttributes() {
+		var key = "testBucketPolicyGetObjectVersionAttributes";
+		var client = getClient();
+		var unexpected = new ArrayList<String>();
+		// 버전을 지정하면 s3:GetObjectVersion 과 s3:GetObjectVersionAttributes 가 모두 있어야 하고,
+		// 지정하지 않으면 s3:GetObject 와 s3:GetObjectAttributes 가 모두 있어야 한다.
+		// 각 항목: 허용 액션, 버전 없이 되는지, 버전을 지정하면 되는지
+		var cases = List.of(
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes"), true, false),
+				List.of(List.of("s3:GetObjectVersion", "s3:GetObjectVersionAttributes"), false, true),
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersion"), true, false),
+				List.of(List.of("s3:GetObject", "s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"), true, false));
+		// 같은 버킷의 정책을 바꾸면 AWS 는 한동안 예전 정책으로 답하므로 정책마다 버킷을 따로 만든다
+		var buckets = new ArrayList<String>();
+		var versionIds = new ArrayList<String>();
+		for (var c : cases) {
+			var bucketName = createBucket(client, 129);
+			checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+			versionIds.add(client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("content"))
+					.versionId());
+			putPolicy(client, bucketName, statementOf("Allow", c.get(0), arnOf(bucketName + "/*")));
+			buckets.add(bucketName);
+		}
+		waitPolicyPropagation();
+		for (var i = 0; i < cases.size(); i++) {
+			var c = cases.get(i);
+			var bucketName = buckets.get(i);
+			var versionId = versionIds.get(i);
+			// AWS 는 같은 연결에서 앞 버킷의 판정을 이어 쓸 수 있어 버킷마다 새 클라이언트로 본다
+			var altClient = getAltClient();
+			checkAccess(unexpected, c.get(0) + " 버전 없음", (Boolean) c.get(1),
+					() -> altClient.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+							.objectAttributes(ObjectAttributes.E_TAG)));
+			checkAccess(unexpected, c.get(0) + " 버전 지정", (Boolean) c.get(2),
+					() -> altClient.getObjectAttributes(g -> g.bucket(bucketName).key(key).versionId(versionId)
+							.objectAttributes(ObjectAttributes.E_TAG)));
+		}
+		assertEquals(List.of(), unexpected);
+	}
+
+	@Test
+	@Tag("Action")
+	public void testBucketPolicyGetObjectAttributesMissingKey() {
+		var client = getClient();
+		var key = "testBucketPolicyGetObjectAttributesMissingKey";
+		var actions = List.of("s3:GetObject", "s3:GetObjectAttributes");
+		// 없는 키는 s3:ListBucket 이 없으면 403, 있으면 404 다
+		var withoutList = createObjectBucketWith(client, 130, key, actions, null);
+		var withList = createBucket(client, 130, ObjectOwnership.BUCKET_OWNER_ENFORCED);
+		putPolicy(client, withList, statementOf("Allow", actions, arnOf(withList + "/*")),
+				statementOf("Allow", "s3:ListBucket", arnOf(withList)));
+		waitPolicyPropagation();
+
+		var unexpected = new ArrayList<String>();
+		var altClient = getAltClient();
+		checkAccess(unexpected, "ListBucket 없음", false, () -> altClient.getObjectAttributes(
+				g -> g.bucket(withoutList).key("not-exist").objectAttributes(ObjectAttributes.E_TAG)));
+		assertEquals(List.of(), unexpected);
+		var listClient = getAltClient();
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY, () -> listClient.getObjectAttributes(
+				g -> g.bucket(withList).key("not-exist").objectAttributes(ObjectAttributes.E_TAG)));
+	}
+
+	@Test
 	@Tag("Action")
 	public void testBucketPolicyBucketConfigActionsMore() {
 		var client = getClient();

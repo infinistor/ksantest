@@ -642,5 +642,330 @@ namespace s3tests.Test
 			Assert.Null(fullHead.ChecksumCRC64NVME);
 			Assert.Equal(PartSizes[0], fullHead.ContentLength);
 		}
+
+		/// <summary>32바이트 0 으로 만든 다른 SSE-C 키와 그 MD5</summary>
+		private const string OtherSseKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+		private const string OtherSseKeyMD5 = "cLyPS3KoaSFGi/joRB3OUQ==";
+		private const string SseKey = "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=";
+		private const string SseKeyMD5 = "DWygnHRtgiJ77HCm+1rvHw==";
+
+		private static SSECustomerKey SseC(string key, string md5) => new(ServerSideEncryptionCustomerMethod.AES256, key, md5);
+
+		/// <summary>조건부 헤더용 HTTP 날짜</summary>
+		private static string HttpDate(DateTime time) => time.ToUniversalTime().ToString("r");
+
+		private static List<KeyValuePair<string, string>> Headers(params (string Name, string Value)[] headers)
+			=> headers.Select(h => new KeyValuePair<string, string>(h.Name, h.Value)).ToList();
+
+		private static string Unquote(string eTag) => eTag.Replace("\"", "");
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ETag")]
+		[Trait(MainData.Explanation, "ETag 가 PutObject·CompleteMultipartUpload 응답 값에서 따옴표를 뺀 값인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesETag()
+		{
+			TestId = 23;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			// ETag 는 PutObject·CompleteMultipartUpload 응답의 값에서 따옴표를 뺀 값이다
+			var put = client.PutObject(bucketName, "single", body: "content");
+			var single = client.GetObjectAttributes(bucketName, "single", [ObjectAttributes.ETag]);
+			Assert.Equal(Unquote(put.ETag), single.ETag);
+
+			var upload = S3Utils.SetupMultipartUpload(client, bucketName, "multipart", 6 * MainData.MB);
+			var complete = client.CompleteMultipartUpload(bucketName, "multipart", upload.UploadId, upload.Parts);
+			var multipart = client.GetObjectAttributes(bucketName, "multipart", [ObjectAttributes.ETag]);
+			Assert.Equal(Unquote(complete.ETag), multipart.ETag);
+			Assert.EndsWith($"-{upload.Parts.Count}", multipart.ETag);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "LastModified")]
+		[Trait(MainData.Explanation, "Last-Modified 헤더가 HeadObject 와 같은지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesLastModified()
+		{
+			TestId = 24;
+			var key = "TestGetObjectAttributesLastModified";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+
+			// 어떤 속성을 요청해도 Last-Modified 헤더가 오고 HeadObject 와 같다
+			var head = client.HeadObject(bucketName, key);
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectSize]);
+			Assert.NotNull(response.LastModified);
+			Assert.Equal(head.LastModified, response.LastModified);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Versioning")]
+		[Trait(MainData.Explanation, "버전 관리를 켠 적 없는 버킷은 버전 ID 가 없고, 켠 뒤 예전 오브젝트는 null 버전인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesUnversioned()
+		{
+			TestId = 25;
+			var key = "TestGetObjectAttributesUnversioned";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+
+			// 버전 관리를 켠 적 없는 버킷은 x-amz-version-id 를 주지 않는다
+			Assert.Null(client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectSize]).VersionId);
+
+			// 버전 관리를 켜면 그 전에 올린 오브젝트는 null 버전이라 versionId=null 로 조회된다.
+			// AWS 는 버전 관리를 켜기 전에 쓰던 연결에서는 계속 버전 ID 를 주지 않아 새 클라이언트로 본다
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var nullVersion = GetClient().GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectSize], versionId: "null");
+			Assert.Equal("null", nullVersion.VersionId);
+			Assert.Equal(7, nullVersion.ObjectSize);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ObjectParts")]
+		[Trait(MainData.Explanation, "단일 PUT 오브젝트는 ObjectParts 를 요청해도 주지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesSinglePartObject()
+		{
+			TestId = 26;
+			var key = "TestGetObjectAttributesSinglePartObject";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+
+			// 멀티파트로 올리지 않은 오브젝트는 ObjectParts 를 요청해도 주지 않는다
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectParts, ObjectAttributes.ObjectSize]);
+			Assert.Null(response.ObjectParts);
+			Assert.Equal(7, response.ObjectSize);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Checksum")]
+		[Trait(MainData.Explanation, "알고리즘별 단일 PUT 체크섬이 PutObject 응답 값과 같고 FULL_OBJECT 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesChecksumAlgorithms()
+		{
+			TestId = 27;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var unexpected = new List<string>();
+
+			// 단일 PUT 의 체크섬은 알고리즘마다 PutObject 응답 값 그대로 FULL_OBJECT 로 돌려준다
+			foreach (var algorithm in new[] { ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC32C, ChecksumAlgorithm.SHA1,
+				ChecksumAlgorithm.SHA256, ChecksumAlgorithm.CRC64NVME })
+			{
+				var key = $"checksum-{algorithm.Value}";
+				var put = client.PutObject(bucketName, key, body: key, checksumAlgorithm: algorithm);
+				var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.Checksum]);
+				var expected = CheckSum.GetChecksum(put, algorithm);
+				var actual = CheckSum.GetChecksum(response, algorithm);
+				var type = response.Checksum?.ChecksumType;
+				if (expected == null || expected != actual || type != ChecksumType.FULL_OBJECT)
+					unexpected.Add($"{algorithm.Value} put={expected} got={actual} type={type?.Value}");
+			}
+			Assert.Empty(unexpected);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Checksum")]
+		[Trait(MainData.Explanation, "체크섬 없이 올린 오브젝트에 CRC64NVME 전체 체크섬이 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesDefaultChecksum()
+		{
+			TestId = 28;
+			var key = "TestGetObjectAttributesDefaultChecksum";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
+			client.PutObject(bucketName, key, body: key);
+
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.Checksum]);
+			Assert.NotNull(response.Checksum);
+			Assert.Equal(CheckSum.CalculateChecksum(ChecksumAlgorithm.CRC64NVME, key), response.Checksum.ChecksumCRC64NVME);
+			Assert.Equal(ChecksumType.FULL_OBJECT, response.Checksum.ChecksumType);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Basic")]
+		[Trait(MainData.Explanation, "0바이트 오브젝트의 크기·ETag·스토리지 클래스 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesEmptyObject()
+		{
+			TestId = 29;
+			var key = "TestGetObjectAttributesEmptyObject";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "");
+
+			var response = client.GetObjectAttributes(bucketName, key,
+				[ObjectAttributes.ETag, ObjectAttributes.ObjectSize, ObjectAttributes.StorageClass]);
+			Assert.Equal(0, response.ObjectSize);
+			Assert.Equal("d41d8cd98f00b204e9800998ecf8427e", response.ETag);
+			Assert.Equal(S3StorageClass.Standard, response.StorageClass);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Version")]
+		[Trait(MainData.Explanation, "삭제 마커가 최신이면 404, 마커의 버전을 지정하면 405 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestGetObjectAttributesDeleteMarkerVersionId()
+		{
+			TestId = 30;
+			var key = "TestGetObjectAttributesDeleteMarkerVersionId";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			client.PutObject(bucketName, key, body: "content");
+			var markerId = client.DeleteObject(bucketName, key).VersionId;
+
+			// .NET SDK 는 오류 응답의 헤더를 주지 않아 x-amz-delete-marker·x-amz-version-id 는 확인하지 않는다
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag]));
+			// 삭제 마커의 버전 ID 를 지정하면 405 MethodNotAllowed 다
+			AssertS3Error(HttpStatusCode.MethodNotAllowed, MainData.METHOD_NOT_ALLOWED,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], versionId: markerId));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "SSE-C")]
+		[Trait(MainData.Explanation, "SSE-C 오브젝트는 키가 없으면 400, 다른 키면 403, MD5 가 틀리면 400 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesSseC()
+		{
+			TestId = 31;
+			var key = "TestGetObjectAttributesSseC";
+			var client = GetClientHttps();
+			var bucketName = GetNewBucket(client);
+			UnblockSseC(bucketName);
+			var put = client.PutObject(bucketName, key, body: "content", sseCustomerKey: SseC(SseKey, SseKeyMD5));
+
+			// SSE-C 오브젝트는 키 없이 조회할 수 없다
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_REQUEST,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag]));
+			// 올린 키로는 조회된다
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag, ObjectAttributes.ObjectSize],
+				sseCustomerKey: SseC(SseKey, SseKeyMD5));
+			Assert.Equal(Unquote(put.ETag), response.ETag);
+			Assert.Equal(7, response.ObjectSize);
+			// 다른 키는 403, 키와 맞지 않는 MD5 는 400 이다
+			AssertS3Error(HttpStatusCode.Forbidden, MainData.ACCESS_DENIED,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], sseCustomerKey: SseC(OtherSseKey, OtherSseKeyMD5)));
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_ARGUMENT,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], sseCustomerKey: SseC(SseKey, OtherSseKeyMD5)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "SSE-C")]
+		[Trait(MainData.Explanation, "SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestGetObjectAttributesSseCNotEncrypted()
+		{
+			TestId = 32;
+			var key = "TestGetObjectAttributesSseCNotEncrypted";
+			var client = GetClientHttps();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+
+			// SSE-C 로 올리지 않은 오브젝트에 SSE-C 키를 보내면 400 이다
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_REQUEST,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], sseCustomerKey: SseC(SseKey, SseKeyMD5)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Encryption")]
+		[Trait(MainData.Explanation, "조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestGetObjectAttributesSseS3Header()
+		{
+			TestId = 33;
+			var key = "TestGetObjectAttributesSseS3Header";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content", sseKey: ServerSideEncryptionMethod.AES256);
+
+			// 조회 요청에 x-amz-server-side-encryption 헤더를 보내면 400 이다
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_ARGUMENT,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag],
+					headerList: Headers(("x-amz-server-side-encryption", "AES256"))));
+		}
+
+		// 조건부 헤더: API 문서의 요청 문법에는 없지만 설명에 있고 AWS 가 반영한다.
+		// 304 가 되어야 하는 If-None-Match 일치·If-Modified-Since 이후 날짜는 AWS 가 500 InternalError 를 돌려주어
+		// 테스트하지 않는다(2026-12-03 실측).
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "If-Match 가 맞으면 200, 틀리면 412 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesIfMatch()
+		{
+			TestId = 34;
+			var key = "TestGetObjectAttributesIfMatch";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var eTag = client.PutObject(bucketName, key, body: "content").ETag;
+
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag], headerList: Headers(("If-Match", eTag)));
+			Assert.Equal(Unquote(eTag), response.ETag);
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag],
+					headerList: Headers(("If-Match", "\"00000000000000000000000000000000\""))));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "If-Unmodified-Since 가 마지막 수정 시각이면 200, 그 전이면 412 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesIfUnmodifiedSince()
+		{
+			TestId = 35;
+			var key = "TestGetObjectAttributesIfUnmodifiedSince";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: "content");
+			var lastModified = client.HeadObject(bucketName, key).LastModified.Value;
+
+			// 마지막 수정 시각 이후로 바뀌지 않았으면 200, 그 전 날짜면 412 다
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectSize],
+				headerList: Headers(("If-Unmodified-Since", HttpDate(lastModified))));
+			Assert.Equal(7, response.ObjectSize);
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectSize],
+					headerList: Headers(("If-Unmodified-Since", HttpDate(lastModified.AddDays(-1))))));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "Conditional")]
+		[Trait(MainData.Explanation, "If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesIfMatchAndUnmodifiedSince()
+		{
+			TestId = 36;
+			var key = "TestGetObjectAttributesIfMatchAndUnmodifiedSince";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var eTag = client.PutObject(bucketName, key, body: "content").ETag;
+			var lastModified = client.HeadObject(bucketName, key).LastModified.Value;
+
+			// If-Match 가 맞으면 If-Unmodified-Since 가 틀려도 200 이다
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ETag],
+				headerList: Headers(("If-Match", eTag), ("If-Unmodified-Since", HttpDate(lastModified.AddDays(-1)))));
+			Assert.Equal(Unquote(eTag), response.ETag);
+		}
 	}
 }
