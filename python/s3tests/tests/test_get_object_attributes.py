@@ -441,3 +441,138 @@ class TestGetObjectAttributes(S3TestBase):
         )
         assert response["VersionId"] == version_id
         assert response["ObjectSize"] == 7
+
+    # 파트 크기: 5 MiB, 5 MiB, 1 KiB (마지막 파트만 짧다)
+    PART_SIZES = [5 * md.MB, 5 * md.MB, md.KB]
+
+    def _upload_checksum_parts(self, client, bucket_name, key, checksum_type):
+        """PART_SIZES 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.
+
+        완료 응답의 객체 체크섬과 UploadPart 응답의 파트 체크섬을 돌려준다.
+        """
+        composite = checksum_type == "COMPOSITE"
+        algorithm = "CRC32" if composite else "CRC64NVME"
+        field = "ChecksumCRC32" if composite else "ChecksumCRC64NVME"
+        upload_id = client.create_multipart_upload(
+            Bucket=bucket_name, Key=key, ChecksumAlgorithm=algorithm, ChecksumType=checksum_type
+        )["UploadId"]
+        parts = []
+        part_checksums = []
+        for index, size in enumerate(self.PART_SIZES):
+            part_number = index + 1
+            content = utils.random_text_to_long(size)
+            params = checksum.apply_put_checksum_params(
+                {
+                    "Bucket": bucket_name,
+                    "Key": key,
+                    "UploadId": upload_id,
+                    "PartNumber": part_number,
+                    "Body": content.encode("utf-8"),
+                },
+                algorithm,
+                content,
+            )
+            response = client.upload_part(**params)
+            part_checksums.append(response[field])
+            part = {"PartNumber": part_number, "ETag": response["ETag"]}
+            if composite:
+                part[field] = response[field]
+            parts.append(part)
+        complete = client.complete_multipart_upload(
+            Bucket=bucket_name,
+            Key=key,
+            UploadId=upload_id,
+            ChecksumType=checksum_type,
+            MultipartUpload={"Parts": parts},
+        )
+        return complete[field], part_checksums
+
+    @pytest.mark.tag("ObjectParts")
+    def test_get_object_attributes_parts_composite(self):
+        key = "test_get_object_attributes_parts_composite"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 19)
+        object_checksum, part_checksums = self._upload_checksum_parts(client, bucket_name, key, "COMPOSITE")
+
+        response = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["Checksum", "ObjectParts"]
+        )
+
+        # 객체 체크섬은 완료 응답의 값에서 파트 수 접미사(-3)를 뺀 값이다
+        assert object_checksum.endswith(f"-{len(self.PART_SIZES)}"), object_checksum
+        assert response["Checksum"]["ChecksumCRC32"] == object_checksum.rsplit("-", 1)[0]
+        assert response["Checksum"]["ChecksumType"] == "COMPOSITE"
+
+        # COMPOSITE 객체는 파트마다 번호·크기·체크섬을 돌려준다
+        object_parts = response["ObjectParts"]
+        assert object_parts["TotalPartsCount"] == len(self.PART_SIZES)
+        assert object_parts.get("IsTruncated", False) is False
+        assert [p["PartNumber"] for p in object_parts["Parts"]] == [1, 2, 3]
+        assert [p["Size"] for p in object_parts["Parts"]] == self.PART_SIZES
+        assert [p.get("ChecksumCRC32") for p in object_parts["Parts"]] == part_checksums
+
+    @pytest.mark.tag("ObjectParts")
+    def test_get_object_attributes_parts_pagination(self):
+        key = "test_get_object_attributes_parts_pagination"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 20)
+        self._upload_checksum_parts(client, bucket_name, key, "COMPOSITE")
+
+        # MaxParts 로 잘라도 TotalPartsCount 는 전체 파트 수이고, 다음 마커는 마지막으로 돌려준 파트 번호다
+        first = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["ObjectParts"], MaxParts=2
+        )["ObjectParts"]
+        assert first["TotalPartsCount"] == len(self.PART_SIZES)
+        assert first["MaxParts"] == 2
+        assert first["IsTruncated"] is True
+        assert first["NextPartNumberMarker"] == 2
+        assert [p["PartNumber"] for p in first["Parts"]] == [1, 2]
+
+        # PartNumberMarker 는 그 번호 다음 파트부터 돌려준다
+        second = client.get_object_attributes(
+            Bucket=bucket_name,
+            Key=key,
+            ObjectAttributes=["ObjectParts"],
+            PartNumberMarker=first["NextPartNumberMarker"],
+        )["ObjectParts"]
+        assert second["TotalPartsCount"] == len(self.PART_SIZES)
+        assert second["PartNumberMarker"] == 2
+        assert second.get("IsTruncated", False) is False
+        assert [p["PartNumber"] for p in second["Parts"]] == [3]
+
+    @pytest.mark.tag("ObjectParts")
+    def test_get_object_attributes_parts_full_object(self):
+        key = "test_get_object_attributes_parts_full_object"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 21)
+        object_checksum, _ = self._upload_checksum_parts(client, bucket_name, key, "FULL_OBJECT")
+
+        response = client.get_object_attributes(
+            Bucket=bucket_name, Key=key, ObjectAttributes=["Checksum", "ObjectParts"]
+        )
+
+        # 객체 체크섬은 완료 응답의 값 그대로다
+        assert response["Checksum"]["ChecksumCRC64NVME"] == object_checksum
+        assert response["Checksum"]["ChecksumType"] == "FULL_OBJECT"
+        # FULL_OBJECT 객체는 파트 수만 돌려주고 파트 목록은 없다
+        assert response["ObjectParts"]["TotalPartsCount"] == len(self.PART_SIZES)
+        assert response["ObjectParts"].get("Parts", []) == []
+
+    @pytest.mark.tag("ObjectParts")
+    def test_get_object_attributes_part_number_checksum(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 22)
+        _, part_checksums = self._upload_checksum_parts(client, bucket_name, "composite", "COMPOSITE")
+        self._upload_checksum_parts(client, bucket_name, "full-object", "FULL_OBJECT")
+
+        # COMPOSITE 객체를 partNumber 로 받으면 그 파트의 체크섬이 온다
+        for part_number in (1, 3):
+            head = client.head_object(
+                Bucket=bucket_name, Key="composite", PartNumber=part_number, ChecksumMode="ENABLED"
+            )
+            assert head.get("ChecksumCRC32") == part_checksums[part_number - 1]
+            assert head.get("ChecksumType") == "COMPOSITE"
+        # FULL_OBJECT 객체를 partNumber 로 받으면 체크섬이 오지 않는다
+        head = client.head_object(Bucket=bucket_name, Key="full-object", PartNumber=1, ChecksumMode="ENABLED")
+        assert head.get("ChecksumCRC64NVME") is None
+        assert head["ContentLength"] == self.PART_SIZES[0]

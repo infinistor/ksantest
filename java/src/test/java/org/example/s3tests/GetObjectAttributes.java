@@ -195,4 +195,41 @@ class GetObjectAttributes {
 	void testGetObjectAttributesDeleteMarker() {
 		testV2.testGetObjectAttributesDeleteMarker();
 	}
+
+	/**
+	 * CRC32 COMPOSITE 멀티파트 객체의 ObjectParts 가 파트별 번호·크기·체크섬을 돌려주고,
+	 * 객체 체크섬에 파트 수 접미사가 없는지 확인
+	 */
+	@Test
+	@Tag("ObjectParts")
+	void testGetObjectAttributesPartsComposite() {
+		testV2.testGetObjectAttributesPartsComposite();
+	}
+
+	/**
+	 * ObjectParts 의 MaxParts·PartNumberMarker 페이지 넘김과 TotalPartsCount·NextPartNumberMarker 확인
+	 */
+	@Test
+	@Tag("ObjectParts")
+	void testGetObjectAttributesPartsPagination() {
+		testV2.testGetObjectAttributesPartsPagination();
+	}
+
+	/**
+	 * CRC64NVME FULL_OBJECT 멀티파트 객체는 ObjectParts 에 파트 수만 있고 파트 목록이 없는지 확인
+	 */
+	@Test
+	@Tag("ObjectParts")
+	void testGetObjectAttributesPartsFullObject() {
+		testV2.testGetObjectAttributesPartsFullObject();
+	}
+
+	/**
+	 * HeadObject partNumber 응답의 체크섬이 COMPOSITE 는 그 파트의 값이고 FULL_OBJECT 는 없는지 확인
+	 */
+	@Test
+	@Tag("ObjectParts")
+	void testGetObjectAttributesPartNumberChecksum() {
+		testV2.testGetObjectAttributesPartNumberChecksum();
+	}
 }

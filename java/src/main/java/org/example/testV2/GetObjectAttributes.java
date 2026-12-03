@@ -12,6 +12,7 @@ package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,6 +32,7 @@ import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
+import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
@@ -603,5 +605,136 @@ public class GetObjectAttributes extends TestBase {
 				.objectAttributes(ObjectAttributes.OBJECT_SIZE));
 		assertEquals(versionId, response.versionId());
 		assertEquals(7, response.objectSize());
+	}
+
+	/** 파트 크기: 5 MiB, 5 MiB, 1 KiB (마지막 파트만 짧다) */
+	private static final List<Integer> PART_SIZES = List.of(5 * MainData.MB, 5 * MainData.MB, MainData.KB);
+
+	/** 체크섬을 지정한 3파트 멀티파트 업로드 결과 */
+	private record ChecksumUpload(String checksum, List<String> partChecksums) {
+	}
+
+	/**
+	 * PART_SIZES 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.
+	 * 완료 응답의 객체 체크섬과 UploadPart 응답의 파트 체크섬을 돌려준다.
+	 */
+	private ChecksumUpload uploadChecksumParts(String bucketName, String key, ChecksumType checksumType) {
+		var client = getClient();
+		var composite = checksumType == ChecksumType.COMPOSITE;
+		var algorithm = composite ? ChecksumAlgorithm.CRC32 : ChecksumAlgorithm.CRC64_NVME;
+		var uploadId = client.createMultipartUpload(c -> c.bucket(bucketName).key(key)
+				.checksumAlgorithm(algorithm).checksumType(checksumType)).uploadId();
+		var parts = new ArrayList<CompletedPart>();
+		var partChecksums = new ArrayList<String>();
+		for (var index = 0; index < PART_SIZES.size(); index++) {
+			var partNumber = index + 1;
+			var response = client.uploadPart(u -> u.bucket(bucketName).key(key).uploadId(uploadId)
+					.partNumber(partNumber).checksumAlgorithm(algorithm),
+					RequestBody.fromString(Utils.randomTextToLong(PART_SIZES.get(partNumber - 1))));
+			var partChecksum = composite ? response.checksumCRC32() : response.checksumCRC64NVME();
+			partChecksums.add(partChecksum);
+			var part = CompletedPart.builder().partNumber(partNumber).eTag(response.eTag());
+			parts.add(composite ? part.checksumCRC32(partChecksum).build() : part.build());
+		}
+		var complete = client.completeMultipartUpload(c -> c.bucket(bucketName).key(key).uploadId(uploadId)
+				.checksumType(checksumType).multipartUpload(m -> m.parts(parts)));
+		return new ChecksumUpload(composite ? complete.checksumCRC32() : complete.checksumCRC64NVME(), partChecksums);
+	}
+
+	@Test
+	@Tag("ObjectParts")
+	public void testGetObjectAttributesPartsComposite() {
+		var key = "testGetObjectAttributesPartsComposite";
+		var client = getClient();
+		var bucketName = createBucket(client, 19);
+		var upload = uploadChecksumParts(bucketName, key, ChecksumType.COMPOSITE);
+
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.CHECKSUM, ObjectAttributes.OBJECT_PARTS));
+
+		// 객체 체크섬은 완료 응답의 값에서 파트 수 접미사(-3)를 뺀 값이다
+		assertTrue(upload.checksum().endsWith("-" + PART_SIZES.size()), upload.checksum());
+		assertEquals(upload.checksum().substring(0, upload.checksum().lastIndexOf('-')),
+				response.checksum().checksumCRC32());
+		assertEquals(ChecksumType.COMPOSITE, response.checksum().checksumType());
+
+		// COMPOSITE 객체는 파트마다 번호·크기·체크섬을 돌려준다
+		var objectParts = response.objectParts();
+		assertEquals(PART_SIZES.size(), objectParts.totalPartsCount());
+		assertEquals(false, objectParts.isTruncated());
+		assertEquals(List.of(1, 2, 3), objectParts.parts().stream().map(p -> p.partNumber()).toList());
+		assertEquals(PART_SIZES.stream().map(Integer::longValue).toList(),
+				objectParts.parts().stream().map(p -> p.size()).toList());
+		assertEquals(upload.partChecksums(), objectParts.parts().stream().map(p -> p.checksumCRC32()).toList());
+	}
+
+	@Test
+	@Tag("ObjectParts")
+	public void testGetObjectAttributesPartsPagination() {
+		var key = "testGetObjectAttributesPartsPagination";
+		var client = getClient();
+		var bucketName = createBucket(client, 20);
+		uploadChecksumParts(bucketName, key, ChecksumType.COMPOSITE);
+
+		// MaxParts 로 잘라도 TotalPartsCount 는 전체 파트 수이고, 다음 마커는 마지막으로 돌려준 파트 번호다
+		var first = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_PARTS).maxParts(2)).objectParts();
+		assertEquals(PART_SIZES.size(), first.totalPartsCount());
+		assertEquals(2, first.maxParts());
+		assertEquals(true, first.isTruncated());
+		assertEquals(2, first.nextPartNumberMarker());
+		assertEquals(List.of(1, 2), first.parts().stream().map(p -> p.partNumber()).toList());
+
+		// PartNumberMarker 는 그 번호 다음 파트부터 돌려준다
+		var second = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.OBJECT_PARTS).partNumberMarker(first.nextPartNumberMarker()))
+				.objectParts();
+		assertEquals(PART_SIZES.size(), second.totalPartsCount());
+		assertEquals(2, second.partNumberMarker());
+		assertEquals(false, second.isTruncated());
+		assertEquals(List.of(3), second.parts().stream().map(p -> p.partNumber()).toList());
+	}
+
+	@Test
+	@Tag("ObjectParts")
+	public void testGetObjectAttributesPartsFullObject() {
+		var key = "testGetObjectAttributesPartsFullObject";
+		var client = getClient();
+		var bucketName = createBucket(client, 21);
+		var upload = uploadChecksumParts(bucketName, key, ChecksumType.FULL_OBJECT);
+
+		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
+				.objectAttributes(ObjectAttributes.CHECKSUM, ObjectAttributes.OBJECT_PARTS));
+
+		// 객체 체크섬은 완료 응답의 값 그대로다
+		assertEquals(upload.checksum(), response.checksum().checksumCRC64NVME());
+		assertEquals(ChecksumType.FULL_OBJECT, response.checksum().checksumType());
+		// FULL_OBJECT 객체는 파트 수만 돌려주고 파트 목록은 없다
+		assertEquals(PART_SIZES.size(), response.objectParts().totalPartsCount());
+		assertTrue(response.objectParts().parts().isEmpty(), response.objectParts().parts().toString());
+	}
+
+	@Test
+	@Tag("ObjectParts")
+	public void testGetObjectAttributesPartNumberChecksum() {
+		var client = getClient();
+		var bucketName = createBucket(client, 22);
+		var composite = "composite";
+		var fullObject = "full-object";
+		var upload = uploadChecksumParts(bucketName, composite, ChecksumType.COMPOSITE);
+		uploadChecksumParts(bucketName, fullObject, ChecksumType.FULL_OBJECT);
+
+		// COMPOSITE 객체를 partNumber 로 받으면 그 파트의 체크섬이 온다
+		for (var partNumber : List.of(1, 3)) {
+			var head = client.headObject(h -> h.bucket(bucketName).key(composite).partNumber(partNumber)
+					.checksumMode(ChecksumMode.ENABLED));
+			assertEquals(upload.partChecksums().get(partNumber - 1), head.checksumCRC32());
+			assertEquals(ChecksumType.COMPOSITE, head.checksumType());
+		}
+		// FULL_OBJECT 객체를 partNumber 로 받으면 체크섬이 오지 않는다
+		var head = client.headObject(h -> h.bucket(bucketName).key(fullObject).partNumber(1)
+				.checksumMode(ChecksumMode.ENABLED));
+		assertNull(head.checksumCRC64NVME());
+		assertEquals(PART_SIZES.get(0).longValue(), head.contentLength());
 	}
 }

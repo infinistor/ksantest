@@ -505,5 +505,142 @@ namespace s3tests.Test
 			Assert.Equal(versionId, response.VersionId);
 			Assert.Equal(7, response.ObjectSize);
 		}
+
+		/// <summary>파트 크기: 5 MiB, 5 MiB, 1 KiB (마지막 파트만 짧다)</summary>
+		private static readonly List<int> PartSizes = [5 * MainData.MB, 5 * MainData.MB, MainData.KB];
+
+		/// <summary>
+		/// PartSizes 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.
+		/// 완료 응답의 객체 체크섬과 UploadPart 응답의 파트 체크섬을 돌려준다.
+		/// </summary>
+		private (string Checksum, List<string> PartChecksums) UploadChecksumParts(S3Client client, string bucketName, string key, ChecksumType checksumType)
+		{
+			var composite = checksumType == ChecksumType.COMPOSITE;
+			var algorithm = composite ? ChecksumAlgorithm.CRC32 : ChecksumAlgorithm.CRC64NVME;
+			var uploadId = client.InitiateMultipartUpload(bucketName, key, checksumAlgorithm: algorithm, checksumType: checksumType).UploadId;
+			var parts = new List<PartETag>();
+			var partChecksums = new List<string>();
+			for (var index = 0; index < PartSizes.Count; index++)
+			{
+				var partNumber = index + 1;
+				var response = client.UploadPart(bucketName, key, uploadId, S3Utils.RandomTextToLong(PartSizes[index]), partNumber,
+					checksumAlgorithm: algorithm);
+				var partChecksum = composite ? response.ChecksumCRC32 : response.ChecksumCRC64NVME;
+				partChecksums.Add(partChecksum);
+				var part = new PartETag(partNumber, response.ETag);
+				if (composite) part.ChecksumCRC32 = partChecksum;
+				parts.Add(part);
+			}
+			var complete = client.CompleteMultipartUpload(bucketName, key, uploadId, parts, checksumType: checksumType);
+			return (composite ? complete.ChecksumCRC32 : complete.ChecksumCRC64NVME, partChecksums);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ObjectParts")]
+		[Trait(MainData.Explanation, "CRC32 COMPOSITE 멀티파트 객체의 ObjectParts 가 파트별 번호·크기·체크섬을 돌려주고, 객체 체크섬에 파트 수 접미사가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesPartsComposite()
+		{
+			TestId = 19;
+			var key = "TestGetObjectAttributesPartsComposite";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var (checksum, partChecksums) = UploadChecksumParts(client, bucketName, key, ChecksumType.COMPOSITE);
+
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.Checksum, ObjectAttributes.ObjectParts]);
+
+			// 객체 체크섬은 완료 응답의 값에서 파트 수 접미사(-3)를 뺀 값이다
+			Assert.EndsWith($"-{PartSizes.Count}", checksum);
+			Assert.Equal(checksum[..checksum.LastIndexOf('-')], response.Checksum.ChecksumCRC32);
+			Assert.Equal(ChecksumType.COMPOSITE, response.Checksum.ChecksumType);
+
+			// COMPOSITE 객체는 파트마다 번호·크기·체크섬을 돌려준다
+			var objectParts = response.ObjectParts;
+			Assert.Equal(PartSizes.Count, objectParts.TotalPartsCount);
+			Assert.False(objectParts.IsTruncated ?? false);
+			Assert.Equal([1, 2, 3], objectParts.Parts.Select(p => p.PartNumber ?? 0).ToList());
+			Assert.Equal(PartSizes.Select(s => (long)s).ToList(), objectParts.Parts.Select(p => p.Size ?? 0).ToList());
+			Assert.Equal(partChecksums, objectParts.Parts.Select(p => p.ChecksumCRC32).ToList());
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ObjectParts")]
+		[Trait(MainData.Explanation, "ObjectParts 의 MaxParts·PartNumberMarker 페이지 넘김과 TotalPartsCount·NextPartNumberMarker 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesPartsPagination()
+		{
+			TestId = 20;
+			var key = "TestGetObjectAttributesPartsPagination";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			UploadChecksumParts(client, bucketName, key, ChecksumType.COMPOSITE);
+
+			// MaxParts 로 잘라도 TotalPartsCount 는 전체 파트 수이고, 다음 마커는 마지막으로 돌려준 파트 번호다
+			var first = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectParts], maxParts: 2).ObjectParts;
+			Assert.Equal(PartSizes.Count, first.TotalPartsCount);
+			Assert.Equal(2, first.MaxParts);
+			Assert.True(first.IsTruncated);
+			Assert.Equal(2, first.NextPartNumberMarker);
+			Assert.Equal([1, 2], first.Parts.Select(p => p.PartNumber ?? 0).ToList());
+
+			// PartNumberMarker 는 그 번호 다음 파트부터 돌려준다
+			var second = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.ObjectParts],
+				partNumberMarker: first.NextPartNumberMarker).ObjectParts;
+			Assert.Equal(PartSizes.Count, second.TotalPartsCount);
+			Assert.Equal(2, second.PartNumberMarker);
+			Assert.False(second.IsTruncated ?? false);
+			Assert.Equal([3], second.Parts.Select(p => p.PartNumber ?? 0).ToList());
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ObjectParts")]
+		[Trait(MainData.Explanation, "CRC64NVME FULL_OBJECT 멀티파트 객체는 ObjectParts 에 파트 수만 있고 파트 목록이 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesPartsFullObject()
+		{
+			TestId = 21;
+			var key = "TestGetObjectAttributesPartsFullObject";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var (checksum, _) = UploadChecksumParts(client, bucketName, key, ChecksumType.FULL_OBJECT);
+
+			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.Checksum, ObjectAttributes.ObjectParts]);
+
+			// 객체 체크섬은 완료 응답의 값 그대로다
+			Assert.Equal(checksum, response.Checksum.ChecksumCRC64NVME);
+			Assert.Equal(ChecksumType.FULL_OBJECT, response.Checksum.ChecksumType);
+			// FULL_OBJECT 객체는 파트 수만 돌려주고 파트 목록은 없다
+			Assert.Equal(PartSizes.Count, response.ObjectParts.TotalPartsCount);
+			Assert.Empty(response.ObjectParts.Parts ?? []);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObjectAttributes")]
+		[Trait(MainData.Minor, "ObjectParts")]
+		[Trait(MainData.Explanation, "HeadObject partNumber 응답의 체크섬이 COMPOSITE 는 그 파트의 값이고 FULL_OBJECT 는 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectAttributesPartNumberChecksum()
+		{
+			TestId = 22;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var (_, partChecksums) = UploadChecksumParts(client, bucketName, "composite", ChecksumType.COMPOSITE);
+			UploadChecksumParts(client, bucketName, "full-object", ChecksumType.FULL_OBJECT);
+
+			// COMPOSITE 객체를 partNumber 로 받으면 그 파트의 체크섬이 온다
+			foreach (var partNumber in new[] { 1, 3 })
+			{
+				var head = client.HeadObject(bucketName, "composite", partNumber: partNumber, checksumMode: ChecksumMode.ENABLED);
+				Assert.Equal(partChecksums[partNumber - 1], head.ChecksumCRC32);
+				Assert.Equal(ChecksumType.COMPOSITE, head.ChecksumType);
+			}
+			// FULL_OBJECT 객체를 partNumber 로 받으면 체크섬이 오지 않는다
+			var fullHead = client.HeadObject(bucketName, "full-object", partNumber: 1, checksumMode: ChecksumMode.ENABLED);
+			Assert.Null(fullHead.ChecksumCRC64NVME);
+			Assert.Equal(PartSizes[0], fullHead.ContentLength);
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -339,5 +340,155 @@ func TestGetObjectAttributesDeleteMarker(t *testing.T) {
 	out := getAttributes(t, s.client, &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesObjectSize}})
 	if aws.ToString(out.VersionId) != aws.ToString(versionID) || aws.ToInt64(out.ObjectSize) != 7 {
 		t.Fatalf("VersionId=%q want=%q ObjectSize=%d", aws.ToString(out.VersionId), aws.ToString(versionID), aws.ToInt64(out.ObjectSize))
+	}
+}
+
+// 파트 크기: 5 MiB, 5 MiB, 1 KiB (마지막 파트만 짧다)
+var attributesPartSizes = []int64{5 * 1024 * 1024, 5 * 1024 * 1024, 1024}
+
+// attributesPartSizes 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.
+// 완료 응답의 객체 체크섬과 UploadPart 응답의 파트 체크섬을 돌려준다.
+func uploadChecksumParts(t *testing.T, s *suite, b, key string, checksumType types.ChecksumType) (string, []string) {
+	t.Helper()
+	ctx := context.Background()
+	composite := checksumType == types.ChecksumTypeComposite
+	algorithm := types.ChecksumAlgorithmCrc64nvme
+	if composite {
+		algorithm = types.ChecksumAlgorithmCrc32
+	}
+	created, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b), Key: aws.String(key), ChecksumAlgorithm: algorithm, ChecksumType: checksumType})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []types.CompletedPart
+	var partChecksums []string
+	for index, size := range attributesPartSizes {
+		partNumber := aws.Int32(int32(index + 1))
+		body := bytes.Repeat([]byte{byte('a' + index)}, int(size))
+		out, err := s.client.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(b), Key: aws.String(key), UploadId: created.UploadId, PartNumber: partNumber, Body: bytes.NewReader(body), ChecksumAlgorithm: algorithm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		part := types.CompletedPart{ETag: out.ETag, PartNumber: partNumber}
+		if composite {
+			part.ChecksumCRC32 = out.ChecksumCRC32
+			partChecksums = append(partChecksums, aws.ToString(out.ChecksumCRC32))
+		} else {
+			partChecksums = append(partChecksums, aws.ToString(out.ChecksumCRC64NVME))
+		}
+		parts = append(parts, part)
+	}
+	complete, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(b), Key: aws.String(key), UploadId: created.UploadId, ChecksumType: checksumType, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if composite {
+		return aws.ToString(complete.ChecksumCRC32), partChecksums
+	}
+	return aws.ToString(complete.ChecksumCRC64NVME), partChecksums
+}
+
+func objectPartNumbers(parts []types.ObjectPart) []int32 {
+	numbers := []int32{}
+	for _, part := range parts {
+		numbers = append(numbers, aws.ToInt32(part.PartNumber))
+	}
+	return numbers
+}
+
+// CRC32 COMPOSITE 멀티파트 객체의 ObjectParts 는 파트별 번호·크기·체크섬을 돌려주고, 객체 체크섬에는 파트 수 접미사가 없다
+func TestGetObjectAttributesPartsComposite(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 19), "TestGetObjectAttributesPartsComposite"
+	checksum, partChecksums := uploadChecksumParts(t, s, b, key, types.ChecksumTypeComposite)
+
+	out := getAttributes(t, s.client, &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesChecksum, types.ObjectAttributesObjectParts}})
+
+	// 객체 체크섬은 완료 응답의 값에서 파트 수 접미사(-3)를 뺀 값이다
+	want, found := strings.CutSuffix(checksum, "-3")
+	if !found {
+		t.Fatalf("complete checksum=%q", checksum)
+	}
+	if out.Checksum == nil || aws.ToString(out.Checksum.ChecksumCRC32) != want || out.Checksum.ChecksumType != types.ChecksumTypeComposite {
+		t.Fatalf("checksum=%#v want=%q", out.Checksum, want)
+	}
+	// COMPOSITE 객체는 파트마다 번호·크기·체크섬을 돌려준다
+	p := out.ObjectParts
+	if p == nil || aws.ToInt32(p.TotalPartsCount) != 3 || aws.ToBool(p.IsTruncated) || len(p.Parts) != 3 {
+		t.Fatalf("parts=%#v", p)
+	}
+	for index, part := range p.Parts {
+		if aws.ToInt32(part.PartNumber) != int32(index+1) || aws.ToInt64(part.Size) != attributesPartSizes[index] || aws.ToString(part.ChecksumCRC32) != partChecksums[index] {
+			t.Fatalf("part %d: number=%d size=%d checksum=%q want checksum=%q", index+1, aws.ToInt32(part.PartNumber), aws.ToInt64(part.Size), aws.ToString(part.ChecksumCRC32), partChecksums[index])
+		}
+	}
+}
+
+// ObjectParts 의 MaxParts·PartNumberMarker 페이지 넘김
+func TestGetObjectAttributesPartsPagination(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 20), "TestGetObjectAttributesPartsPagination"
+	uploadChecksumParts(t, s, b, key, types.ChecksumTypeComposite)
+	attributes := []types.ObjectAttributes{types.ObjectAttributesObjectParts}
+
+	// MaxParts 로 잘라도 TotalPartsCount 는 전체 파트 수이고, 다음 마커는 마지막으로 돌려준 파트 번호다
+	first := getAttributes(t, s.client, &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), ObjectAttributes: attributes, MaxParts: aws.Int32(2)}).ObjectParts
+	if first == nil || aws.ToInt32(first.TotalPartsCount) != 3 || aws.ToInt32(first.MaxParts) != 2 || !aws.ToBool(first.IsTruncated) || aws.ToString(first.NextPartNumberMarker) != "2" || !slices.Equal(objectPartNumbers(first.Parts), []int32{1, 2}) {
+		t.Fatalf("first total=%d max=%d truncated=%v next=%q parts=%v", aws.ToInt32(first.TotalPartsCount), aws.ToInt32(first.MaxParts), aws.ToBool(first.IsTruncated), aws.ToString(first.NextPartNumberMarker), objectPartNumbers(first.Parts))
+	}
+	// PartNumberMarker 는 그 번호 다음 파트부터 돌려준다
+	second := getAttributes(t, s.client, &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), ObjectAttributes: attributes, PartNumberMarker: first.NextPartNumberMarker}).ObjectParts
+	if second == nil || aws.ToInt32(second.TotalPartsCount) != 3 || aws.ToString(second.PartNumberMarker) != "2" || aws.ToBool(second.IsTruncated) || !slices.Equal(objectPartNumbers(second.Parts), []int32{3}) {
+		t.Fatalf("second total=%d marker=%q truncated=%v parts=%v", aws.ToInt32(second.TotalPartsCount), aws.ToString(second.PartNumberMarker), aws.ToBool(second.IsTruncated), objectPartNumbers(second.Parts))
+	}
+}
+
+// CRC64NVME FULL_OBJECT 멀티파트 객체는 ObjectParts 에 파트 수만 있고 파트 목록이 없다
+func TestGetObjectAttributesPartsFullObject(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b, key := s.bucket(t, 21), "TestGetObjectAttributesPartsFullObject"
+	checksum, _ := uploadChecksumParts(t, s, b, key, types.ChecksumTypeFullObject)
+
+	out := getAttributes(t, s.client, &s3.GetObjectAttributesInput{Bucket: aws.String(b), Key: aws.String(key), ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesChecksum, types.ObjectAttributesObjectParts}})
+
+	// 객체 체크섬은 완료 응답의 값 그대로다
+	if out.Checksum == nil || aws.ToString(out.Checksum.ChecksumCRC64NVME) != checksum || out.Checksum.ChecksumType != types.ChecksumTypeFullObject {
+		t.Fatalf("checksum=%#v want=%q", out.Checksum, checksum)
+	}
+	// FULL_OBJECT 객체는 파트 수만 돌려주고 파트 목록은 없다
+	if out.ObjectParts == nil || aws.ToInt32(out.ObjectParts.TotalPartsCount) != 3 || len(out.ObjectParts.Parts) != 0 {
+		t.Fatalf("parts=%#v", out.ObjectParts)
+	}
+}
+
+// HeadObject partNumber 응답의 체크섬은 COMPOSITE 면 그 파트의 값이고 FULL_OBJECT 면 없다
+func TestGetObjectAttributesPartNumberChecksum(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b := s.bucket(t, 22)
+	_, partChecksums := uploadChecksumParts(t, s, b, "composite", types.ChecksumTypeComposite)
+	uploadChecksumParts(t, s, b, "full-object", types.ChecksumTypeFullObject)
+
+	// COMPOSITE 객체를 partNumber 로 받으면 그 파트의 체크섬이 온다
+	for _, partNumber := range []int32{1, 3} {
+		head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String("composite"), PartNumber: aws.Int32(partNumber), ChecksumMode: types.ChecksumModeEnabled})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if aws.ToString(head.ChecksumCRC32) != partChecksums[partNumber-1] || head.ChecksumType != types.ChecksumTypeComposite {
+			t.Fatalf("part %d checksum=%q type=%q want=%q", partNumber, aws.ToString(head.ChecksumCRC32), head.ChecksumType, partChecksums[partNumber-1])
+		}
+	}
+	// FULL_OBJECT 객체를 partNumber 로 받으면 체크섬이 오지 않는다
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String("full-object"), PartNumber: aws.Int32(1), ChecksumMode: types.ChecksumModeEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ChecksumCRC64NVME != nil || aws.ToInt64(head.ContentLength) != attributesPartSizes[0] {
+		t.Fatalf("checksum=%q length=%d", aws.ToString(head.ChecksumCRC64NVME), aws.ToInt64(head.ContentLength))
 	}
 }

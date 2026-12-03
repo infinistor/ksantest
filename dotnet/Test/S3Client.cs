@@ -1961,7 +1961,8 @@ namespace s3tests.Test
 		}
 
 		public GetObjectAttributesResponse GetObjectAttributes(string bucketName, string key,
-			List<ObjectAttributes> objectAttributes = null, string versionId = null, string expectedBucketOwner = null)
+			List<ObjectAttributes> objectAttributes = null, string versionId = null, string expectedBucketOwner = null,
+			int? maxParts = null, int? partNumberMarker = null)
 		{
 			var request = new GetObjectAttributesRequest()
 			{
@@ -1970,6 +1971,8 @@ namespace s3tests.Test
 			};
 			if (objectAttributes != null) request.ObjectAttributes = objectAttributes;
 			if (versionId != null) request.VersionId = versionId;
+			if (maxParts != null) request.MaxParts = maxParts.Value;
+			if (partNumberMarker != null) request.PartNumberMarker = partNumberMarker.Value;
 			if (expectedBucketOwner != null) request.ExpectedBucketOwner = expectedBucketOwner;
 			return GetObjectAttributes(request);
 		}
