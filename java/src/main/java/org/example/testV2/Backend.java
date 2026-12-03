@@ -2103,10 +2103,10 @@ public class Backend extends TestBase {
 	/**
 	 * Backend GetObject·HeadObject 가 일반 GetObject·HeadObject(ChecksumMode ENABLED)와 같은
 	 * x-amz-checksum-&lt;알고리즘&gt;, x-amz-checksum-type 응답 헤더를 돌려주는지 확인.
-	 * 2026-12 현재 GW 의 KsanGetObject·KsanHeadObject 는 체크섬 헤더를 돌려주지 않아 FAIL 한다(GW 수정 예정).
-	 * 이 때문에 복제본에 체크섬이 옮겨지지 않는다(replication-usage TC11).
+	 * 수정 전 GW 의 KsanGetObject·KsanHeadObject 는 체크섬 헤더를 돌려주지 않아 복제본에 체크섬이 옮겨지지 않았다
+	 * (replication-usage TC11). 11.151 에서 2026-12-03 오전 FAIL, 같은 날 16시 통과.
 	 * 단일 PUT 체크섬이므로 Backend 응답에는 x-amz-checksum-type: FULL_OBJECT 도 요구한다
-	 * (11.151 의 일반 GetObject 는 x-amz-checksum-type 을 빠뜨리지만 그것은 이 케이스에서 보지 않는다).
+	 * (일반 GetObject 의 x-amz-checksum-type 은 이 케이스에서 보지 않는다).
 	 */
 	public void testBackendGetHeadObjectChecksumHeaders() {
 		assumeFalse(config.isAWS());
@@ -2155,7 +2155,7 @@ public class Backend extends TestBase {
 
 		assertEquals(List.of(), failures,
 				"Backend GetObject·HeadObject 의 x-amz-checksum-* 응답이 일반 요청과 다름"
-						+ " (GW KsanGetObject·KsanHeadObject 가 체크섬 헤더를 돌려주지 않는 알려진 문제, GW 수정 예정)");
+						+ " (GW KsanGetObject·KsanHeadObject 체크섬 헤더 누락, replication-usage TC11)");
 	}
 
 	/**
@@ -2193,9 +2193,9 @@ public class Backend extends TestBase {
 	/**
 	 * [Replication] Backend CopyObject(원본 버전 ID 지정)로 복제할 때
 	 * 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
-	 * 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
-	 * 복제 CopyObject 는 원본 헤더를 옮기지 않으므로 GW 가 원본 SSE 를 이어받아야 한다고 보고 SSE→일반도 AES256 을 기대한다.
-	 * 2026-12-03 11.151: SSE→일반 칸이 FAIL(복제본이 암호화되지 않음), 나머지 3칸은 통과.
+	 * 복제 CopyObject 는 일반 CopyObject 와 같이 동작해야 하므로, 같은 원본을 일반 클라이언트로 같은 대상 버킷에
+	 * 복사한 결과의 암호화를 기대값으로 쓴다. CopyObject 는 원본 SSE 를 이어받지 않고 요청 헤더·대상 버킷 기본 암호화를 따른다
+	 * (AWS 와 같고, 11.151 일반 CopyObject 도 SSE→일반은 암호화하지 않는다).
 	 */
 	public void testBackendCopyObjectEncryptionReplication() {
 		checkBackendEncryptionReplication("CopyObject", 61);
@@ -2206,9 +2206,9 @@ public class Backend extends TestBase {
 	 * 복제할 때 원본(일반·SSE-S3 멀티파트) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
 	 * 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
 	 * replication-usage TC23(SSE 없는 멀티파트 → 기본 암호화 버킷)이 이 행렬의 일반→SSE 칸이다.
-	 * 2026-12-03 11.151: 일반→SSE 칸이 FAIL. GW KsanCreateMultipartUpload 가 SSE 헤더 없을 때 버킷 기본 암호화를
-	 * 적용하지 않아 복제본에 암호화 표시가 없고, GetObject 내용도 원본과 다르다(6291456바이트 → 약 5956000바이트).
-	 * 나머지 3칸은 통과(GW 수정 예정).
+	 * 수정 전 GW 는 KsanCreateMultipartUpload 가 SSE 헤더 없을 때 버킷 기본 암호화를 적용하지 않아, 일반→SSE 칸의
+	 * 복제본에 암호화 표시가 없고 GetObject 내용도 원본과 달랐다(6291456바이트 → 약 5956000바이트).
+	 * 11.151 에서 2026-12-03 오전 FAIL, 같은 날 16시 4칸 모두 통과.
 	 */
 	public void testBackendMultipartUploadEncryptionReplication() {
 		checkBackendEncryptionReplication("MultipartUpload", 59);
@@ -2285,7 +2285,16 @@ public class Backend extends TestBase {
 					continue;
 				}
 
-				var expected = source.sse() || target.sse() ? ServerSideEncryption.AES256 : null;
+				// 복제 PUT·멀티파트는 원본 헤더(SSE 포함)를 옮기므로 원본 SSE 또는 대상 기본 암호화를 따른다.
+				// 복제 CopyObject 는 일반 CopyObject 결과와 같아야 한다
+				ServerSideEncryption expected;
+				if (operation.equals("CopyObject")) {
+					var userKey = targetKey + "-user";
+					client.copyObject(c -> c.sourceBucket(sourceBucketName).sourceKey(sourceKey)
+							.sourceVersionId(versionId).destinationBucket(targetBucketName).destinationKey(userKey));
+					expected = client.headObject(h -> h.bucket(targetBucketName).key(userKey)).serverSideEncryption();
+				} else
+					expected = source.sse() || target.sse() ? ServerSideEncryption.AES256 : null;
 				var targetHead = client.headObject(h -> h.bucket(targetBucketName).key(targetKey).versionId(versionId));
 				if (targetHead.serverSideEncryption() != expected)
 					failures.add(String.format("%s: x-amz-server-side-encryption 기대 %s, 실제 %s", label, expected,
@@ -2299,7 +2308,8 @@ public class Backend extends TestBase {
 		}
 
 		assertEquals(List.of(), failures, String.format("Backend %s 복제의 암호화·내용이 기대와 다름"
-				+ " (원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256. GW Ksan* 백엔드 API 문제, GW 수정 예정)",
+				+ " (PUT·멀티파트: 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 AES256, CopyObject: 일반 CopyObject 와 같아야 함."
+				+ " GW Ksan* 백엔드 API 문제)",
 				operation));
 	}
 

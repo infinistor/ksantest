@@ -562,8 +562,8 @@ public class Backend {
 	}
 
 	/**
-	 * [GW 수정 대기] Backend GetObject·HeadObject 가 일반 요청과 같은 x-amz-checksum-* 응답 헤더를 돌려주는지 확인
-	 * (현재 GW KsanGetObject·KsanHeadObject 가 돌려주지 않아 FAIL)
+	 * Backend GetObject·HeadObject 가 일반 요청과 같은 x-amz-checksum-* 응답 헤더를 돌려주는지 확인
+	 * (GW KsanGetObject·KsanHeadObject 체크섬 누락 회귀 확인, replication-usage TC11)
 	 */
 	@Test
 	@Tag("GET")
@@ -582,6 +582,7 @@ public class Backend {
 
 	/**
 	 * Backend CopyObject 복제의 원본(일반·SSE) × 대상 버킷(일반·기본 암호화) 4가지 암호화·내용 확인
+	 * (암호화는 일반 CopyObject 결과와 같아야 한다)
 	 */
 	@Test
 	@Tag("Replication")
@@ -591,7 +592,7 @@ public class Backend {
 
 	/**
 	 * Backend 멀티파트 복제의 원본(일반·SSE) × 대상 버킷(일반·기본 암호화) 4가지 암호화·내용 확인
-	 * (일반→기본 암호화 칸은 GW KsanCreateMultipartUpload 문제로 FAIL 예상, replication-usage TC23)
+	 * (일반→기본 암호화 칸은 GW KsanCreateMultipartUpload 기본 암호화 누락 회귀 확인, replication-usage TC23)
 	 */
 	@Test
 	@Tag("Replication")
