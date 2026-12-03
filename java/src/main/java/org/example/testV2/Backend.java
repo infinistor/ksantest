@@ -53,6 +53,7 @@ import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ReplicationStatus;
+import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Tagging;
 
@@ -2093,6 +2094,213 @@ public class Backend extends TestBase {
 		assertEquals(1, listResponse.deleteMarkers().size());
 		assertEquals(List.of(oldVersionId, newVersionId).stream().sorted().toList(),
 				listResponse.versions().stream().map(v -> v.versionId()).sorted().toList());
+	}
+
+	// endregion
+
+	// region 복제기가 읽고 쓰는 백엔드 API 응답 (GW KsanGetObject·KsanHeadObject·KsanCreateMultipartUpload)
+
+	/**
+	 * Backend GetObject·HeadObject 가 일반 GetObject·HeadObject(ChecksumMode ENABLED)와 같은
+	 * x-amz-checksum-&lt;알고리즘&gt;, x-amz-checksum-type 응답 헤더를 돌려주는지 확인.
+	 * 2026-12 현재 GW 의 KsanGetObject·KsanHeadObject 는 체크섬 헤더를 돌려주지 않아 FAIL 한다(GW 수정 예정).
+	 * 이 때문에 복제본에 체크섬이 옮겨지지 않는다(replication-usage TC11).
+	 * 단일 PUT 체크섬이므로 Backend 응답에는 x-amz-checksum-type: FULL_OBJECT 도 요구한다
+	 * (11.151 의 일반 GetObject 는 x-amz-checksum-type 을 빠뜨리지만 그것은 이 케이스에서 보지 않는다).
+	 */
+	public void testBackendGetHeadObjectChecksumHeaders() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 58);
+
+		// 복제 원본과 같이 버저닝 활성화
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+
+		var failures = new ArrayList<String>();
+		for (var checksum : REPLICATION_CHECKSUMS) {
+			var key = "checksum/" + checksum.name();
+			var value = CheckSum.calculateChecksum(checksum, key);
+			var putResponse = client.putObject(p -> {
+				p.bucket(bucketName).key(key);
+				CheckSum.setChecksum(p, checksum, value);
+			}, RequestBody.fromString(key));
+			var versionId = putResponse.versionId();
+			var checksumHeader = "x-amz-checksum-" + checksum.toString().toLowerCase();
+
+			// 대조군: 일반 GetObject·HeadObject(ChecksumMode ENABLED)
+			var getHeaders = getChecksumHeaders(client.getObject(g -> g.bucket(bucketName).key(key)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)).response().sdkHttpResponse()
+					.headers());
+			var headHeaders = getChecksumHeaders(client.headObject(h -> h.bucket(bucketName).key(key)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)).sdkHttpResponse().headers());
+			assertEquals(value, getHeaders.get(checksumHeader), key + " 일반 GetObject " + checksumHeader);
+			assertEquals(value, headHeaders.get(checksumHeader), key + " 일반 HeadObject " + checksumHeader);
+
+			// Backend GetObject·HeadObject 도 같은 체크섬 헤더를 돌려줘야 한다
+			var backendGetHeaders = getChecksumHeaders(backendClient.getObject(g -> g.bucket(bucketName).key(key)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)).response().sdkHttpResponse()
+					.headers());
+			var backendHeadHeaders = getChecksumHeaders(backendClient.headObject(h -> h.bucket(bucketName).key(key)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)).sdkHttpResponse().headers());
+			// 단일 PUT 체크섬은 FULL_OBJECT 다. 일반 GetObject 가 x-amz-checksum-type 을 빠뜨려도 Backend 에는 요구한다
+			var expected = Map.of(checksumHeader, value, "x-amz-checksum-type", ChecksumType.FULL_OBJECT.toString());
+			if (!expected.equals(backendGetHeaders))
+				failures.add(String.format("%s Backend GetObject(KsanGetObject): 기대 %s, 실제 %s (일반 GetObject %s)",
+						key, new java.util.TreeMap<>(expected), backendGetHeaders, getHeaders));
+			if (!expected.equals(backendHeadHeaders))
+				failures.add(String.format("%s Backend HeadObject(KsanHeadObject): 기대 %s, 실제 %s (일반 HeadObject %s)",
+						key, new java.util.TreeMap<>(expected), backendHeadHeaders, headHeaders));
+		}
+
+		assertEquals(List.of(), failures,
+				"Backend GetObject·HeadObject 의 x-amz-checksum-* 응답이 일반 요청과 다름"
+						+ " (GW KsanGetObject·KsanHeadObject 가 체크섬 헤더를 돌려주지 않는 알려진 문제, GW 수정 예정)");
+	}
+
+	/**
+	 * 응답 헤더 중 x-amz-checksum-* 만 이름을 소문자로 바꿔 모은다
+	 */
+	static Map<String, String> getChecksumHeaders(Map<String, List<String>> headers) {
+		var result = new java.util.TreeMap<String, String>();
+		headers.forEach((name, values) -> {
+			var lower = name.toLowerCase();
+			if (lower.startsWith("x-amz-checksum-") && !values.isEmpty())
+				result.put(lower, values.get(0));
+		});
+		return result;
+	}
+
+	/**
+	 * 복제 암호화 행렬에서 원본·대상 한 칸
+	 */
+	record EncryptionCase(String label, boolean sse) {
+	}
+
+	static final List<EncryptionCase> ENCRYPTION_CASES = List.of(new EncryptionCase("일반", false),
+			new EncryptionCase("SSE", true));
+
+	/**
+	 * [Replication] 복제기와 같이 Backend PutObject(원본 GetObject 응답 헤더를 옮김)로 복제할 때
+	 * 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+	 * 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+	 * 2026-12-03 11.151: 4칸 모두 통과.
+	 */
+	public void testBackendPutObjectEncryptionReplication() {
+		checkBackendEncryptionReplication("PutObject", 60);
+	}
+
+	/**
+	 * [Replication] Backend CopyObject(원본 버전 ID 지정)로 복제할 때
+	 * 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+	 * 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+	 * 복제 CopyObject 는 원본 헤더를 옮기지 않으므로 GW 가 원본 SSE 를 이어받아야 한다고 보고 SSE→일반도 AES256 을 기대한다.
+	 * 2026-12-03 11.151: SSE→일반 칸이 FAIL(복제본이 암호화되지 않음), 나머지 3칸은 통과.
+	 */
+	public void testBackendCopyObjectEncryptionReplication() {
+		checkBackendEncryptionReplication("CopyObject", 61);
+	}
+
+	/**
+	 * [Replication] 복제기와 같이 Backend 멀티파트 업로드(원본 HeadObject 응답 헤더를 CreateMultipartUpload 에 옮김)로
+	 * 복제할 때 원본(일반·SSE-S3 멀티파트) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+	 * 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+	 * replication-usage TC23(SSE 없는 멀티파트 → 기본 암호화 버킷)이 이 행렬의 일반→SSE 칸이다.
+	 * 2026-12-03 11.151: 일반→SSE 칸이 FAIL. GW KsanCreateMultipartUpload 가 SSE 헤더 없을 때 버킷 기본 암호화를
+	 * 적용하지 않아 복제본에 암호화 표시가 없고, GetObject 내용도 원본과 다르다(6291456바이트 → 약 5956000바이트).
+	 * 나머지 3칸은 통과(GW 수정 예정).
+	 */
+	public void testBackendMultipartUploadEncryptionReplication() {
+		checkBackendEncryptionReplication("MultipartUpload", 59);
+	}
+
+	/**
+	 * 원본 버킷에 일반·SSE-S3 오브젝트를 하나씩 올리고, 일반 대상 버킷과 기본 암호화(SSE-S3) 대상 버킷에
+	 * operation(PutObject·CopyObject·MultipartUpload) 방식의 Backend 요청으로 복제해 4가지 결과를 한 번에 확인한다.
+	 */
+	void checkBackendEncryptionReplication(String operation, int testId) {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var multipart = operation.equals("MultipartUpload");
+		var sourceBucketName = createBucket(client, testId);
+		var targetBucketNames = new HashMap<Boolean, String>();
+		targetBucketNames.put(false, createBucket(client, testId));
+		targetBucketNames.put(true, createBucket(client, testId));
+
+		// 버저닝 활성화, SSE 대상 버킷은 기본 암호화(SSE-S3)
+		checkConfigureVersioningRetry(sourceBucketName, BucketVersioningStatus.ENABLED);
+		for (var targetBucketName : targetBucketNames.values())
+			checkConfigureVersioningRetry(targetBucketName, BucketVersioningStatus.ENABLED);
+		client.putBucketEncryption(p -> p.bucket(targetBucketNames.get(true)).serverSideEncryptionConfiguration(
+				s -> s.rules(r -> r.applyServerSideEncryptionByDefault(
+						d -> d.sseAlgorithm(ServerSideEncryption.AES256)))));
+
+		var failures = new ArrayList<String>();
+		for (var source : ENCRYPTION_CASES) {
+			// 일반 클라이언트로 원본 업로드 (멀티파트는 5MB + 1MB)
+			var sourceKey = "source-" + source.label();
+			var sse = source.sse() ? ServerSideEncryption.AES256 : null;
+			String body;
+			String versionId;
+			if (multipart) {
+				var parts = Utils.generateRandomString(6 * MainData.MB, 5 * MainData.MB);
+				body = String.join("", parts);
+				var uploadId = client.createMultipartUpload(c -> c.bucket(sourceBucketName).key(sourceKey)
+						.serverSideEncryption(sse)).uploadId();
+				var uploadData = new MultipartUploadV2Data();
+				for (var part : parts) {
+					var partNumber = uploadData.nextPartNumber();
+					var partResponse = client.uploadPart(u -> u.bucket(sourceBucketName).key(sourceKey)
+							.uploadId(uploadId).partNumber(partNumber), RequestBody.fromString(part));
+					uploadData.addPart(partNumber, partResponse.eTag());
+				}
+				versionId = client.completeMultipartUpload(c -> c.bucket(sourceBucketName).key(sourceKey)
+						.uploadId(uploadId).multipartUpload(p -> p.parts(uploadData.parts))).versionId();
+			} else {
+				body = Utils.randomTextToLong(10 * MainData.KB);
+				versionId = client.putObject(p -> p.bucket(sourceBucketName).key(sourceKey).serverSideEncryption(sse),
+						RequestBody.fromString(body)).versionId();
+			}
+			// 대조군: 원본 암호화 상태
+			var sourceHead = client.headObject(h -> h.bucket(sourceBucketName).key(sourceKey).versionId(versionId));
+			assertEquals(sse, sourceHead.serverSideEncryption(), sourceKey + " 원본 x-amz-server-side-encryption");
+
+			for (var target : ENCRYPTION_CASES) {
+				var targetBucketName = targetBucketNames.get(target.sse());
+				var targetKey = source.label() + "-to-" + target.label();
+				var label = String.format("%s→%s(%s)", source.label(), target.label(), operation);
+				try {
+					switch (operation) {
+						case "PutObject" -> backendPutObject(backendClient, sourceBucketName, sourceKey,
+								targetBucketName, targetKey, versionId);
+						case "CopyObject" -> backendCopyObject(backendClient, sourceBucketName, sourceKey,
+								targetBucketName, targetKey, versionId, versionId);
+						default -> backendMultipartUpload(backendClient, sourceBucketName, sourceKey,
+								targetBucketName, targetKey, versionId);
+					}
+				} catch (AwsServiceException e) {
+					failures.add(String.format("%s: Backend 요청 실패 %d %s", label, e.statusCode(),
+							e.awsErrorDetails().errorCode()));
+					continue;
+				}
+
+				var expected = source.sse() || target.sse() ? ServerSideEncryption.AES256 : null;
+				var targetHead = client.headObject(h -> h.bucket(targetBucketName).key(targetKey).versionId(versionId));
+				if (targetHead.serverSideEncryption() != expected)
+					failures.add(String.format("%s: x-amz-server-side-encryption 기대 %s, 실제 %s", label, expected,
+							targetHead.serverSideEncryptionAsString()));
+				var targetBody = getBody(client.getObject(g -> g.bucket(targetBucketName).key(targetKey)
+						.versionId(versionId)));
+				if (!body.equals(targetBody))
+					failures.add(String.format("%s: 내용 기대 %d바이트 MD5 %s, 실제 %d바이트 MD5 %s", label, body.length(),
+							Utils.getMD5(body), targetBody.length(), Utils.getMD5(targetBody)));
+			}
+		}
+
+		assertEquals(List.of(), failures, String.format("Backend %s 복제의 암호화·내용이 기대와 다름"
+				+ " (원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256. GW Ksan* 백엔드 API 문제, GW 수정 예정)",
+				operation));
 	}
 
 	// endregion

@@ -560,4 +560,42 @@ public class Backend {
 	void testVersionIdHeaderIgnoredWithPolicy() {
 		testV2.testVersionIdHeaderIgnoredWithPolicy();
 	}
+
+	/**
+	 * [GW 수정 대기] Backend GetObject·HeadObject 가 일반 요청과 같은 x-amz-checksum-* 응답 헤더를 돌려주는지 확인
+	 * (현재 GW KsanGetObject·KsanHeadObject 가 돌려주지 않아 FAIL)
+	 */
+	@Test
+	@Tag("GET")
+	void testBackendGetHeadObjectChecksumHeaders() {
+		testV2.testBackendGetHeadObjectChecksumHeaders();
+	}
+
+	/**
+	 * Backend PutObject 복제의 원본(일반·SSE) × 대상 버킷(일반·기본 암호화) 4가지 암호화·내용 확인
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendPutObjectEncryptionReplication() {
+		testV2.testBackendPutObjectEncryptionReplication();
+	}
+
+	/**
+	 * Backend CopyObject 복제의 원본(일반·SSE) × 대상 버킷(일반·기본 암호화) 4가지 암호화·내용 확인
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendCopyObjectEncryptionReplication() {
+		testV2.testBackendCopyObjectEncryptionReplication();
+	}
+
+	/**
+	 * Backend 멀티파트 복제의 원본(일반·SSE) × 대상 버킷(일반·기본 암호화) 4가지 암호화·내용 확인
+	 * (일반→기본 암호화 칸은 GW KsanCreateMultipartUpload 문제로 FAIL 예상, replication-usage TC23)
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendMultipartUploadEncryptionReplication() {
+		testV2.testBackendMultipartUploadEncryptionReplication();
+	}
 }
