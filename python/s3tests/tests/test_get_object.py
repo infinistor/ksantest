@@ -652,3 +652,148 @@ class TestGetObject(S3TestBase):
         self.assert_client_error(
             lambda: client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch="*"), 304, "304"
         )
+
+    # partNumber 테스트용 멀티파트 파트 크기: 5MB, 5MB, 1MB 로 고르지 않게 나눈다
+    PART_SIZES = (5 * md.MB, 5 * md.MB, md.MB)
+    PART_TOTAL = 11 * md.MB
+
+    @classmethod
+    def _part_start(cls, part_number: int) -> int:
+        return sum(cls.PART_SIZES[: part_number - 1])
+
+    @classmethod
+    def _part_content_range(cls, part_number: int) -> str:
+        """partNumber 번 파트의 "bytes 시작-끝/전체" """
+        start = cls._part_start(part_number)
+        return f"bytes {start}-{start + cls.PART_SIZES[part_number - 1] - 1}/{cls.PART_TOTAL}"
+
+    @classmethod
+    def _part_body(cls, body: str, part_number: int) -> str:
+        start = cls._part_start(part_number)
+        return body[start : start + cls.PART_SIZES[part_number - 1]]
+
+    @pytest.mark.tag("PartNumber")
+    def test_get_object_part_number_multipart(self):
+        key = "test_get_object_part_number_multipart"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 51)
+        upload_data = self.complete_multipart_upload_data(client, bucket_name, key, self.PART_TOTAL, 5 * md.MB)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+
+        # 파트마다 그 파트만 206 으로 오고, ETag 는 오브젝트 전체 ETag, 파트 수는 3 이다
+        for part_number in range(1, len(self.PART_SIZES) + 1):
+            for response in (
+                client.get_object(Bucket=bucket_name, Key=key, PartNumber=part_number),
+                client.head_object(Bucket=bucket_name, Key=key, PartNumber=part_number),
+            ):
+                assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+                assert response["ContentRange"] == self._part_content_range(part_number)
+                assert response["ContentLength"] == self.PART_SIZES[part_number - 1]
+                assert response["PartsCount"] == len(self.PART_SIZES)
+                assert response["ETag"] == etag
+                if "Body" in response:
+                    assert self.get_body(response) == self._part_body(upload_data.get_body(), part_number)
+
+        # 파트 수를 넘는 번호는 416 InvalidPartNumber
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=4), 416, md.INVALID_PART_NUMBER
+        )
+        self.assert_client_error(lambda: client.head_object(Bucket=bucket_name, Key=key, PartNumber=4), 416, "416")
+
+    @pytest.mark.tag("PartNumber")
+    def test_get_object_part_number_version_id(self):
+        key = "test_get_object_part_number_version_id"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 52)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        # 이전 버전은 멀티파트, 최신 버전은 단일 PUT
+        upload_data = self.complete_multipart_upload_data(client, bucket_name, key, self.PART_TOTAL, 5 * md.MB)
+        old_version_id = client.head_object(Bucket=bucket_name, Key=key)["VersionId"]
+        new_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789")["VersionId"]
+
+        # versionId 를 주면 그 버전의 파트를 받는다
+        response = client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, PartNumber=2)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert response["VersionId"] == old_version_id
+        assert response["ContentRange"] == self._part_content_range(2)
+        assert response["PartsCount"] == len(self.PART_SIZES)
+        assert self.get_body(response) == self._part_body(upload_data.get_body(), 2)
+
+        head = client.head_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, PartNumber=3)
+        assert head["VersionId"] == old_version_id
+        assert head["ContentLength"] == self.PART_SIZES[2]
+        assert head["PartsCount"] == len(self.PART_SIZES)
+
+        # versionId 가 없으면 최신 버전(단일 PUT)이라 1번 파트가 전체이고 2번은 없다
+        latest = client.get_object(Bucket=bucket_name, Key=key, PartNumber=1)
+        assert latest["VersionId"] == new_version_id
+        assert latest["ContentRange"] == "bytes 0-9/10"
+        assert "PartsCount" not in latest
+        assert self.get_body(latest) == "0123456789"
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=2), 416, md.INVALID_PART_NUMBER
+        )
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, VersionId=new_version_id, PartNumber=2),
+            416,
+            md.INVALID_PART_NUMBER,
+        )
+
+    @pytest.mark.tag("PartNumber")
+    def test_get_object_part_number_sse_c(self):
+        key = "test_get_object_part_number_sse_c"
+        client = self.get_client_https()
+        bucket_name = self.create_bucket(client, 53)
+        self.unblock_sse_c(bucket_name)
+        upload_data = self.setup_sse_c_multipart_upload(client, bucket_name, key, self.PART_TOTAL)
+        client.complete_multipart_upload(
+            Bucket=bucket_name,
+            Key=key,
+            UploadId=upload_data.upload_id,
+            MultipartUpload=upload_data.completed_multipart_upload(),
+        )
+
+        # 키를 주면 그 파트를 복호화해 받는다
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, **self.sse_c_extra_args())
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert response["ContentRange"] == self._part_content_range(2)
+        assert response["PartsCount"] == len(self.PART_SIZES)
+        assert response["SSECustomerKeyMD5"] == self.sse_c_extra_args()["SSECustomerKeyMD5"]
+        assert self.get_body(response) == self._part_body(upload_data.get_body(), 2)
+
+        head = client.head_object(Bucket=bucket_name, Key=key, PartNumber=3, **self.sse_c_extra_args())
+        assert head["ContentLength"] == self.PART_SIZES[2]
+        assert head["PartsCount"] == len(self.PART_SIZES)
+
+        # 키가 없으면 partNumber 로도 받을 수 없다
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=2), 400, md.INVALID_REQUEST
+        )
+        self.assert_client_error(lambda: client.head_object(Bucket=bucket_name, Key=key, PartNumber=2), 400, "400")
+
+    @pytest.mark.tag("PartNumber")
+    def test_get_object_part_number_conditional(self):
+        key = "test_get_object_part_number_conditional"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 54)
+        upload_data = self.complete_multipart_upload_data(client, bucket_name, key, self.PART_TOTAL, 5 * md.MB)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+        part_etag = upload_data.parts[1]["ETag"]
+        part2 = self._part_body(upload_data.get_body(), 2)
+
+        # 조건은 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교한다
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, IfMatch=etag)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+        assert self.get_body(response) == part2
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, IfMatch=part_etag),
+            412,
+            md.PRECONDITION_FAILED,
+        )
+
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, IfNoneMatch=etag), 304, "304"
+        )
+        response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, IfNoneMatch=part_etag)
+        assert self.get_body(response) == part2

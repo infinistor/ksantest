@@ -906,4 +906,158 @@ public class GetObject extends TestBase {
 		assertS3Error(HttpStatus.SC_NOT_MODIFIED, null,
 				() -> client.getObject(g -> g.bucket(bucketName).key(key).ifNoneMatch("*")));
 	}
+
+	/** partNumber 테스트용 멀티파트 파트 크기: 5MB, 5MB, 1MB 로 고르지 않게 나눈다 */
+	private static final List<Integer> PART_SIZES = List.of(5 * MainData.MB, 5 * MainData.MB, MainData.MB);
+	private static final int PART_TOTAL = 11 * MainData.MB;
+
+	/** partNumber 번 파트의 시작 위치 */
+	private static int partStart(int partNumber) {
+		var start = 0;
+		for (var i = 0; i < partNumber - 1; i++)
+			start += PART_SIZES.get(i);
+		return start;
+	}
+
+	/** partNumber 번 파트의 "bytes 시작-끝/전체" */
+	private static String partContentRange(int partNumber) {
+		var start = partStart(partNumber);
+		return String.format("bytes %d-%d/%d", start, start + PART_SIZES.get(partNumber - 1) - 1, PART_TOTAL);
+	}
+
+	/** partNumber 번 파트의 본문 */
+	private static String partBody(String body, int partNumber) {
+		var start = partStart(partNumber);
+		return body.substring(start, start + PART_SIZES.get(partNumber - 1));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberMultipart() {
+		var key = "testGetObjectPartNumberMultipart";
+		var client = getClient();
+		var bucketName = createBucket(client, 51);
+		var uploadData = multipartUpload(client, bucketName, key, PART_TOTAL, 5 * MainData.MB);
+		var eTag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+
+		// 파트마다 그 파트만 206 으로 오고, ETag 는 오브젝트 전체 ETag, 파트 수는 3 이다
+		for (var partNumber = 1; partNumber <= PART_SIZES.size(); partNumber++) {
+			var number = partNumber;
+			var response = client.getObject(g -> g.bucket(bucketName).key(key).partNumber(number));
+			assertEquals(HttpStatus.SC_PARTIAL_CONTENT, response.response().sdkHttpResponse().statusCode());
+			assertEquals(partContentRange(number), response.response().contentRange(), "part " + number);
+			assertEquals(PART_SIZES.get(number - 1).longValue(), response.response().contentLength());
+			assertEquals(PART_SIZES.size(), response.response().partsCount());
+			assertEquals(eTag, response.response().eTag());
+			assertEquals(partBody(uploadData.getBody(), number), getBody(response), "part " + number);
+
+			var head = client.headObject(h -> h.bucket(bucketName).key(key).partNumber(number));
+			assertEquals(HttpStatus.SC_PARTIAL_CONTENT, head.sdkHttpResponse().statusCode());
+			assertEquals(partContentRange(number), head.contentRange(), "head part " + number);
+			assertEquals(PART_SIZES.get(number - 1).longValue(), head.contentLength());
+			assertEquals(PART_SIZES.size(), head.partsCount());
+			assertEquals(eTag, head.eTag());
+		}
+
+		// 파트 수를 넘는 번호는 416 InvalidPartNumber
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).partNumber(4)));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, null,
+				() -> client.headObject(h -> h.bucket(bucketName).key(key).partNumber(4)));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberVersionId() {
+		var key = "testGetObjectPartNumberVersionId";
+		var client = getClient();
+		var bucketName = createBucket(client, 52);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+
+		// 이전 버전은 멀티파트, 최신 버전은 단일 PUT
+		var uploadData = multipartUpload(client, bucketName, key, PART_TOTAL, 5 * MainData.MB);
+		var oldVersionId = client.headObject(h -> h.bucket(bucketName).key(key)).versionId();
+		var newVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(DIGITS))
+				.versionId();
+
+		// versionId 를 주면 그 버전의 파트를 받는다
+		var response = client.getObject(g -> g.bucket(bucketName).key(key).versionId(oldVersionId).partNumber(2));
+		assertEquals(HttpStatus.SC_PARTIAL_CONTENT, response.response().sdkHttpResponse().statusCode());
+		assertEquals(oldVersionId, response.response().versionId());
+		assertEquals(partContentRange(2), response.response().contentRange());
+		assertEquals(PART_SIZES.size(), response.response().partsCount());
+		assertEquals(partBody(uploadData.getBody(), 2), getBody(response));
+
+		var head = client.headObject(h -> h.bucket(bucketName).key(key).versionId(oldVersionId).partNumber(3));
+		assertEquals(oldVersionId, head.versionId());
+		assertEquals(PART_SIZES.get(2).longValue(), head.contentLength());
+		assertEquals(PART_SIZES.size(), head.partsCount());
+
+		// versionId 가 없으면 최신 버전(단일 PUT)이라 1번 파트가 전체이고 2번은 없다
+		var latest = client.getObject(g -> g.bucket(bucketName).key(key).partNumber(1));
+		assertEquals(newVersionId, latest.response().versionId());
+		assertEquals("bytes 0-9/10", latest.response().contentRange());
+		assertNull(latest.response().partsCount());
+		assertEquals(DIGITS, getBody(latest));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2)));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).versionId(newVersionId).partNumber(2)));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberSseC() {
+		var key = "testGetObjectPartNumberSseC";
+		var client = getClientHttps(false);
+		var bucketName = createBucket(client, 53);
+		unblockSseC(bucketName);
+		var uploadData = setupSseCMultipartUpload(client, bucketName, key, PART_TOTAL, null);
+		client.completeMultipartUpload(c -> c.bucket(bucketName).key(key).uploadId(uploadData.uploadId)
+				.multipartUpload(p -> p.parts(uploadData.parts)));
+
+		// 키를 주면 그 파트를 복호화해 받는다
+		var response = client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2)
+				.sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM).sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5));
+		assertEquals(HttpStatus.SC_PARTIAL_CONTENT, response.response().sdkHttpResponse().statusCode());
+		assertEquals(partContentRange(2), response.response().contentRange());
+		assertEquals(PART_SIZES.size(), response.response().partsCount());
+		assertEquals(SSE_KEY_MD5, response.response().sseCustomerKeyMD5());
+		assertEquals(partBody(uploadData.getBody(), 2), getBody(response));
+
+		var head = client.headObject(h -> h.bucket(bucketName).key(key).partNumber(3)
+				.sseCustomerAlgorithm(SSE_CUSTOMER_ALGORITHM).sseCustomerKey(SSE_KEY).sseCustomerKeyMD5(SSE_KEY_MD5));
+		assertEquals(PART_SIZES.get(2).longValue(), head.contentLength());
+		assertEquals(PART_SIZES.size(), head.partsCount());
+
+		// 키가 없으면 partNumber 로도 받을 수 없다
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, MainData.INVALID_REQUEST,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2)));
+		assertS3Error(HttpStatus.SC_BAD_REQUEST, null,
+				() -> client.headObject(h -> h.bucket(bucketName).key(key).partNumber(2)));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberConditional() {
+		var key = "testGetObjectPartNumberConditional";
+		var client = getClient();
+		var bucketName = createBucket(client, 54);
+		var uploadData = multipartUpload(client, bucketName, key, PART_TOTAL, 5 * MainData.MB);
+		var eTag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+		var partETag = uploadData.parts.get(1).eTag();
+		var part2 = partBody(uploadData.getBody(), 2);
+
+		// 조건은 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교한다
+		var response = client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2).ifMatch(eTag));
+		assertEquals(HttpStatus.SC_PARTIAL_CONTENT, response.response().sdkHttpResponse().statusCode());
+		assertEquals(part2, getBody(response));
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2).ifMatch(partETag)));
+
+		assertS3Error(HttpStatus.SC_NOT_MODIFIED, null,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2).ifNoneMatch(eTag)));
+		assertEquals(part2,
+				getBody(client.getObject(g -> g.bucket(bucketName).key(key).partNumber(2).ifNoneMatch(partETag))));
+	}
 }

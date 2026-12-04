@@ -22,6 +22,7 @@ import java.util.Locale;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
+import org.example.Data.MultipartUploadData;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -29,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import com.amazonaws.AmazonServiceException;
 import com.amazonaws.services.s3.Headers;
 import com.amazonaws.services.s3.model.BucketVersioningConfiguration;
+import com.amazonaws.services.s3.model.CompleteMultipartUploadRequest;
 import com.amazonaws.services.s3.model.GetObjectRequest;
 import com.amazonaws.services.s3.model.ResponseHeaderOverrides;
 import com.amazonaws.services.s3.model.SetBucketVersioningConfigurationRequest;
@@ -599,5 +601,136 @@ public class GetObject extends TestBase {
 		assertEquals(DIGITS, getBody(client
 				.getObject(new GetObjectRequest(bucketName, key).withMatchingETagConstraint("*")).getObjectContent()));
 		assertNull(client.getObject(new GetObjectRequest(bucketName, key).withNonmatchingETagConstraint("*")));
+	}
+
+	/** partNumber 테스트용 멀티파트 파트 크기: 5MB, 5MB, 1MB 로 고르지 않게 나눈다 */
+	private static final List<Integer> PART_SIZES = List.of(5 * MainData.MB, 5 * MainData.MB, MainData.MB);
+	private static final int PART_TOTAL = 11 * MainData.MB;
+
+	/** partNumber 번 파트의 시작 위치 */
+	private static long partStart(int partNumber) {
+		var start = 0L;
+		for (var i = 0; i < partNumber - 1; i++)
+			start += PART_SIZES.get(i);
+		return start;
+	}
+
+	/** partNumber 번 파트의 [시작, 끝] (SDK V1 의 Content-Range 표현) */
+	private static List<Long> partContentRange(int partNumber) {
+		var start = partStart(partNumber);
+		return List.of(start, start + PART_SIZES.get(partNumber - 1) - 1);
+	}
+
+	/** partNumber 번 파트의 본문 */
+	private static String partBody(String body, int partNumber) {
+		var start = (int) partStart(partNumber);
+		return body.substring(start, start + PART_SIZES.get(partNumber - 1));
+	}
+
+	/** 5MB·5MB·1MB 로 멀티파트 업로드를 마친다 */
+	private MultipartUploadData uploadParts(AmazonS3 client, String bucketName, String key) {
+		var uploadData = setupMultipartUpload(client, bucketName, key, PART_TOTAL);
+		client.completeMultipartUpload(
+				new CompleteMultipartUploadRequest(bucketName, key, uploadData.uploadId, uploadData.parts));
+		return uploadData;
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberMultipart() {
+		var key = "testGetObjectPartNumberMultipart";
+		var client = getClient();
+		var bucketName = createBucket(client, 51);
+		var uploadData = uploadParts(client, bucketName, key);
+		var eTag = client.getObjectMetadata(bucketName, key).getETag();
+
+		// 파트마다 그 파트만 오고, ETag 는 오브젝트 전체 ETag, 파트 수는 3 이다
+		for (var partNumber = 1; partNumber <= PART_SIZES.size(); partNumber++) {
+			var response = client.getObject(new GetObjectRequest(bucketName, key).withPartNumber(partNumber));
+			var metadata = response.getObjectMetadata();
+			assertEquals(partContentRange(partNumber), List.of(metadata.getContentRange()), "part " + partNumber);
+			assertEquals(PART_TOTAL, metadata.getInstanceLength());
+			assertEquals(PART_SIZES.get(partNumber - 1).longValue(), metadata.getContentLength());
+			assertEquals(PART_SIZES.size(), metadata.getPartCount());
+			assertEquals(eTag, metadata.getETag());
+			assertEquals(partBody(uploadData.getBody(), partNumber), getBody(response.getObjectContent()),
+					"part " + partNumber);
+
+			var head = client
+					.getObjectMetadata(new GetObjectMetadataRequest(bucketName, key).withPartNumber(partNumber));
+			assertEquals(PART_SIZES.get(partNumber - 1).longValue(), head.getContentLength());
+			assertEquals(PART_SIZES.size(), head.getPartCount());
+			assertEquals(eTag, head.getETag());
+		}
+
+		// 파트 수를 넘는 번호는 416 InvalidPartNumber
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(new GetObjectRequest(bucketName, key).withPartNumber(4)));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, null,
+				() -> client.getObjectMetadata(new GetObjectMetadataRequest(bucketName, key).withPartNumber(4)));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberVersionId() {
+		var key = "testGetObjectPartNumberVersionId";
+		var client = getClient();
+		var bucketName = createBucket(client, 52);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningConfiguration.ENABLED);
+
+		// 이전 버전은 멀티파트, 최신 버전은 단일 PUT
+		var uploadData = uploadParts(client, bucketName, key);
+		var oldVersionId = client.getObjectMetadata(bucketName, key).getVersionId();
+		var newVersionId = client.putObject(bucketName, key, DIGITS).getVersionId();
+
+		// versionId 를 주면 그 버전의 파트를 받는다
+		var response = client.getObject(new GetObjectRequest(bucketName, key, oldVersionId).withPartNumber(2));
+		assertEquals(oldVersionId, response.getObjectMetadata().getVersionId());
+		assertEquals(partContentRange(2), List.of(response.getObjectMetadata().getContentRange()));
+		assertEquals(PART_SIZES.size(), response.getObjectMetadata().getPartCount());
+		assertEquals(partBody(uploadData.getBody(), 2), getBody(response.getObjectContent()));
+
+		var head = client.getObjectMetadata(
+				new GetObjectMetadataRequest(bucketName, key, oldVersionId).withPartNumber(3));
+		assertEquals(oldVersionId, head.getVersionId());
+		assertEquals(PART_SIZES.get(2).longValue(), head.getContentLength());
+		assertEquals(PART_SIZES.size(), head.getPartCount());
+
+		// versionId 가 없으면 최신 버전(단일 PUT)이라 1번 파트가 전체이고 2번은 없다
+		var latest = client.getObject(new GetObjectRequest(bucketName, key).withPartNumber(1));
+		assertEquals(newVersionId, latest.getObjectMetadata().getVersionId());
+		assertEquals(List.of(0L, 9L), List.of(latest.getObjectMetadata().getContentRange()));
+		assertNull(latest.getObjectMetadata().getPartCount());
+		assertEquals(DIGITS, getBody(latest.getObjectContent()));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(new GetObjectRequest(bucketName, key).withPartNumber(2)));
+		assertS3Error(HttpStatus.SC_REQUESTED_RANGE_NOT_SATISFIABLE, MainData.INVALID_PART_NUMBER,
+				() -> client.getObject(new GetObjectRequest(bucketName, key, newVersionId).withPartNumber(2)));
+	}
+
+	@Test
+	@Tag("PartNumber")
+	public void testGetObjectPartNumberConditional() {
+		var key = "testGetObjectPartNumberConditional";
+		var client = getClient();
+		var bucketName = createBucket(client, 54);
+		var uploadData = uploadParts(client, bucketName, key);
+		var eTag = client.getObjectMetadata(bucketName, key).getETag();
+		var partETag = uploadData.parts.get(1).getETag();
+		var part2 = partBody(uploadData.getBody(), 2);
+
+		// 조건은 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교한다
+		// (SDK V1 은 412·304 를 예외 대신 null 로 돌려준다)
+		var response = client.getObject(
+				new GetObjectRequest(bucketName, key).withPartNumber(2).withMatchingETagConstraint(eTag));
+		assertEquals(part2, getBody(response.getObjectContent()));
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withPartNumber(2).withMatchingETagConstraint(partETag)));
+
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withPartNumber(2).withNonmatchingETagConstraint(eTag)));
+		assertEquals(part2, getBody(client.getObject(
+				new GetObjectRequest(bucketName, key).withPartNumber(2).withNonmatchingETagConstraint(partETag))
+				.getObjectContent()));
 	}
 }

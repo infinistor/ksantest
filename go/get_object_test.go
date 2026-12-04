@@ -901,3 +901,183 @@ func TestGetObjectIfMatchWildcard(t *testing.T) {
 	_, err := s.client.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String("*")})
 	assertS3Status(t, err, 304)
 }
+
+// partNumber 테스트용 멀티파트 파트 크기: 5MB, 5MB, 1MB 로 고르지 않게 나눈다
+var partNumberSizes = []int{5 * 1024 * 1024, 5 * 1024 * 1024, 1024 * 1024}
+
+const partNumberTotal = 11 * 1024 * 1024
+
+// partNumber 번 파트의 [시작, 끝)
+func partNumberBounds(partNumber int) (int, int) {
+	start := 0
+	for i := 0; i < partNumber-1; i++ {
+		start += partNumberSizes[i]
+	}
+	return start, start + partNumberSizes[partNumber-1]
+}
+
+// partNumber 번 파트의 "bytes 시작-끝/전체"
+func partNumberContentRange(partNumber int) string {
+	start, end := partNumberBounds(partNumber)
+	return fmt.Sprintf("bytes %d-%d/%d", start, end-1, partNumberTotal)
+}
+
+// 5MB·5MB·1MB 멀티파트 업로드를 마치고 본문과 파트 목록을 돌려준다
+func uploadPartNumberObject(t *testing.T, client *s3.Client, bucket, key string) ([]byte, []types.CompletedPart) {
+	t.Helper()
+	body := randomTextToLong(partNumberTotal)
+	created, err := client.CreateMultipartUpload(context.Background(), &s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := uploadByteParts(t, client, bucket, key, aws.ToString(created.UploadId), body, 1)
+	_, err = client.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body, parts
+}
+
+// 멀티파트 오브젝트를 partNumber 로 받으면 파트마다 206, Content-Range, 파트 수 3, 전체 ETag 가 오고 4 는 416
+func TestGetObjectPartNumberMultipart(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPartNumberMultipart"
+	b := s.bucket(t, 51)
+	body, _ := uploadPartNumberObject(t, s.client, b, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+
+	for partNumber := 1; partNumber <= len(partNumberSizes); partNumber++ {
+		start, end := partNumberBounds(partNumber)
+		out, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(int32(partNumber))})
+		if status := responseStatus(t, out.ResultMetadata); status != 206 || aws.ToString(out.ContentRange) != partNumberContentRange(partNumber) ||
+			aws.ToInt64(out.ContentLength) != int64(end-start) || aws.ToInt32(out.PartsCount) != int32(len(partNumberSizes)) ||
+			aws.ToString(out.ETag) != eTag || got != string(body[start:end]) {
+			t.Fatalf("part %d: status=%d ContentRange=%q ContentLength=%d PartsCount=%v ETag=%q bodyMatch=%v", partNumber, status,
+				aws.ToString(out.ContentRange), aws.ToInt64(out.ContentLength), out.PartsCount, aws.ToString(out.ETag), got == string(body[start:end]))
+		}
+
+		head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(int32(partNumber))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status := responseStatus(t, head.ResultMetadata); status != 206 || aws.ToString(head.ContentRange) != partNumberContentRange(partNumber) ||
+			aws.ToInt64(head.ContentLength) != int64(end-start) || aws.ToInt32(head.PartsCount) != int32(len(partNumberSizes)) || aws.ToString(head.ETag) != eTag {
+			t.Fatalf("head part %d: status=%d ContentRange=%q ContentLength=%d PartsCount=%v ETag=%q", partNumber, status,
+				aws.ToString(head.ContentRange), aws.ToInt64(head.ContentLength), head.PartsCount, aws.ToString(head.ETag))
+		}
+	}
+
+	// 파트 수를 넘는 번호는 416 InvalidPartNumber
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(4)})
+	assertS3Error(t, err, 416, "InvalidPartNumber")
+	_, err = s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(4)})
+	assertS3Status(t, err, 416)
+}
+
+// versionId 와 partNumber 를 함께 주면 그 버전의 파트를 받고, 최신 버전(단일 PUT)은 2번 파트가 없다
+func TestGetObjectPartNumberVersionId(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPartNumberVersionId"
+	b := s.bucket(t, 52)
+	checkConfigureVersioningRetry(t, s, b, types.BucketVersioningStatusEnabled)
+
+	// 이전 버전은 멀티파트, 최신 버전은 단일 PUT
+	body, _ := uploadPartNumberObject(t, s.client, b, key)
+	oldVersionID := aws.ToString(headObject(t, s.client, b, key).VersionId)
+	newVersionID := aws.ToString(put(t, s, b, key, "0123456789", nil).VersionId)
+
+	// versionId 를 주면 그 버전의 파트를 받는다
+	start, end := partNumberBounds(2)
+	out, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(oldVersionID), PartNumber: aws.Int32(2)})
+	if status := responseStatus(t, out.ResultMetadata); status != 206 || aws.ToString(out.VersionId) != oldVersionID ||
+		aws.ToString(out.ContentRange) != partNumberContentRange(2) || aws.ToInt32(out.PartsCount) != int32(len(partNumberSizes)) || got != string(body[start:end]) {
+		t.Fatalf("status=%d VersionId=%q ContentRange=%q PartsCount=%v bodyMatch=%v", status, aws.ToString(out.VersionId),
+			aws.ToString(out.ContentRange), out.PartsCount, got == string(body[start:end]))
+	}
+
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(oldVersionID), PartNumber: aws.Int32(3)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToString(head.VersionId) != oldVersionID || aws.ToInt64(head.ContentLength) != int64(partNumberSizes[2]) || aws.ToInt32(head.PartsCount) != int32(len(partNumberSizes)) {
+		t.Fatalf("HeadObject VersionId=%q ContentLength=%d PartsCount=%v", aws.ToString(head.VersionId), aws.ToInt64(head.ContentLength), head.PartsCount)
+	}
+
+	// versionId 가 없으면 최신 버전(단일 PUT)이라 1번 파트가 전체이고 2번은 없다
+	latest, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(1)})
+	if aws.ToString(latest.VersionId) != newVersionID || aws.ToString(latest.ContentRange) != "bytes 0-9/10" || latest.PartsCount != nil || got != "0123456789" {
+		t.Fatalf("latest VersionId=%q ContentRange=%q PartsCount=%v body=%q", aws.ToString(latest.VersionId), aws.ToString(latest.ContentRange), latest.PartsCount, got)
+	}
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2)})
+	assertS3Error(t, err, 416, "InvalidPartNumber")
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(newVersionID), PartNumber: aws.Int32(2)})
+	assertS3Error(t, err, 416, "InvalidPartNumber")
+}
+
+// SSE-C 멀티파트 오브젝트를 키와 partNumber 로 받을 수 있고, 키가 없으면 400
+func TestGetObjectPartNumberSseC(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPartNumberSseC"
+	b := ssecBucket(t, s, 53)
+	body := randomTextToLong(partNumberTotal)
+	completeSSECMultipart(t, s.client, b, key, body, nil)
+
+	// 키를 주면 그 파트를 복호화해 받는다
+	input := sseCGetInput(b, key)
+	input.PartNumber = aws.Int32(2)
+	start, end := partNumberBounds(2)
+	out, got := getObjectBody(t, s.client, input)
+	if status := responseStatus(t, out.ResultMetadata); status != 206 || aws.ToString(out.ContentRange) != partNumberContentRange(2) ||
+		aws.ToInt32(out.PartsCount) != int32(len(partNumberSizes)) || aws.ToString(out.SSECustomerKeyMD5) != sseCKeyMD5 || got != string(body[start:end]) {
+		t.Fatalf("status=%d ContentRange=%q PartsCount=%v SSECustomerKeyMD5=%q bodyMatch=%v", status, aws.ToString(out.ContentRange),
+			out.PartsCount, aws.ToString(out.SSECustomerKeyMD5), got == string(body[start:end]))
+	}
+
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(3),
+		SSECustomerAlgorithm: aws.String(sseCAlgorithm), SSECustomerKey: aws.String(sseCKey), SSECustomerKeyMD5: aws.String(sseCKeyMD5)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aws.ToInt64(head.ContentLength) != int64(partNumberSizes[2]) || aws.ToInt32(head.PartsCount) != int32(len(partNumberSizes)) {
+		t.Fatalf("HeadObject ContentLength=%d PartsCount=%v", aws.ToInt64(head.ContentLength), head.PartsCount)
+	}
+
+	// 키가 없으면 partNumber 로도 받을 수 없다
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2)})
+	assertS3Error(t, err, 400, "InvalidRequest")
+	_, err = s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2)})
+	assertS3Status(t, err, 400)
+}
+
+// partNumber 요청의 If-Match/If-None-Match 는 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교한다
+func TestGetObjectPartNumberConditional(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPartNumberConditional"
+	b := s.bucket(t, 54)
+	body, parts := uploadPartNumberObject(t, s.client, b, key)
+	eTag := headObject(t, s.client, b, key).ETag
+	partETag := parts[1].ETag
+	start, end := partNumberBounds(2)
+	part2 := string(body[start:end])
+
+	out, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2), IfMatch: eTag})
+	if status := responseStatus(t, out.ResultMetadata); status != 206 || got != part2 {
+		t.Fatalf("If-Match 전체 ETag: status=%d bodyMatch=%v", status, got == part2)
+	}
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2), IfMatch: partETag})
+	assertS3Error(t, err, 412, "PreconditionFailed")
+
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2), IfNoneMatch: eTag})
+	assertS3Status(t, err, 304)
+	if _, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2), IfNoneMatch: partETag}); got != part2 {
+		t.Fatal("If-None-Match 파트 ETag: 본문이 2번 파트와 다름")
+	}
+}

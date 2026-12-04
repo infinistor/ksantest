@@ -981,5 +981,178 @@ namespace s3tests.Test
 			Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: "*")));
 			AssertS3Error(HttpStatusCode.NotModified, null, () => client.GetObject(bucketName, key, ifNoneMatch: "*"));
 		}
+
+		/// <summary>partNumber 테스트용 멀티파트 파트 크기: 5MB, 5MB, 1MB 로 고르지 않게 나눈다</summary>
+		private static readonly int[] PartSizes = [5 * MainData.MB, 5 * MainData.MB, MainData.MB];
+		private const int PartTotal = 11 * MainData.MB;
+
+		private static int PartStart(int partNumber)
+		{
+			var start = 0;
+			for (var i = 0; i < partNumber - 1; i++) start += PartSizes[i];
+			return start;
+		}
+
+		/// <summary>partNumber 번 파트의 "bytes 시작-끝/전체"</summary>
+		private static string PartContentRange(int partNumber)
+		{
+			var start = PartStart(partNumber);
+			return $"bytes {start}-{start + PartSizes[partNumber - 1] - 1}/{PartTotal}";
+		}
+
+		private static string PartBody(string body, int partNumber)
+			=> body.Substring(PartStart(partNumber), PartSizes[partNumber - 1]);
+
+		private static SSECustomerKey PartNumberSseC() => new()
+		{
+			Method = ServerSideEncryptionCustomerMethod.AES256,
+			ProvidedKey = "pO3upElrwuEXSoFwCfnZPdSsmt/xWeFa0N9KgDijwVs=",
+			MD5 = "DWygnHRtgiJ77HCm+1rvHw==",
+		};
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "PartNumber")]
+		[Trait(MainData.Explanation, "멀티파트 오브젝트를 partNumber로 받으면 파트마다 206, Content-Range, 파트 수, 전체 ETag가 오고 없는 파트는 416인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPartNumberMultipart()
+		{
+			TestId = 51;
+			var key = "TestGetObjectPartNumberMultipart";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var uploadData = MultipartUpload(client, bucketName, key, PartTotal, 5 * MainData.MB);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+
+			// 파트마다 그 파트만 206 으로 오고, ETag 는 오브젝트 전체 ETag, 파트 수는 3 이다
+			for (var partNumber = 1; partNumber <= PartSizes.Length; partNumber++)
+			{
+				var response = client.GetObject(bucketName, key, partNumber: partNumber);
+				Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+				Assert.Equal(PartContentRange(partNumber), response.ContentRange);
+				Assert.Equal(PartSizes[partNumber - 1], response.ContentLength);
+				Assert.Equal(PartSizes.Length, response.PartsCount);
+				Assert.Equal(eTag, response.ETag);
+				Assert.Equal(PartBody(uploadData.Body, partNumber), GetBody(response));
+
+				var head = client.HeadObject(bucketName, key, partNumber: partNumber);
+				Assert.Equal(HttpStatusCode.PartialContent, head.HttpStatusCode);
+				Assert.Equal(PartContentRange(partNumber), head.ContentRange);
+				Assert.Equal(PartSizes[partNumber - 1], head.ContentLength);
+				Assert.Equal(PartSizes.Length, head.PartsCount);
+				Assert.Equal(eTag, head.ETag);
+			}
+
+			// 파트 수를 넘는 번호는 416 InvalidPartNumber
+			AssertS3Error(HttpStatusCode.RequestedRangeNotSatisfiable, MainData.INVALID_PART_NUMBER,
+				() => client.GetObject(bucketName, key, partNumber: 4));
+			AssertS3Error(HttpStatusCode.RequestedRangeNotSatisfiable, null,
+				() => client.HeadObject(bucketName, key, partNumber: 4));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "PartNumber")]
+		[Trait(MainData.Explanation, "versionId와 partNumber를 함께 주면 그 버전의 파트를 받고, 최신 버전(단일 PUT)은 2번 파트가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPartNumberVersionId()
+		{
+			TestId = 52;
+			var key = "TestGetObjectPartNumberVersionId";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			// 이전 버전은 멀티파트, 최신 버전은 단일 PUT
+			var uploadData = MultipartUpload(client, bucketName, key, PartTotal, 5 * MainData.MB);
+			var oldVersionId = client.HeadObject(bucketName, key).VersionId;
+			var newVersionId = client.PutObject(bucketName, key, body: Digits).VersionId;
+
+			// versionId 를 주면 그 버전의 파트를 받는다
+			var response = client.GetObject(bucketName, key, versionId: oldVersionId, partNumber: 2);
+			Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+			Assert.Equal(oldVersionId, response.VersionId);
+			Assert.Equal(PartContentRange(2), response.ContentRange);
+			Assert.Equal(PartSizes.Length, response.PartsCount);
+			Assert.Equal(PartBody(uploadData.Body, 2), GetBody(response));
+
+			var head = client.HeadObject(bucketName, key, versionId: oldVersionId, partNumber: 3);
+			Assert.Equal(oldVersionId, head.VersionId);
+			Assert.Equal(PartSizes[2], head.ContentLength);
+			Assert.Equal(PartSizes.Length, head.PartsCount);
+
+			// versionId 가 없으면 최신 버전(단일 PUT)이라 1번 파트가 전체이고 2번은 없다
+			var latest = client.GetObject(bucketName, key, partNumber: 1);
+			Assert.Equal(newVersionId, latest.VersionId);
+			Assert.Equal("bytes 0-9/10", latest.ContentRange);
+			Assert.Null(latest.PartsCount);
+			Assert.Equal(Digits, GetBody(latest));
+			AssertS3Error(HttpStatusCode.RequestedRangeNotSatisfiable, MainData.INVALID_PART_NUMBER,
+				() => client.GetObject(bucketName, key, partNumber: 2));
+			AssertS3Error(HttpStatusCode.RequestedRangeNotSatisfiable, MainData.INVALID_PART_NUMBER,
+				() => client.GetObject(bucketName, key, versionId: newVersionId, partNumber: 2));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "PartNumber")]
+		[Trait(MainData.Explanation, "SSE-C 멀티파트 오브젝트를 키와 partNumber로 받을 수 있고, 키가 없으면 400인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPartNumberSseC()
+		{
+			TestId = 53;
+			var key = "TestGetObjectPartNumberSseC";
+			var client = GetClientHttps();
+			var bucketName = GetNewBucket(client);
+			UnblockSseC(bucketName);
+			var sseC = PartNumberSseC();
+			var uploadData = S3Utils.SetupMultipartUpload(client, bucketName, key, PartTotal, sseCustomerKey: sseC);
+			client.CompleteMultipartUpload(bucketName, key, uploadData.UploadId, uploadData.Parts);
+
+			// 키를 주면 그 파트를 복호화해 받는다
+			var response = client.GetObject(bucketName, key, sseCustomerKey: sseC, partNumber: 2);
+			Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+			Assert.Equal(PartContentRange(2), response.ContentRange);
+			Assert.Equal(PartSizes.Length, response.PartsCount);
+			Assert.Equal(sseC.MD5, response.ServerSideEncryptionCustomerProvidedKeyMD5);
+			Assert.Equal(PartBody(uploadData.Body, 2), GetBody(response));
+
+			var head = client.HeadObject(bucketName, key, sseCustomerKey: sseC, partNumber: 3);
+			Assert.Equal(PartSizes[2], head.ContentLength);
+			Assert.Equal(PartSizes.Length, head.PartsCount);
+
+			// 키가 없으면 partNumber 로도 받을 수 없다
+			AssertS3Error(HttpStatusCode.BadRequest, MainData.INVALID_REQUEST,
+				() => client.GetObject(bucketName, key, partNumber: 2));
+			AssertS3Error(HttpStatusCode.BadRequest, null, () => client.HeadObject(bucketName, key, partNumber: 2));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "PartNumber")]
+		[Trait(MainData.Explanation, "partNumber 요청의 If-Match/If-None-Match는 파트 ETag가 아니라 오브젝트 전체 ETag와 비교하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPartNumberConditional()
+		{
+			TestId = 54;
+			var key = "TestGetObjectPartNumberConditional";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var uploadData = MultipartUpload(client, bucketName, key, PartTotal, 5 * MainData.MB);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+			var partETag = uploadData.Parts[1].ETag;
+			var part2 = PartBody(uploadData.Body, 2);
+
+			// 조건은 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교한다
+			var response = client.GetObject(bucketName, key, ifMatch: eTag, partNumber: 2);
+			Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+			Assert.Equal(part2, GetBody(response));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, ifMatch: partETag, partNumber: 2));
+
+			AssertS3Error(HttpStatusCode.NotModified, null,
+				() => client.GetObject(bucketName, key, ifNoneMatch: eTag, partNumber: 2));
+			Assert.Equal(part2, GetBody(client.GetObject(bucketName, key, ifNoneMatch: partETag, partNumber: 2)));
+		}
 	}
 }

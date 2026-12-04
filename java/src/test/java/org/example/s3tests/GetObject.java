@@ -530,4 +530,45 @@ class GetObject {
 		test.testGetObjectIfMatchWildcard();
 		testV2.testGetObjectIfMatchWildcard();
 	}
+
+	/**
+	 * 5MB·5MB·1MB 멀티파트 오브젝트를 partNumber 1~3 으로 Get/Head 하면 파트마다 206, Content-Range,
+	 * x-amz-mp-parts-count=3, 전체 ETag 가 오고, 4 는 416 InvalidPartNumber인지 확인
+	 */
+	@Test
+	@Tag("PartNumber")
+	void testGetObjectPartNumberMultipart() {
+		test.testGetObjectPartNumberMultipart();
+		testV2.testGetObjectPartNumberMultipart();
+	}
+
+	/**
+	 * versionId 와 partNumber 를 함께 주면 그 버전의 파트를 받고, 최신 버전(단일 PUT)은 2번 파트가 없는지 확인
+	 */
+	@Test
+	@Tag("PartNumber")
+	void testGetObjectPartNumberVersionId() {
+		test.testGetObjectPartNumberVersionId();
+		testV2.testGetObjectPartNumberVersionId();
+	}
+
+	/**
+	 * SSE-C 멀티파트 오브젝트를 키와 partNumber 로 받을 수 있고, 키가 없으면 400인지 확인
+	 * SDK V1은 SSE-C 차단 해제(BlockedEncryptionTypes)를 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("PartNumber")
+	void testGetObjectPartNumberSseC() {
+		testV2.testGetObjectPartNumberSseC();
+	}
+
+	/**
+	 * partNumber 요청의 If-Match/If-None-Match 는 파트 ETag 가 아니라 오브젝트 전체 ETag 와 비교하는지 확인
+	 */
+	@Test
+	@Tag("PartNumber")
+	void testGetObjectPartNumberConditional() {
+		test.testGetObjectPartNumberConditional();
+		testV2.testGetObjectPartNumberConditional();
+	}
 }
