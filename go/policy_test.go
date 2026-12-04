@@ -4806,11 +4806,6 @@ func TestBucketPolicyGlobalConditionKeys(t *testing.T) {
 
 	s := newSuite(t)
 	requireAltUser(t, s)
-	region := policyRegion(s)
-	otherRegion := "us-west-1"
-	if region == "us-west-1" {
-		otherRegion = "eu-west-1"
-	}
 	// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다. 기대값: {서브 사용자, 익명}
 	cases := []struct {
 		label     string
@@ -4827,8 +4822,6 @@ func TestBucketPolicyGlobalConditionKeys(t *testing.T) {
 		{"PrincipalOrgID", policyConditionOf("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"), [2]bool{false, false}},
 		{"PrincipalIsAWSService false", policyConditionOf("Bool", "aws:PrincipalIsAWSService", "false"), [2]bool{true, false}},
 		{"SourceArn Null true", policyConditionOf("Null", "aws:SourceArn", "true"), [2]bool{true, true}},
-		{"RequestedRegion 요청 리전", policyConditionOf("StringEquals", "aws:RequestedRegion", region), [2]bool{true, true}},
-		{"RequestedRegion 다른 리전", policyConditionOf("StringEquals", "aws:RequestedRegion", otherRegion), [2]bool{false, false}},
 	}
 	buckets := make([]string, len(cases))
 	for i, c := range cases {

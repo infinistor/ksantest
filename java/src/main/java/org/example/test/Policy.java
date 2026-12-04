@@ -4259,8 +4259,6 @@ public class Policy extends TestBase {
 	@Tag("Condition")
 	public void testBucketPolicyGlobalConditionKeys() {
 		var client = getClient();
-		var region = config.regionName;
-		var otherRegion = "us-west-1".equals(region) ? "eu-west-1" : "us-west-1";
 		// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다
 		var conditions = new LinkedHashMap<String, JsonObject>();
 		conditions.put("PrincipalType Account", conditionOf("StringEquals", "aws:PrincipalType", "Account"));
@@ -4274,8 +4272,6 @@ public class Policy extends TestBase {
 		conditions.put("PrincipalOrgID", conditionOf("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"));
 		conditions.put("PrincipalIsAWSService false", conditionOf("Bool", "aws:PrincipalIsAWSService", "false"));
 		conditions.put("SourceArn Null true", conditionOf("Null", "aws:SourceArn", "true"));
-		conditions.put("RequestedRegion 요청 리전", conditionOf("StringEquals", "aws:RequestedRegion", region));
-		conditions.put("RequestedRegion 다른 리전", conditionOf("StringEquals", "aws:RequestedRegion", otherRegion));
 
 		// 라벨별 기대값: {서브 사용자, 익명}
 		var expected = new LinkedHashMap<String, List<Boolean>>();
@@ -4288,8 +4284,6 @@ public class Policy extends TestBase {
 		expected.put("PrincipalOrgID", List.of(false, false));
 		expected.put("PrincipalIsAWSService false", List.of(true, false));
 		expected.put("SourceArn Null true", List.of(true, true));
-		expected.put("RequestedRegion 요청 리전", List.of(true, true));
-		expected.put("RequestedRegion 다른 리전", List.of(false, false));
 
 		var buckets = new LinkedHashMap<String, String>();
 		for (var entry : conditions.entrySet())

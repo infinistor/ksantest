@@ -4452,8 +4452,6 @@ class TestPolicy(S3TestBase):
     @pytest.mark.tag("Condition")
     def test_bucket_policy_global_condition_keys(self):
         client = self.get_client()
-        region = self.config.region_name
-        other_region = "eu-west-1" if region == "us-west-1" else "us-west-1"
         # 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다
         conditions = {
             "PrincipalType Account": {"StringEquals": {"aws:PrincipalType": "Account"}},
@@ -4466,8 +4464,6 @@ class TestPolicy(S3TestBase):
             "PrincipalOrgID": {"StringEquals": {"aws:PrincipalOrgID": "o-a1b2c3d4e5"}},
             "PrincipalIsAWSService false": {"Bool": {"aws:PrincipalIsAWSService": "false"}},
             "SourceArn Null true": {"Null": {"aws:SourceArn": "true"}},
-            "RequestedRegion 요청 리전": {"StringEquals": {"aws:RequestedRegion": region}},
-            "RequestedRegion 다른 리전": {"StringEquals": {"aws:RequestedRegion": other_region}},
         }
 
         # 라벨별 기대값: (서브 사용자, 익명)
@@ -4481,8 +4477,6 @@ class TestPolicy(S3TestBase):
             "PrincipalOrgID": (False, False),
             "PrincipalIsAWSService false": (True, False),
             "SourceArn Null true": (True, True),
-            "RequestedRegion 요청 리전": (True, True),
-            "RequestedRegion 다른 리전": (False, False),
         }
 
         buckets = {

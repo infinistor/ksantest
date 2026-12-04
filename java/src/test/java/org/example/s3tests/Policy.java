@@ -1335,7 +1335,7 @@ class Policy {
 	}
 
 	/**
-	 * aws:PrincipalType·MultiFactorAuthPresent·PrincipalOrgID·PrincipalIsAWSService·SourceArn·RequestedRegion 전역 조건 키 확인
+	 * aws:PrincipalType·MultiFactorAuthPresent·PrincipalOrgID·PrincipalIsAWSService·SourceArn 전역 조건 키 확인
 	 */
 	@Test
 	@Tag("Condition")

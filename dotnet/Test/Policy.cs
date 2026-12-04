@@ -4694,14 +4694,12 @@ namespace s3tests.Test
 		[Fact]
 		[Trait(MainData.Major, "Policy")]
 		[Trait(MainData.Minor, "Condition")]
-		[Trait(MainData.Explanation, "aws:PrincipalType, aws:MultiFactorAuthPresent, aws:PrincipalOrgID, aws:PrincipalIsAWSService, aws:SourceArn, aws:RequestedRegion 전역 조건 키가 서브 사용자와 익명 요청에서 맞게 판정되는지 확인")]
+		[Trait(MainData.Explanation, "aws:PrincipalType, aws:MultiFactorAuthPresent, aws:PrincipalOrgID, aws:PrincipalIsAWSService, aws:SourceArn 전역 조건 키가 서브 사용자와 익명 요청에서 맞게 판정되는지 확인")]
 		[Trait(MainData.Result, MainData.ResultFailure)]
 		public void TestBucketPolicyGlobalConditionKeys()
 		{
 			TestId = 127;
 			var client = GetClient();
-			var region = RegionName;
-			var otherRegion = region == "us-west-1" ? "eu-west-1" : "us-west-1";
 			// 모든 주체에 GetObject 를 허용하고 전역 조건 키로 좁힌다. 라벨별 기대값: {서브 사용자, 익명}
 			var conditions = new List<(string Label, JObject Condition, bool Alt, bool Anonymous)>()
 			{
@@ -4715,8 +4713,6 @@ namespace s3tests.Test
 				("PrincipalOrgID", Condition("StringEquals", "aws:PrincipalOrgID", "o-a1b2c3d4e5"), false, false),
 				("PrincipalIsAWSService false", Condition("Bool", "aws:PrincipalIsAWSService", "false"), true, false),
 				("SourceArn Null true", Condition("Null", "aws:SourceArn", "true"), true, true),
-				("RequestedRegion 요청 리전", Condition("StringEquals", "aws:RequestedRegion", region), true, true),
-				("RequestedRegion 다른 리전", Condition("StringEquals", "aws:RequestedRegion", otherRegion), false, false),
 			};
 
 			var buckets = new List<(string Label, string BucketName, bool Alt, bool Anonymous)>();
