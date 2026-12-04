@@ -1357,3 +1357,83 @@ class TestGetObject(S3TestBase):
         assert head["ETag"] == etag
         assert head["ContentLength"] == self.PART_TOTAL
         assert "PartsCount" not in head
+
+    def _get_with_header(self, bucket_name: str, key: str, header: str, value: str, **kwargs):
+        """헤더 하나를 서명 전에 넣어 GetObject 를 보낸다."""
+        client = self.get_client()
+
+        def _inject(request, **_):
+            request.headers[header] = value
+
+        client.meta.events.register("before-sign.s3.GetObject", _inject)
+        return client.get_object(Bucket=bucket_name, Key=key, **kwargs)
+
+    @pytest.mark.tag("IfMatch")
+    def test_get_object_if_match_etag_list(self):
+        key = "test_get_object_if_match_etag_list"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 71, key)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+        hit = f'"wrong", {etag}'
+        miss = '"wrong1", "wrong2"'
+
+        # If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+        for value in (hit, '"wrong", *'):
+            assert self.get_body(client.get_object(Bucket=bucket_name, Key=key, IfMatch=value)) == "0123456789", value
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, IfMatch=miss), 412, md.PRECONDITION_FAILED
+        )
+
+        # If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+        self.assert_client_error(lambda: client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=hit), 304, "304")
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=miss)) == "0123456789"
+
+    @pytest.mark.tag("IfMatch")
+    def test_get_object_if_match_etag_format(self):
+        key = "test_get_object_if_match_etag_format"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 72, key)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+
+        # 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+        for value in (etag.strip('"'), f"W/{etag}"):
+            response = client.get_object(Bucket=bucket_name, Key=key, IfMatch=value)
+            assert self.get_body(response) == "0123456789", value
+            self.assert_client_error(
+                lambda: client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=value), 304, "304"
+            )
+
+    @pytest.mark.tag("Range")
+    def test_get_object_if_range(self):
+        key = "test_get_object_if_range"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 73, key)
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        etag = head["ETag"]
+        last_modified = head["LastModified"]
+
+        def http_date(value):
+            return value.astimezone(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+        # If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+        for value in (etag, f"W/{etag}", http_date(last_modified)):
+            response = self._get_with_header(bucket_name, key, "If-Range", value, Range="bytes=0-4")
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 206, value
+            assert response["ContentRange"] == "bytes 0-4/10", value
+            assert self.get_body(response) == "01234", value
+
+        # 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+        for value in (
+            '"wrong"',
+            http_date(last_modified - timedelta(days=1)),
+            http_date(last_modified + timedelta(days=1)),
+        ):
+            response = self._get_with_header(bucket_name, key, "If-Range", value, Range="bytes=0-4")
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 200, value
+            assert "ContentRange" not in response, value
+            assert self.get_body(response) == "0123456789", value
+
+        # Range 가 없으면 If-Range 와 상관없이 전체다
+        response = self._get_with_header(bucket_name, key, "If-Range", etag)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert self.get_body(response) == "0123456789"

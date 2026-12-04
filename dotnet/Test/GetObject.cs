@@ -1772,5 +1772,93 @@ namespace s3tests.Test
 			Assert.Equal(PartTotal, head.ContentLength);
 			Assert.Null(head.PartsCount);
 		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "IfMatch")]
+		[Trait(MainData.Explanation, "If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfMatchETagList()
+		{
+			TestId = 71;
+			var key = "TestGetObjectIfMatchETagList";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+			var hit = "\"wrong\", " + eTag;
+			var miss = "\"wrong1\", \"wrong2\"";
+
+			// If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+			foreach (var value in new[] { hit, "\"wrong\", *" })
+				Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: value)));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, ifMatch: miss));
+
+			// If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+			AssertS3Error(HttpStatusCode.NotModified, null, () => client.GetObject(bucketName, key, ifNoneMatch: hit));
+			Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifNoneMatch: miss)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "IfMatch")]
+		[Trait(MainData.Explanation, "If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 보는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfMatchETagFormat()
+		{
+			TestId = 72;
+			var key = "TestGetObjectIfMatchETagFormat";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+
+			// 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+			foreach (var value in new[] { eTag.Trim('"'), "W/" + eTag })
+			{
+				Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: value)));
+				AssertS3Error(HttpStatusCode.NotModified, null, () => client.GetObject(bucketName, key, ifNoneMatch: value));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Range")]
+		[Trait(MainData.Explanation, "Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfRange()
+		{
+			TestId = 73;
+			var key = "TestGetObjectIfRange";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var head = client.HeadObject(bucketName, key);
+			var eTag = head.ETag;
+			var lastModified = head.LastModified.Value.ToUniversalTime();
+			var range = new ByteRange(0, 4);
+			static string HttpDate(DateTime value) => value.ToUniversalTime().ToString("r");
+
+			// If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+			foreach (var value in new[] { eTag, "W/" + eTag, HttpDate(lastModified) })
+			{
+				var response = client.GetObject(bucketName, key, range: range, headerList: [new("If-Range", value)]);
+				Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+				Assert.Equal("bytes 0-4/10", response.ContentRange);
+				Assert.Equal("01234", GetBody(response));
+			}
+
+			// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+			foreach (var value in new[] { "\"wrong\"", HttpDate(lastModified.AddDays(-1)), HttpDate(lastModified.AddDays(1)) })
+			{
+				var response = client.GetObject(bucketName, key, range: range, headerList: [new("If-Range", value)]);
+				Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
+				Assert.Null(response.ContentRange);
+				Assert.Equal(Digits, GetBody(response));
+			}
+
+			// Range 가 없으면 If-Range 와 상관없이 전체다
+			var full = client.GetObject(bucketName, key, headerList: [new("If-Range", eTag)]);
+			Assert.Equal(HttpStatusCode.OK, full.HttpStatusCode);
+			Assert.Equal(Digits, GetBody(full));
+		}
 	}
 }

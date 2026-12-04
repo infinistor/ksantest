@@ -1596,4 +1596,77 @@ public class GetObject extends TestBase {
 		assertEquals((long) PART_TOTAL, head.contentLength());
 		assertNull(head.partsCount());
 	}
+
+	@Test
+	@Tag("IfMatch")
+	public void testGetObjectIfMatchETagList() {
+		var key = "testGetObjectIfMatchETagList";
+		var client = getClient();
+		var bucketName = putDigits(client, 71, key);
+		var eTag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+		var hit = "\"wrong\", " + eTag;
+		var miss = "\"wrong1\", \"wrong2\"";
+
+		// If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+		assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key).ifMatch(hit))));
+		assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key).ifMatch("\"wrong\", *"))));
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).ifMatch(miss)));
+
+		// If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+		assertS3Error(HttpStatus.SC_NOT_MODIFIED, null,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).ifNoneMatch(hit)));
+		assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key).ifNoneMatch(miss))));
+	}
+
+	@Test
+	@Tag("IfMatch")
+	public void testGetObjectIfMatchETagFormat() {
+		var key = "testGetObjectIfMatchETagFormat";
+		var client = getClient();
+		var bucketName = putDigits(client, 72, key);
+		var eTag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+
+		// 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+		for (var value : List.of(eTag.replace("\"", ""), "W/" + eTag)) {
+			assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key).ifMatch(value))), value);
+			assertS3Error(HttpStatus.SC_NOT_MODIFIED, null,
+					() -> client.getObject(g -> g.bucket(bucketName).key(key).ifNoneMatch(value)));
+		}
+	}
+
+	@Test
+	@Tag("Range")
+	public void testGetObjectIfRange() {
+		var key = "testGetObjectIfRange";
+		var client = getClient();
+		var bucketName = putDigits(client, 73, key);
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		var lastModified = head.lastModified();
+
+		// If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+		for (var value : List.of(head.eTag(), "W/" + head.eTag(), Utils.httpDate(lastModified))) {
+			var response = client.getObject(g -> g.bucket(bucketName).key(key).range("bytes=0-4")
+					.overrideConfiguration(o -> o.putHeader("If-Range", value)));
+			assertEquals(HttpStatus.SC_PARTIAL_CONTENT, response.response().sdkHttpResponse().statusCode(), value);
+			assertEquals("bytes 0-4/10", response.response().contentRange(), value);
+			assertEquals("01234", getBody(response), value);
+		}
+
+		// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+		for (var value : List.of("\"wrong\"", Utils.httpDate(lastModified.minus(1, ChronoUnit.DAYS)),
+				Utils.httpDate(lastModified.plus(1, ChronoUnit.DAYS)))) {
+			var response = client.getObject(g -> g.bucket(bucketName).key(key).range("bytes=0-4")
+					.overrideConfiguration(o -> o.putHeader("If-Range", value)));
+			assertEquals(HttpStatus.SC_OK, response.response().sdkHttpResponse().statusCode(), value);
+			assertNull(response.response().contentRange(), value);
+			assertEquals(DIGITS, getBody(response), value);
+		}
+
+		// Range 가 없으면 If-Range 와 상관없이 전체다
+		var full = client.getObject(g -> g.bucket(bucketName).key(key)
+				.overrideConfiguration(o -> o.putHeader("If-Range", head.eTag())));
+		assertEquals(HttpStatus.SC_OK, full.response().sdkHttpResponse().statusCode());
+		assertEquals(DIGITS, getBody(full));
+	}
 }

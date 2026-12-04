@@ -1724,3 +1724,100 @@ func TestGetObjectMultipartPartsCount(t *testing.T) {
 		t.Fatalf("HEAD: ETag=%q want=%q Content-Length=%d PartsCount=%v", aws.ToString(head.ETag), eTag, aws.ToInt64(head.ContentLength), head.PartsCount)
 	}
 }
+
+// If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)다
+func TestGetObjectIfMatchETagList(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfMatchETagList"
+	b := putDigits(t, s, 71, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+	hit := `"wrong", ` + eTag
+	miss := `"wrong1", "wrong2"`
+
+	for _, value := range []string{hit, `"wrong", *`} {
+		if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(value)}); body != "0123456789" {
+			t.Fatalf("If-Match %s: body=%q", value, body)
+		}
+	}
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(miss)})
+	assertS3Error(t, err, 412, "PreconditionFailed")
+
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(hit)})
+	assertS3Status(t, err, 304)
+	if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(miss)}); body != "0123456789" {
+		t.Fatalf("If-None-Match %s: body=%q", miss, body)
+	}
+}
+
+// If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 본다
+func TestGetObjectIfMatchETagFormat(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfMatchETagFormat"
+	b := putDigits(t, s, 72, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+
+	for _, value := range []string{strings.Trim(eTag, `"`), "W/" + eTag} {
+		out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(value)})
+		if err != nil {
+			t.Fatalf("If-Match %s: %v", value, err)
+		}
+		out.Body.Close()
+		_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(value)})
+		assertS3Status(t, err, 304)
+	}
+}
+
+// Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 이다
+func TestGetObjectIfRange(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfRange"
+	b := putDigits(t, s, 73, key)
+	head := headObject(t, s.client, b, key)
+	eTag := aws.ToString(head.ETag)
+	lastModified := aws.ToTime(head.LastModified).UTC()
+	httpDate := func(value time.Time) string { return value.UTC().Format(http.TimeFormat) }
+	get := func(value string, ranged bool) (*s3.GetObjectOutput, string) {
+		t.Helper()
+		in := &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}
+		if ranged {
+			in.Range = aws.String("bytes=0-4")
+		}
+		out, err := s.client.GetObject(ctx, in, withRequestHeader("If-Range", value))
+		if err != nil {
+			t.Fatalf("If-Range %s: %v", value, err)
+		}
+		defer out.Body.Close()
+		body, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, string(body)
+	}
+
+	// ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+	for _, value := range []string{eTag, "W/" + eTag, httpDate(lastModified)} {
+		out, body := get(value, true)
+		if aws.ToString(out.ContentRange) != "bytes 0-4/10" || body != "01234" {
+			t.Fatalf("If-Range %s: Content-Range=%q body=%q", value, aws.ToString(out.ContentRange), body)
+		}
+	}
+
+	// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+	for _, value := range []string{`"wrong"`, httpDate(lastModified.Add(-24 * time.Hour)), httpDate(lastModified.Add(24 * time.Hour))} {
+		out, body := get(value, true)
+		if out.ContentRange != nil || body != "0123456789" {
+			t.Fatalf("If-Range %s: Content-Range=%q body=%q", value, aws.ToString(out.ContentRange), body)
+		}
+	}
+
+	// Range 가 없으면 If-Range 와 상관없이 전체다
+	if _, body := get(eTag, false); body != "0123456789" {
+		t.Fatalf("Range 없음: body=%q", body)
+	}
+}

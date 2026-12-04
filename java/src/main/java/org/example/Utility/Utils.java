@@ -14,6 +14,7 @@ import java.util.Base64;
 import java.util.Base64.Encoder;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
 
 import com.amazonaws.services.s3.model.S3ObjectSummary;
@@ -216,5 +217,11 @@ public class Utils {
 		} catch (NoSuchAlgorithmException e) {
 			throw new IllegalStateException(e);
 		}
+	}
+
+	/** HTTP 날짜(예: "Sat, 01 Jan 2000 00:00:00 GMT") 형식으로 바꾼다. */
+	public static String httpDate(Instant time) {
+		return DateTimeFormatter.ofPattern("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).withZone(ZoneOffset.UTC)
+				.format(time);
 	}
 }

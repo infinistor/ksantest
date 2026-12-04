@@ -731,4 +731,34 @@ class GetObject {
 		test.testGetObjectMultipartPartsCount();
 		testV2.testGetObjectMultipartPartsCount();
 	}
+
+	/**
+	 * If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)인지 확인
+	 */
+	@Test
+	@Tag("IfMatch")
+	void testGetObjectIfMatchETagList() {
+		test.testGetObjectIfMatchETagList();
+		testV2.testGetObjectIfMatchETagList();
+	}
+
+	/**
+	 * If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 보는지 확인
+	 */
+	@Test
+	@Tag("IfMatch")
+	void testGetObjectIfMatchETagFormat() {
+		test.testGetObjectIfMatchETagFormat();
+		testV2.testGetObjectIfMatchETagFormat();
+	}
+
+	/**
+	 * Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 인지 확인
+	 */
+	@Test
+	@Tag("Range")
+	void testGetObjectIfRange() {
+		test.testGetObjectIfRange();
+		testV2.testGetObjectIfRange();
+	}
 }

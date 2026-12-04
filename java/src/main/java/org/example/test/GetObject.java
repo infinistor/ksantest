@@ -10,6 +10,7 @@
 */
 package org.example.test;
 
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1175,5 +1176,83 @@ public class GetObject extends TestBase {
 		assertEquals(eTag, head.getETag());
 		assertEquals(PART_TOTAL, head.getContentLength());
 		assertNull(head.getPartCount());
+	}
+
+	@Test
+	@Tag("IfMatch")
+	public void testGetObjectIfMatchETagList() {
+		var key = "testGetObjectIfMatchETagList";
+		var client = getClient();
+		var bucketName = putDigits(client, 71, key);
+		var eTag = client.getObjectMetadata(bucketName, key).getETag();
+		var hit = "\"wrong\", \"" + eTag + "\"";
+		var miss = "\"wrong1\", \"wrong2\"";
+
+		// If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+		// (SDK V1 은 412·304 에 예외 대신 null 을 돌려준다)
+		assertEquals(DIGITS, getBody(client
+				.getObject(new GetObjectRequest(bucketName, key).withMatchingETagConstraint(hit)).getObjectContent()));
+		assertEquals(DIGITS, getBody(client.getObject(
+				new GetObjectRequest(bucketName, key).withMatchingETagConstraint("\"wrong\", *")).getObjectContent()));
+		assertNull(client.getObject(new GetObjectRequest(bucketName, key).withMatchingETagConstraint(miss)));
+
+		// If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+		assertNull(client.getObject(new GetObjectRequest(bucketName, key).withNonmatchingETagConstraint(hit)));
+		assertEquals(DIGITS, getBody(client
+				.getObject(new GetObjectRequest(bucketName, key).withNonmatchingETagConstraint(miss)).getObjectContent()));
+	}
+
+	@Test
+	@Tag("IfMatch")
+	public void testGetObjectIfMatchETagFormat() {
+		var key = "testGetObjectIfMatchETagFormat";
+		var client = getClient();
+		var bucketName = putDigits(client, 72, key);
+		var eTag = client.getObjectMetadata(bucketName, key).getETag();
+
+		// 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+		// (SDK V1 이 돌려주는 ETag 는 따옴표가 없다)
+		for (var value : List.of(eTag, "W/\"" + eTag + "\"")) {
+			var response = client.getObject(new GetObjectRequest(bucketName, key).withMatchingETagConstraint(value));
+			assertNotNull(response, value);
+			assertEquals(DIGITS, getBody(response.getObjectContent()), value);
+			assertNull(client.getObject(new GetObjectRequest(bucketName, key).withNonmatchingETagConstraint(value)),
+					value);
+		}
+	}
+
+	@Test
+	@Tag("Range")
+	public void testGetObjectIfRange() {
+		var key = "testGetObjectIfRange";
+		var client = getClient();
+		var bucketName = putDigits(client, 73, key);
+		var head = client.getObjectMetadata(bucketName, key);
+		var eTag = "\"" + head.getETag() + "\"";
+		var lastModified = head.getLastModified().toInstant();
+
+		// If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+		for (var value : List.of(eTag, "W/" + eTag, Utils.httpDate(lastModified))) {
+			var request = new GetObjectRequest(bucketName, key).withRange(0, 4);
+			request.putCustomRequestHeader("If-Range", value);
+			var response = client.getObject(request);
+			assertEquals(List.of(0L, 4L), List.of(response.getObjectMetadata().getContentRange()), value);
+			assertEquals("01234", getBody(response.getObjectContent()), value);
+		}
+
+		// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+		for (var value : List.of("\"wrong\"", Utils.httpDate(lastModified.minus(1, ChronoUnit.DAYS)),
+				Utils.httpDate(lastModified.plus(1, ChronoUnit.DAYS)))) {
+			var request = new GetObjectRequest(bucketName, key).withRange(0, 4);
+			request.putCustomRequestHeader("If-Range", value);
+			var response = client.getObject(request);
+			assertNull(response.getObjectMetadata().getContentRange(), value);
+			assertEquals(DIGITS, getBody(response.getObjectContent()), value);
+		}
+
+		// Range 가 없으면 If-Range 와 상관없이 전체다
+		var request = new GetObjectRequest(bucketName, key);
+		request.putCustomRequestHeader("If-Range", eTag);
+		assertEquals(DIGITS, getBody(client.getObject(request).getObjectContent()));
 	}
 }
