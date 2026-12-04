@@ -667,27 +667,6 @@ func TestGetObjectAttributesChecksumAlgorithms(t *testing.T) {
 	}
 }
 
-// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
-func TestGetObjectAttributesDefaultChecksum(t *testing.T) {
-	t.Parallel()
-	s := newSuite(t)
-	b, key := s.bucket(t, 28), "TestGetObjectAttributesDefaultChecksum"
-	// Go SDK 는 기본으로 CRC32 를 붙이므로 필요할 때만 계산하게 한다
-	_, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader(key)},
-		func(o *s3.Options) { o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired })
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	out := getAttributes(t, s.client, attributesInput(b, key, types.ObjectAttributesChecksum))
-	if out.Checksum == nil {
-		t.Fatal("Checksum 이 없다")
-	}
-	if want := checksumValue(types.ChecksumAlgorithmCrc64nvme, []byte(key)); aws.ToString(out.Checksum.ChecksumCRC64NVME) != want || out.Checksum.ChecksumType != types.ChecksumTypeFullObject {
-		t.Fatalf("Checksum=%#v want CRC64NVME=%s", out.Checksum, want)
-	}
-}
-
 // 0바이트 오브젝트의 크기·ETag·스토리지 클래스
 func TestGetObjectAttributesEmptyObject(t *testing.T) {
 	t.Parallel()

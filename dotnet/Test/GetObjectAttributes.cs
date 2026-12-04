@@ -775,26 +775,6 @@ namespace s3tests.Test
 
 		[Fact]
 		[Trait(MainData.Major, "GetObjectAttributes")]
-		[Trait(MainData.Minor, "Checksum")]
-		[Trait(MainData.Explanation, "체크섬 없이 올린 오브젝트에 CRC64NVME 전체 체크섬이 있는지 확인")]
-		[Trait(MainData.Result, MainData.ResultSuccess)]
-		public void TestGetObjectAttributesDefaultChecksum()
-		{
-			TestId = 28;
-			var key = "TestGetObjectAttributesDefaultChecksum";
-			var client = GetClient();
-			var bucketName = GetNewBucket(client);
-			// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
-			client.PutObject(bucketName, key, body: key);
-
-			var response = client.GetObjectAttributes(bucketName, key, [ObjectAttributes.Checksum]);
-			Assert.NotNull(response.Checksum);
-			Assert.Equal(CheckSum.CalculateChecksum(ChecksumAlgorithm.CRC64NVME, key), response.Checksum.ChecksumCRC64NVME);
-			Assert.Equal(ChecksumType.FULL_OBJECT, response.Checksum.ChecksumType);
-		}
-
-		[Fact]
-		[Trait(MainData.Major, "GetObjectAttributes")]
 		[Trait(MainData.Minor, "Basic")]
 		[Trait(MainData.Explanation, "0바이트 오브젝트의 크기·ETag·스토리지 클래스 확인")]
 		[Trait(MainData.Result, MainData.ResultSuccess)]

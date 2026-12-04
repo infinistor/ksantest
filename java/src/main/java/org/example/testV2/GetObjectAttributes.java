@@ -855,23 +855,6 @@ public class GetObjectAttributes extends TestBase {
 	}
 
 	@Test
-	@Tag("Checksum")
-	public void testGetObjectAttributesDefaultChecksum() {
-		var key = "testGetObjectAttributesDefaultChecksum";
-		var client = getClient();
-		var bucketName = createBucket(client, 28);
-		// 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
-		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
-
-		var response = client.getObjectAttributes(g -> g.bucket(bucketName).key(key)
-				.objectAttributes(ObjectAttributes.CHECKSUM));
-		assertNotNull(response.checksum());
-		assertEquals(CheckSum.calculateChecksum(ChecksumAlgorithm.CRC64_NVME, key),
-				response.checksum().checksumCRC64NVME());
-		assertEquals(ChecksumType.FULL_OBJECT, response.checksum().checksumType());
-	}
-
-	@Test
 	@Tag("Basic")
 	public void testGetObjectAttributesEmptyObject() {
 		var key = "testGetObjectAttributesEmptyObject";

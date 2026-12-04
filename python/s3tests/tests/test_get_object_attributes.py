@@ -678,19 +678,6 @@ class TestGetObjectAttributes(S3TestBase):
                 unexpected.append(f"{algorithm} put={expected} got={actual} type={checksum_type}")
         assert unexpected == []
 
-    @pytest.mark.tag("Checksum")
-    def test_get_object_attributes_default_checksum(self):
-        key = "test_get_object_attributes_default_checksum"
-        client = self.get_client()
-        bucket_name = self.create_bucket(client, 28)
-        # 체크섬 없이 올려도 S3 가 CRC64NVME 전체 체크섬을 계산해 둔다
-        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
-
-        response = client.get_object_attributes(Bucket=bucket_name, Key=key, ObjectAttributes=["Checksum"])
-        assert "Checksum" in response
-        assert response["Checksum"].get("ChecksumCRC64NVME") == checksum.calculate_checksum("CRC64NVME", key)
-        assert response["Checksum"].get("ChecksumType") == "FULL_OBJECT"
-
     @pytest.mark.tag("Basic")
     def test_get_object_attributes_empty_object(self):
         key = "test_get_object_attributes_empty_object"

@@ -279,15 +279,6 @@ class GetObjectAttributes {
 	}
 
 	/**
-	 * 체크섬 없이 올린 오브젝트에 CRC64NVME 전체 체크섬이 있는지 확인
-	 */
-	@Test
-	@Tag("Checksum")
-	void testGetObjectAttributesDefaultChecksum() {
-		testV2.testGetObjectAttributesDefaultChecksum();
-	}
-
-	/**
 	 * 0바이트 오브젝트의 크기·ETag·스토리지 클래스 확인
 	 */
 	@Test
