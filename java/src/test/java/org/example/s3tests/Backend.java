@@ -599,4 +599,34 @@ public class Backend {
 	void testBackendMultipartUploadEncryptionReplication() {
 		testV2.testBackendMultipartUploadEncryptionReplication();
 	}
+
+	/**
+	 * Backend GetObjectAttributes 가 고르지 않은 파트 멀티파트의 구성(파트 수·크기·체크섬)을 일반 요청과 같게
+	 * 돌려주는지 확인 (원본 파트 구성대로 하는 복제의 전제, ObjectParts 이어 받기 포함)
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendGetObjectAttributesParts() {
+		testV2.testBackendGetObjectAttributesParts();
+	}
+
+	/**
+	 * 원본 파트 구성대로 Backend 멀티파트 복제한 복제본의 ETag·체크섬·파트 구성·내용이 원본과 같은지 확인
+	 * (replication-usage MP01 과 같은 기준)
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendMultipartUploadLayoutReplication() {
+		testV2.testBackendMultipartUploadLayoutReplication();
+	}
+
+	/**
+	 * Backend HeadObject partNumber 가 일반 HeadObject 와 같이 파트 크기·x-amz-mp-parts-count 를 돌려주는지 확인
+	 * (GW KsanHeadObject 가 partNumber 를 무시하는지)
+	 */
+	@Test
+	@Tag("Replication")
+	void testBackendHeadObjectPartNumber() {
+		testV2.testBackendHeadObjectPartNumber();
+	}
 }

@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -30,7 +31,9 @@ import org.example.Utility.Utils;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 
+import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.SdkPojo;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
 import software.amazon.awssdk.core.interceptor.Context;
@@ -43,7 +46,9 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
+import software.amazon.awssdk.services.s3.model.ObjectAttributes;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ObjectLockMode;
@@ -2311,6 +2316,406 @@ public class Backend extends TestBase {
 				+ " (PUT·멀티파트: 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 AES256, CopyObject: 일반 CopyObject 와 같아야 함."
 				+ " GW Ksan* 백엔드 API 문제)",
 				operation));
+	}
+
+	// endregion
+
+	// region 원본 파트 구성대로 복제 (Backend GetObjectAttributes)
+
+	/**
+	 * 원본 멀티파트 파트 크기. 복제기 PartSize(기본 1GB, 11.151 은 MultipartSize 5MB)와 다른 경계이고 마지막만 5MB 미만이다
+	 */
+	static final List<Integer> LAYOUT_PART_SIZES = List.of(5 * MainData.MB, 7 * MainData.MB, 5 * MainData.MB + 1,
+			MainData.MB - 17);
+
+	/**
+	 * GetObjectAttributes ObjectParts 이어 받기를 보려고 한 번에 받을 파트 수를 일부러 작게 준다
+	 */
+	static final int LAYOUT_MAX_PARTS = 2;
+
+	/**
+	 * 원본 체크섬 조합. algorithm 이 null 이면 체크섬 없이 올린다
+	 */
+	record LayoutCase(ChecksumAlgorithm algorithm, ChecksumType type) {
+		String label() {
+			return algorithm == null ? "none" : type + "/" + algorithm;
+		}
+	}
+
+	/**
+	 * 체크섬 없음 + COMPOSITE(CRC32·CRC32C·SHA1·SHA256) + FULL_OBJECT(CRC32·CRC32C·CRC64NVME)
+	 */
+	static List<LayoutCase> layoutCases() {
+		var cases = new ArrayList<LayoutCase>();
+		cases.add(new LayoutCase(null, null));
+		for (var type : List.of(ChecksumType.COMPOSITE, ChecksumType.FULL_OBJECT)) {
+			var algorithms = type == ChecksumType.COMPOSITE ? CheckSum.COMPOSITE_ALGORITHMS
+					: CheckSum.FULL_OBJECT_ALGORITHMS;
+			for (var checksum : REPLICATION_CHECKSUMS)
+				if (algorithms.contains(checksum))
+					cases.add(new LayoutCase(checksum, type));
+		}
+		return cases;
+	}
+
+	/**
+	 * 일반 클라이언트로 LAYOUT_PART_SIZES 대로 멀티파트 업로드하고 {versionId, 본문}을 돌려준다
+	 */
+	String[] uploadLayoutSource(S3Client client, String bucketName, String key, LayoutCase layout) {
+		var uploadData = new MultipartUploadV2Data();
+		uploadData.uploadId = client.createMultipartUpload(c -> {
+			c.bucket(bucketName).key(key);
+			if (layout.algorithm() != null)
+				c.checksumType(layout.type()).checksumAlgorithm(layout.algorithm());
+		}).uploadId();
+		for (var size : LAYOUT_PART_SIZES) {
+			var part = Utils.randomTextToLong(size);
+			uploadData.appendBody(part);
+			var partNumber = uploadData.nextPartNumber();
+			if (layout.algorithm() == null) {
+				var partResponse = client.uploadPart(u -> u.bucket(bucketName).key(key).uploadId(uploadData.uploadId)
+						.partNumber(partNumber), RequestBody.fromString(part));
+				uploadData.addPart(partNumber, partResponse.eTag());
+			} else {
+				var partResponse = client.uploadPart(u -> CheckSum.applyChecksum(u.bucket(bucketName).key(key)
+						.uploadId(uploadData.uploadId).partNumber(partNumber), layout.algorithm(), part),
+						RequestBody.fromString(part));
+				uploadData.addPart(layout.algorithm(), partResponse);
+			}
+		}
+		var versionId = client.completeMultipartUpload(c -> {
+			c.bucket(bucketName).key(key).uploadId(uploadData.uploadId).multipartUpload(p -> p.parts(uploadData.parts));
+			if (layout.type() != null)
+				c.checksumType(layout.type());
+		}).versionId();
+		return new String[] { versionId, uploadData.getBody() };
+	}
+
+	/**
+	 * 체크섬 값들을 "알고리즘=값" 으로 (Checksum·ObjectPart·HeadObjectResponse 공용). 없으면 빈 문자열
+	 */
+	static String checksumText(SdkPojo pojo) {
+		var values = new ArrayList<String>();
+		for (var algorithm : REPLICATION_CHECKSUMS) {
+			var value = CheckSum.getChecksum(pojo, algorithm);
+			if (value != null)
+				values.add(algorithm + "=" + value);
+		}
+		return String.join(",", values);
+	}
+
+	/**
+	 * GetObjectAttributes(ETag·Checksum·ObjectParts·ObjectSize)를 비교용 맵으로.
+	 * ObjectParts 는 maxParts 단위로 NextPartNumberMarker 를 따라 끝까지 이어 받고, 파트는 "번호:크기:체크섬" 이다
+	 */
+	static Map<String, Object> objectAttributes(S3Client client, String bucketName, String key, String versionId,
+			int maxParts) {
+		var result = new LinkedHashMap<String, Object>();
+		var parts = new ArrayList<String>();
+		Integer marker = null;
+		for (var page = 1;; page++) {
+			var partNumberMarker = marker;
+			var response = client.getObjectAttributes(g -> {
+				g.bucket(bucketName).key(key).versionId(versionId).maxParts(maxParts).objectAttributes(
+						ObjectAttributes.E_TAG, ObjectAttributes.CHECKSUM, ObjectAttributes.OBJECT_PARTS,
+						ObjectAttributes.OBJECT_SIZE);
+				if (partNumberMarker != null)
+					g.partNumberMarker(partNumberMarker);
+			});
+			if (page == 1) {
+				result.put("ETag", response.eTag() == null ? null : response.eTag().replace("\"", ""));
+				result.put("ObjectSize", response.objectSize());
+				var checksum = response.checksum();
+				result.put("Checksum", checksum == null ? null : checksumText(checksum));
+				result.put("ChecksumType", checksum == null ? null : checksum.checksumTypeAsString());
+			}
+			var objectParts = response.objectParts();
+			if (objectParts == null)
+				break;
+			result.putIfAbsent("TotalPartsCount", objectParts.totalPartsCount());
+			for (var part : objectParts.parts())
+				parts.add(part.partNumber() + ":" + part.size() + ":" + checksumText(part));
+			if (!Boolean.TRUE.equals(objectParts.isTruncated()) || objectParts.nextPartNumberMarker() == null
+					|| page >= 100)
+				break;
+			marker = objectParts.nextPartNumberMarker();
+		}
+		result.put("Parts", parts);
+		return result;
+	}
+
+	/**
+	 * HeadObject partNumber=1..N 의 "번호:Content-Length:x-amz-mp-parts-count". N 은 partNumber=1 의 파트 수
+	 */
+	static List<String> partHeads(S3Client client, String bucketName, String key, String versionId) {
+		var heads = new ArrayList<String>();
+		var first = client.headObject(h -> h.bucket(bucketName).key(key).versionId(versionId).partNumber(1));
+		var count = first.partsCount() == null ? 1 : first.partsCount();
+		heads.add("1:" + first.contentLength() + ":" + first.partsCount());
+		for (var number = 2; number <= count; number++) {
+			var partNumber = number;
+			var head = client.headObject(h -> h.bucket(bucketName).key(key).versionId(versionId).partNumber(partNumber));
+			heads.add(partNumber + ":" + head.contentLength() + ":" + head.partsCount());
+		}
+		return heads;
+	}
+
+	/**
+	 * 올린 본문과 LAYOUT_PART_SIZES 로 만든 실제 파트 구성 "번호:크기:알고리즘=파트 체크섬" (체크섬 없음은 "번호:크기:")
+	 */
+	static List<String> layoutParts(String body, LayoutCase layout) {
+		var parts = new ArrayList<String>();
+		var offset = 0;
+		for (var index = 0; index < LAYOUT_PART_SIZES.size(); index++) {
+			var size = LAYOUT_PART_SIZES.get(index);
+			var part = body.substring(offset, offset + size);
+			offset += size;
+			parts.add((index + 1) + ":" + size + ":" + (layout.algorithm() == null ? ""
+					: layout.algorithm() + "=" + CheckSum.calculateChecksum(layout.algorithm(), part)));
+		}
+		return parts;
+	}
+
+	/**
+	 * [Replication] 복제기가 원본 파트 구성을 읽을 Backend GetObjectAttributes 가 일반 요청과 같은 값을 돌려주는지 확인.
+	 * 원본은 파트 크기가 고르지 않은 멀티파트(5MB·7MB·5MB+1·1MB-17)를 체크섬 없음·COMPOSITE·FULL_OBJECT 조합마다
+	 * 하나씩 올리고, ObjectParts 는 max-parts 2 로 이어 받아 비교한다.
+	 * 파트 목록만은 일반 요청과 같거나 실제 올린 구성과 같으면 된다. 일반 요청(AWS 와 같음)은 COMPOSITE 에만 파트 목록을
+	 * 주지만, 11.151 Backend 요청은 체크섬 없음·FULL_OBJECT 에도 실제 파트 크기·파트 체크섬을 준다(2026-12-04,
+	 * 복제기가 모든 유형의 파트 경계를 알 수 있어 그대로 받는다).
+	 * 2026-12-04 11.151: 통과.
+	 */
+	public void testBackendGetObjectAttributesParts() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 62);
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+
+		var failures = new ArrayList<String>();
+		for (var layout : layoutCases()) {
+			var key = "source/" + layout.label();
+			var source = uploadLayoutSource(client, bucketName, key, layout);
+			var versionId = source[0];
+			var actualParts = layoutParts(source[1], layout);
+
+			// 대조군: 일반 GetObjectAttributes. COMPOSITE 는 실제 파트 구성을 그대로 준다
+			var expected = objectAttributes(client, bucketName, key, versionId, LAYOUT_MAX_PARTS);
+			assertEquals(LAYOUT_PART_SIZES.size(), expected.get("TotalPartsCount"), key + " 일반 TotalPartsCount");
+			if (layout.type() == ChecksumType.COMPOSITE)
+				assertEquals(actualParts, expected.get("Parts"), key + " 일반 ObjectParts");
+
+			Map<String, Object> got;
+			try {
+				got = objectAttributes(backendClient, bucketName, key, versionId, LAYOUT_MAX_PARTS);
+			} catch (AwsServiceException e) {
+				failures.add(String.format("%s Backend GetObjectAttributes 실패 %d %s", key, e.statusCode(),
+						e.awsErrorDetails().errorCode()));
+				continue;
+			}
+			// 파트 목록 외에는 일반 요청과 같아야 한다
+			var expectedRest = new LinkedHashMap<>(expected);
+			var gotRest = new LinkedHashMap<>(got);
+			expectedRest.remove("Parts");
+			gotRest.remove("Parts");
+			if (!expectedRest.equals(gotRest))
+				failures.add(String.format("%s Backend GetObjectAttributes: 기대 %s, 실제 %s", key, expectedRest, gotRest));
+			var gotParts = got.get("Parts");
+			if (!gotParts.equals(expected.get("Parts")) && !gotParts.equals(actualParts))
+				failures.add(String.format("%s Backend ObjectParts: 일반 %s 또는 실제 구성 %s 이어야 하는데 %s", key,
+						expected.get("Parts"), actualParts, gotParts));
+		}
+
+		assertEquals(List.of(), failures, "Backend GetObjectAttributes 가 일반 요청과 다름"
+				+ " (복제기가 원본 파트 구성을 읽을 수 없음)");
+	}
+
+	/**
+	 * [Replication] Backend HeadObject 에 partNumber 를 주면 일반 HeadObject 와 같이 그 파트의 크기와
+	 * x-amz-mp-parts-count 를 돌려주는지 확인(원본은 testBackendGetObjectAttributesParts 와 같은 고르지 않은 파트).
+	 * 2026-12-04 11.151: FAIL. KsanHeadObject 가 partNumber 를 무시하고 객체 전체 크기(18874352)를 돌려주며
+	 * x-amz-mp-parts-count 가 없다. 복제기가 파트 경계를 Backend GetObjectAttributes 로 읽으면 쓰지 않는 경로지만,
+	 * HeadObject partNumber 로 읽으면 원본 파트 구성을 알 수 없다.
+	 */
+	public void testBackendHeadObjectPartNumber() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 64);
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+
+		var failures = new ArrayList<String>();
+		for (var layout : List.of(new LayoutCase(null, null),
+				new LayoutCase(ChecksumAlgorithm.CRC32, ChecksumType.COMPOSITE),
+				new LayoutCase(ChecksumAlgorithm.CRC32, ChecksumType.FULL_OBJECT))) {
+			var key = "source/" + layout.label();
+			var versionId = uploadLayoutSource(client, bucketName, key, layout)[0];
+
+			// 대조군: 일반 HeadObject partNumber
+			var expected = partHeads(client, bucketName, key, versionId);
+			assertEquals(LAYOUT_PART_SIZES.size(), expected.size(), key + " 일반 HeadObject partNumber 수");
+			try {
+				var got = partHeads(backendClient, bucketName, key, versionId);
+				if (!expected.equals(got))
+					failures.add(String.format("%s Backend HeadObject partNumber: 기대 %s, 실제 %s", key, expected, got));
+			} catch (AwsServiceException e) {
+				failures.add(String.format("%s Backend HeadObject partNumber 실패 %d %s", key, e.statusCode(),
+						e.awsErrorDetails().errorCode()));
+			}
+		}
+
+		assertEquals(List.of(), failures, "Backend HeadObject partNumber 가 일반 HeadObject 와 다름"
+				+ " (\"번호:Content-Length:x-amz-mp-parts-count\", GW KsanHeadObject partNumber 무시)");
+	}
+
+	/**
+	 * [Replication] 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제하면
+	 * 복제본의 ETag·체크섬(알고리즘·값·ChecksumType)·파트 수·파트별 크기·체크섬·내용이 원본과 같은지 확인.
+	 * 순서: 파트 경계·파트 체크섬을 Backend GetObjectAttributes ObjectParts(COMPOSITE)로, 파트 목록이 없으면
+	 * (FULL_OBJECT·체크섬 없음) Backend HeadObject partNumber 로 정함 → Backend HeadObject 헤더를 옮기고 체크섬
+	 * 알고리즘·타입을 지정해 CreateMultipartUpload → 파트마다 Backend 범위 GetObject → 파트 체크섬을 붙여 UploadPart
+	 * → 버전 ID 헤더로 Complete.
+	 * Backend GetObjectAttributes 가 실패하면 실패로 적고, 업로드 쪽을 계속 보려고 일반 GetObjectAttributes·HeadObject 로
+	 * 구성을 읽는다. 지금 복제기(PartSize 로 다시 잘라 올림)와 달리 원본과 같은 구성이어야 통과한다
+	 * (replication-usage MP01 과 같은 기준).
+	 * 2026-12-04 11.151: 8개 조합 모두 통과. Backend GetObjectAttributes 가 모든 유형에 파트 목록을 줘서
+	 * Backend HeadObject partNumber(testBackendHeadObjectPartNumber FAIL)는 쓰지 않았다. GW 쪽은 이 방식의 복제를 이미 받는다.
+	 */
+	public void testBackendMultipartUploadLayoutReplication() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 63);
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+
+		var failures = new ArrayList<String>();
+		for (var layout : layoutCases()) {
+			var sourceKey = "source/" + layout.label();
+			var targetKey = "target/" + layout.label();
+			var source = uploadLayoutSource(client, bucketName, sourceKey, layout);
+			var versionId = source[0];
+
+			try {
+				backendLayoutMultipartUpload(client, backendClient, bucketName, sourceKey, bucketName, targetKey,
+						versionId, failures);
+			} catch (AwsServiceException e) {
+				failures.add(String.format("%s Backend 멀티파트 복제 실패 %d %s", targetKey, e.statusCode(),
+						e.awsErrorDetails().errorCode()));
+				continue;
+			}
+
+			// 일반 클라이언트로 원본·복제본 비교
+			var expected = objectAttributes(client, bucketName, sourceKey, versionId, LAYOUT_MAX_PARTS);
+			var got = objectAttributes(client, bucketName, targetKey, versionId, LAYOUT_MAX_PARTS);
+			if (!expected.equals(got))
+				failures.add(String.format("%s GetObjectAttributes: 원본 %s, 복제본 %s", targetKey, expected, got));
+			var expectedHeads = partHeads(client, bucketName, sourceKey, versionId);
+			var gotHeads = partHeads(client, bucketName, targetKey, versionId);
+			if (!expectedHeads.equals(gotHeads))
+				failures.add(String.format("%s HeadObject partNumber: 원본 %s, 복제본 %s", targetKey, expectedHeads,
+						gotHeads));
+			var expectedChecksum = checksumText(client.headObject(h -> h.bucket(bucketName).key(sourceKey)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)));
+			var gotChecksum = checksumText(client.headObject(h -> h.bucket(bucketName).key(targetKey)
+					.versionId(versionId).checksumMode(ChecksumMode.ENABLED)));
+			if (!expectedChecksum.equals(gotChecksum))
+				failures.add(String.format("%s HeadObject 체크섬: 원본 %s, 복제본 %s", targetKey, expectedChecksum,
+						gotChecksum));
+			var body = getBody(client.getObject(g -> g.bucket(bucketName).key(targetKey).versionId(versionId)));
+			if (!source[1].equals(body))
+				failures.add(String.format("%s 내용: 기대 %d바이트 MD5 %s, 실제 %d바이트 MD5 %s", targetKey,
+						source[1].length(), Utils.getMD5(source[1]), body.length(), Utils.getMD5(body)));
+		}
+
+		assertEquals(List.of(), failures, "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름");
+	}
+
+	/**
+	 * 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
+	 * Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.
+	 */
+	void backendLayoutMultipartUpload(S3Client client, S3Client backendClient, String sourceBucketName,
+			String sourceKey, String targetBucketName, String targetKey, String versionId, List<String> failures) {
+		Map<String, Object> attributes;
+		var layoutClient = backendClient; // 파트 구성을 읽는 클라이언트
+		try {
+			attributes = objectAttributes(backendClient, sourceBucketName, sourceKey, versionId, 1000);
+		} catch (AwsServiceException e) {
+			failures.add(String.format("%s Backend GetObjectAttributes 실패 %d %s (일반 요청으로 구성을 읽어 계속)", sourceKey,
+					e.statusCode(), e.awsErrorDetails().errorCode()));
+			layoutClient = client;
+			attributes = objectAttributes(client, sourceBucketName, sourceKey, versionId, 1000);
+		}
+		// 체크섬 알고리즘·타입: "CRC32=값" 의 알고리즘과 ChecksumType
+		var checksumValue = (String) attributes.get("Checksum");
+		var algorithm = checksumValue == null || checksumValue.isEmpty() ? null
+				: ChecksumAlgorithm.fromValue(checksumValue.substring(0, checksumValue.indexOf('=')));
+		var type = attributes.get("ChecksumType") == null ? null
+				: ChecksumType.fromValue((String) attributes.get("ChecksumType"));
+
+		// 파트 경계: ObjectParts 가 있으면 그 크기·체크섬, 없으면 HeadObject partNumber 크기
+		var sizes = new ArrayList<Long>();
+		var partChecksums = new ArrayList<String>();
+		@SuppressWarnings("unchecked")
+		var parts = (List<String>) attributes.get("Parts");
+		if (!parts.isEmpty()) {
+			for (var part : parts) {
+				var fields = part.split(":", 3);
+				sizes.add(Long.parseLong(fields[1]));
+				partChecksums.add(fields[2].isEmpty() ? null : fields[2].substring(fields[2].indexOf('=') + 1));
+			}
+		} else {
+			for (var partHead : partHeads(layoutClient, sourceBucketName, sourceKey, versionId)) {
+				sizes.add(Long.parseLong(partHead.split(":")[1]));
+				partChecksums.add(null);
+			}
+		}
+
+		// 원본 HeadObject 헤더(메타데이터·체크섬 헤더 포함)를 옮기고 체크섬 알고리즘·타입을 지정해 시작
+		var head = backendClient.headObject(h -> h.bucket(sourceBucketName).key(sourceKey).versionId(versionId));
+		var initRequestConfig = AwsRequestOverrideConfiguration.builder();
+		backendCopyHeaders(head.sdkHttpResponse().headers(), initRequestConfig);
+		var uploadId = backendClient.createMultipartUpload(c -> {
+			c.bucket(targetBucketName).key(targetKey).metadata(head.metadata())
+					.overrideConfiguration(initRequestConfig.build());
+			if (algorithm != null)
+				c.checksumAlgorithm(algorithm).checksumType(type);
+		}).uploadId();
+
+		var completedParts = new ArrayList<CompletedPart>();
+		long offset = 0;
+		for (var index = 0; index < sizes.size(); index++) {
+			var partNumber = index + 1;
+			var range = "bytes=" + offset + "-" + (offset + sizes.get(index) - 1);
+			offset += sizes.get(index);
+			var part = getBody(backendClient.getObject(g -> g.bucket(sourceBucketName).key(sourceKey)
+					.versionId(versionId).range(range)));
+			// 파트 체크섬: ObjectParts 값, 없으면(FULL_OBJECT) 파트 내용으로 계산
+			var partChecksum = algorithm == null ? null
+					: partChecksums.get(index) != null ? partChecksums.get(index)
+							: CheckSum.calculateChecksum(algorithm, part);
+			var partResponse = backendClient.uploadPart(u -> {
+				u.bucket(targetBucketName).key(targetKey).uploadId(uploadId).partNumber(partNumber);
+				if (partChecksum != null)
+					CheckSum.setChecksum(u, algorithm, partChecksum);
+			}, RequestBody.fromString(part));
+			var completed = CompletedPart.builder().partNumber(partNumber).eTag(partResponse.eTag());
+			if (partChecksum != null)
+				CheckSum.setChecksum(completed, algorithm, partChecksum);
+			completedParts.add(completed.build());
+		}
+		backendClient.completeMultipartUpload(c -> {
+			c.bucket(targetBucketName).key(targetKey).uploadId(uploadId)
+					.multipartUpload(p -> p.parts(completedParts))
+					.overrideConfiguration(o -> o
+							.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
+							.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId));
+			if (type != null)
+				c.checksumType(type);
+		});
 	}
 
 	// endregion
