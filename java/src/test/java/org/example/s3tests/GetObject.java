@@ -571,4 +571,84 @@ class GetObject {
 		test.testGetObjectPartNumberConditional();
 		testV2.testGetObjectPartNumberConditional();
 	}
+
+	/**
+	 * 단일 PUT 오브젝트를 체크섬 모드로 GET 하면 저장한 체크섬과 FULL_OBJECT 타입이 오고, 모드가 없으면 체크섬 헤더가 없는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumMode() {
+		testV2.testGetObjectChecksumMode();
+	}
+
+	/**
+	 * Range GET 에는 체크섬 모드를 켜도 오브젝트 체크섬이 오지 않는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumModeRange() {
+		testV2.testGetObjectChecksumModeRange();
+	}
+
+	/**
+	 * COMPOSITE 멀티파트는 GET 에 체크섬-파트수, partNumber GET 에 파트 체크섬이 오고, FULL_OBJECT 는 partNumber GET 에 체크섬이 없는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumModeMultipart() {
+		testV2.testGetObjectChecksumModeMultipart();
+	}
+
+	/**
+	 * Range 와 If-Match/If-None-Match/If-Modified-Since/If-Unmodified-Since 를 함께 주면 통과는 206, 실패는 412·304인지 확인
+	 */
+	@Test
+	@Tag("Range")
+	void testGetObjectRangeConditional() {
+		test.testGetObjectRangeConditional();
+		testV2.testGetObjectRangeConditional();
+	}
+
+	/**
+	 * 미래 날짜의 If-Modified-Since 와 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 는 무시하고 200인지 확인
+	 */
+	@Test
+	@Tag("IfModifiedSince")
+	void testGetObjectIfModifiedSinceIgnored() {
+		test.testGetObjectIfModifiedSinceIgnored();
+		testV2.testGetObjectIfModifiedSinceIgnored();
+	}
+
+	/**
+	 * GET 응답에 보존 모드·보존 기한·법적 보존 상태 헤더가 오고, 잠금이 없으면 헤더가 없는지 확인
+	 */
+	@Test
+	@Tag("Lock")
+	void testGetObjectObjectLockHeaders() {
+		test.testGetObjectObjectLockHeaders();
+		testV2.testGetObjectObjectLockHeaders();
+	}
+
+	/**
+	 * 최신 버전이 삭제 마커면 GET·HEAD 404, 마커 버전 지정은 405 이고 둘 다 x-amz-delete-marker 와 마커 버전 ID 가 붙는지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testGetObjectDeleteMarkerHeaders() {
+		test.testGetObjectDeleteMarkerHeaders();
+		testV2.testGetObjectDeleteMarkerHeaders();
+	}
+
+	/**
+	 * 올릴 때 지정한 Content-Type·Disposition·Cache-Control·Language·Expires·website-redirect 가 GET·HEAD 에 오고, response-* 가 저장된 값을 덮어쓰는지 확인
+	 */
+	@Test
+	@Tag("Header")
+	void testGetObjectStoredHeaders() {
+		test.testGetObjectStoredHeaders();
+		testV2.testGetObjectStoredHeaders();
+	}
 }

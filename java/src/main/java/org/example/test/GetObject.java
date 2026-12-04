@@ -16,9 +16,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.Locale;
+import java.util.TreeMap;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
@@ -31,9 +34,20 @@ import com.amazonaws.AmazonServiceException;
 import com.amazonaws.services.s3.Headers;
 import com.amazonaws.services.s3.model.BucketVersioningConfiguration;
 import com.amazonaws.services.s3.model.CompleteMultipartUploadRequest;
+import com.amazonaws.services.s3.model.CreateBucketRequest;
+import com.amazonaws.services.s3.model.DeleteVersionRequest;
 import com.amazonaws.services.s3.model.GetObjectRequest;
+import com.amazonaws.services.s3.model.ObjectLockLegalHold;
+import com.amazonaws.services.s3.model.ObjectLockLegalHoldStatus;
+import com.amazonaws.services.s3.model.ObjectLockMode;
+import com.amazonaws.services.s3.model.ObjectLockRetention;
+import com.amazonaws.services.s3.model.ObjectLockRetentionMode;
+import com.amazonaws.services.s3.model.ObjectMetadata;
+import com.amazonaws.services.s3.model.PutObjectRequest;
 import com.amazonaws.services.s3.model.ResponseHeaderOverrides;
 import com.amazonaws.services.s3.model.SetBucketVersioningConfigurationRequest;
+import com.amazonaws.services.s3.model.SetObjectLegalHoldRequest;
+import com.amazonaws.services.s3.model.SetObjectRetentionRequest;
 import java.util.List;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.model.GetObjectMetadataRequest;
@@ -732,5 +746,180 @@ public class GetObject extends TestBase {
 		assertEquals(part2, getBody(client.getObject(
 				new GetObjectRequest(bucketName, key).withPartNumber(2).withNonmatchingETagConstraint(partETag))
 				.getObjectContent()));
+	}
+
+	@Test
+	@Tag("Range")
+	public void testGetObjectRangeConditional() {
+		var key = "testGetObjectRangeConditional";
+		var client = getClient();
+		var bucketName = putDigits(client, 58, key);
+		var head = client.getObjectMetadata(bucketName, key);
+		var eTag = head.getETag();
+		var lastModified = head.getLastModified();
+		var before = Date.from(lastModified.toInstant().minus(1, ChronoUnit.DAYS));
+
+		// 조건을 통과하면 Range 대로 206 이다
+		var matched = List.of(
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withMatchingETagConstraint(eTag),
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withNonmatchingETagConstraint("\"wrong\""),
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withModifiedSinceConstraint(before),
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withUnmodifiedSinceConstraint(lastModified));
+		for (var request : matched) {
+			var response = client.getObject(request);
+			assertEquals(List.of(0L, 4L), List.of(response.getObjectMetadata().getContentRange()));
+			assertEquals("01234", getBody(response.getObjectContent()));
+		}
+
+		// 조건에 걸리면 Range 와 상관없이 412·304 다 (SDK V1 은 예외 대신 null 을 돌려준다)
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withMatchingETagConstraint("\"wrong\"")));
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withUnmodifiedSinceConstraint(before)));
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withNonmatchingETagConstraint(eTag)));
+		assertNull(client.getObject(
+				new GetObjectRequest(bucketName, key).withRange(0, 4).withModifiedSinceConstraint(lastModified)));
+	}
+
+	@Test
+	@Tag("IfModifiedSince")
+	public void testGetObjectIfModifiedSinceIgnored() {
+		var key = "testGetObjectIfModifiedSinceIgnored";
+		var client = getClient();
+		var bucketName = putDigits(client, 59, key);
+		var future = Date.from(Instant.now().plus(1, ChronoUnit.DAYS));
+
+		// 미래 날짜의 If-Modified-Since 는 무시하고 200 으로 준다
+		var response = client.getObject(new GetObjectRequest(bucketName, key).withModifiedSinceConstraint(future));
+		assertEquals(DIGITS, getBody(response.getObjectContent()));
+
+		// 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 도 무시한다
+		for (var header : List.of("If-Modified-Since", "If-Unmodified-Since")) {
+			var request = new GetObjectRequest(bucketName, key);
+			request.putCustomRequestHeader(header, "invalid-date");
+			assertEquals(DIGITS, getBody(client.getObject(request).getObjectContent()), header);
+		}
+	}
+
+	@Test
+	@Tag("Lock")
+	public void testGetObjectObjectLockHeaders() {
+		var key = "testGetObjectObjectLockHeaders";
+		var client = getClient();
+		var bucketName = getNewBucketName(60);
+		client.createBucket(new CreateBucketRequest(bucketName).withObjectLockEnabledForBucket(true));
+		var versionId = client.putObject(bucketName, key, DIGITS).getVersionId();
+
+		// 잠금을 걸지 않은 오브젝트는 잠금 헤더가 없다
+		var plain = client.getObject(bucketName, key);
+		assertNull(plain.getObjectMetadata().getObjectLockMode());
+		assertNull(plain.getObjectMetadata().getObjectLockRetainUntilDate());
+		assertNull(plain.getObjectMetadata().getObjectLockLegalHoldStatus());
+		assertEquals(DIGITS, getBody(plain.getObjectContent()));
+
+		var retainUntil = Date.from(Instant.parse("2030-02-01T00:00:00Z"));
+		try {
+			client.setObjectRetention(new SetObjectRetentionRequest().withBucketName(bucketName).withKey(key)
+					.withRetention(new ObjectLockRetention().withMode(ObjectLockRetentionMode.GOVERNANCE)
+							.withRetainUntilDate(retainUntil)));
+			client.setObjectLegalHold(new SetObjectLegalHoldRequest().withBucketName(bucketName).withKey(key)
+					.withLegalHold(new ObjectLockLegalHold().withStatus(ObjectLockLegalHoldStatus.ON)));
+
+			// GET 응답에 보존 모드·보존 기한·법적 보존 상태가 온다
+			var response = client.getObject(bucketName, key);
+			assertEquals(ObjectLockMode.GOVERNANCE.toString(), response.getObjectMetadata().getObjectLockMode());
+			assertEquals(retainUntil, response.getObjectMetadata().getObjectLockRetainUntilDate());
+			assertEquals(ObjectLockLegalHoldStatus.ON.toString(),
+					response.getObjectMetadata().getObjectLockLegalHoldStatus());
+			assertEquals(DIGITS, getBody(response.getObjectContent()));
+		} finally {
+			client.setObjectLegalHold(new SetObjectLegalHoldRequest().withBucketName(bucketName).withKey(key)
+					.withLegalHold(new ObjectLockLegalHold().withStatus(ObjectLockLegalHoldStatus.OFF)));
+			client.deleteVersion(
+					new DeleteVersionRequest(bucketName, key, versionId).withBypassGovernanceRetention(true));
+		}
+	}
+
+	/** 삭제 마커 응답에 x-amz-delete-marker: true 와 마커의 버전 ID 가 붙었는지 확인한다. */
+	private static void assertDeleteMarkerHeaders(AmazonServiceException e, String markerId) {
+		var headers = new TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
+		headers.putAll(e.getHttpHeaders());
+		assertEquals("true", headers.get("x-amz-delete-marker"));
+		assertEquals(markerId, headers.get("x-amz-version-id"));
+	}
+
+	@Test
+	@Tag("Versioning")
+	public void testGetObjectDeleteMarkerHeaders() {
+		var key = "testGetObjectDeleteMarkerHeaders";
+		var client = getClient();
+		var bucketName = createBucket(client, 61);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningConfiguration.ENABLED);
+		var versionId = client.putObject(bucketName, key, DIGITS).getVersionId();
+		client.deleteObject(bucketName, key);
+		var markerId = client.listVersions(bucketName, "").getVersionSummaries().stream()
+				.filter(v -> v.isDeleteMarker()).findFirst().orElseThrow().getVersionId();
+
+		// 최신 버전이 삭제 마커면 404 에 x-amz-delete-marker: true 와 마커의 버전 ID 가 붙는다
+		assertDeleteMarkerHeaders(assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY,
+				() -> client.getObject(bucketName, key)), markerId);
+		assertDeleteMarkerHeaders(assertS3Error(HttpStatus.SC_NOT_FOUND, null,
+				() -> client.getObjectMetadata(bucketName, key)), markerId);
+
+		// 삭제 마커의 버전 ID 를 지정하면 405 에 같은 헤더가 붙는다
+		assertDeleteMarkerHeaders(assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, MainData.METHOD_NOT_ALLOWED,
+				() -> client.getObject(new GetObjectRequest(bucketName, key, markerId))), markerId);
+		assertDeleteMarkerHeaders(assertS3Error(HttpStatus.SC_METHOD_NOT_ALLOWED, null,
+				() -> client.getObjectMetadata(new GetObjectMetadataRequest(bucketName, key, markerId))), markerId);
+
+		// 이전 버전은 버전 ID 로 그대로 받는다
+		var response = client.getObject(new GetObjectRequest(bucketName, key, versionId));
+		assertEquals(versionId, response.getObjectMetadata().getVersionId());
+		assertEquals(DIGITS, getBody(response.getObjectContent()));
+	}
+
+	@Test
+	@Tag("Header")
+	public void testGetObjectStoredHeaders() {
+		var key = "testGetObjectStoredHeaders";
+		var client = getClient();
+		var bucketName = createBucket(client, 62);
+		var expires = Date.from(Instant.parse("2037-01-01T00:00:00Z"));
+		var metadata = new ObjectMetadata();
+		metadata.setContentType("text/plain");
+		metadata.setContentDisposition("attachment; filename=\"digits.txt\"");
+		metadata.setCacheControl("no-cache");
+		metadata.setContentLanguage("ko");
+		metadata.setHttpExpiresDate(expires);
+		metadata.setContentLength(DIGITS.length());
+		client.putObject(new PutObjectRequest(bucketName, key, createBody(DIGITS), metadata)
+				.withRedirectLocation("/redirect"));
+
+		// 올릴 때 지정한 헤더가 GET·HEAD 에 그대로 온다
+		var getResponse = client.getObject(bucketName, key);
+		for (var response : List.of(getResponse.getObjectMetadata(), client.getObjectMetadata(bucketName, key))) {
+			assertEquals("text/plain", response.getContentType());
+			assertEquals("attachment; filename=\"digits.txt\"", response.getContentDisposition());
+			assertEquals("no-cache", response.getCacheControl());
+			assertEquals("ko", response.getContentLanguage());
+			assertEquals(expires, response.getHttpExpiresDate());
+			assertEquals("/redirect", response.getRawMetadataValue(Headers.REDIRECT_LOCATION));
+		}
+		assertEquals(DIGITS, getBody(getResponse.getObjectContent()));
+
+		// response-* 는 저장된 값을 덮어쓰고, 나머지 저장된 헤더는 그대로 온다
+		var overridden = client.getObject(new GetObjectRequest(bucketName, key)
+				.withResponseHeaders(new ResponseHeaderOverrides().withContentType("application/json")
+						.withContentDisposition("inline").withCacheControl("max-age=60").withContentLanguage("en")
+						.withExpires("Fri, 01 Jan 2038 00:00:00 GMT")));
+		var metadata2 = overridden.getObjectMetadata();
+		assertEquals("application/json", metadata2.getContentType());
+		assertEquals("inline", metadata2.getContentDisposition());
+		assertEquals("max-age=60", metadata2.getCacheControl());
+		assertEquals("en", metadata2.getContentLanguage());
+		assertEquals(Date.from(Instant.parse("2038-01-01T00:00:00Z")), metadata2.getHttpExpiresDate());
+		assertEquals("/redirect", metadata2.getRawMetadataValue(Headers.REDIRECT_LOCATION));
+		assertEquals(DIGITS, getBody(overridden.getObjectContent()));
 	}
 }

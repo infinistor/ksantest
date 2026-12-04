@@ -1176,7 +1176,8 @@ namespace s3tests.Test
 			DateTime? ifUnmodifiedSinceDateTime = null, string responseContentType = null,
 			string responseContentLanguage = null, string responseExpires = null,
 			string responseCacheControl = null, string responseContentDisposition = null,
-			string responseContentEncoding = null, int? partNumber = null, string expectedBucketOwner = null)
+			string responseContentEncoding = null, int? partNumber = null, string expectedBucketOwner = null,
+			ChecksumMode checksumMode = null, List<KeyValuePair<string, string>> headerList = null)
 		{
 			var request = new GetObjectRequest()
 			{
@@ -1211,6 +1212,9 @@ namespace s3tests.Test
 			if (responseCacheControl != null) request.ResponseHeaderOverrides.CacheControl = responseCacheControl;
 			if (responseContentDisposition != null) request.ResponseHeaderOverrides.ContentDisposition = responseContentDisposition;
 			if (responseContentEncoding != null) request.ResponseHeaderOverrides.ContentEncoding = responseContentEncoding;
+
+			if (checksumMode != null) request.ChecksumMode = checksumMode;
+			ApplyRequestHeaders(request, null, headerList);
 
 			return GetObject(request);
 		}
