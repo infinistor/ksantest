@@ -2061,7 +2061,8 @@ namespace s3tests.Test
 
 		#region ETC Function
 		public string GeneratePresignedURL(string bucketName, string key, DateTime expires, HttpVerb verb,
-			ServerSideEncryptionMethod sseS3Method = null, string contentType = null, S3CannedACL acl = null)
+			ServerSideEncryptionMethod sseS3Method = null, string contentType = null, S3CannedACL acl = null,
+			string versionId = null, ResponseHeaderOverrides responseHeaders = null)
 		{
 			var request = new GetPreSignedUrlRequest()
 			{
@@ -2075,6 +2076,8 @@ namespace s3tests.Test
 			if (sseS3Method != null) request.ServerSideEncryptionMethod = sseS3Method;
 			if (contentType != null) request.ContentType = contentType;
 			if (acl != null) request.Headers["x-amz-acl"] = acl.Value;
+			if (versionId != null) request.VersionId = versionId;
+			if (responseHeaders != null) request.ResponseHeaderOverrides = responseHeaders;
 
 			return Client.GetPreSignedURL(request);
 		}

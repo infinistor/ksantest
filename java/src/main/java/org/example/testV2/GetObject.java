@@ -11,11 +11,13 @@
 package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Instant;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -24,6 +26,7 @@ import java.time.temporal.ChronoUnit;
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
 import org.example.Utility.CheckSum;
+import org.example.Utility.SimpleHttp;
 import org.example.Utility.Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -39,6 +42,7 @@ import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.ObjectLockRetentionMode;
 import java.util.ArrayList;
+import java.util.Map;
 import java.util.List;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -1359,5 +1363,237 @@ public class GetObject extends TestBase {
 		assertEquals("Fri, 01 Jan 2038 00:00:00 GMT", overridden.response().expiresString());
 		assertEquals("/redirect", overridden.response().websiteRedirectLocation());
 		assertEquals(DIGITS, getBody(overridden));
+	}
+
+	@Test
+	@Tag("Presigned")
+	public void testGetObjectPresignedResponseHeaders() {
+		var key = "testGetObjectPresignedResponseHeaders";
+		var client = getClient();
+		var bucketName = createBucket(client, 63);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var oldVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("old"))
+				.versionId();
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(DIGITS));
+		var presigner = getS3Presigner();
+
+		// 서명한 URL 에는 response-* 를 쓸 수 있다(익명 요청은 400)
+		var url = presigner.presignGetObject(s -> s.signatureDuration(Duration.ofMinutes(10))
+				.getObjectRequest(g -> g.bucket(bucketName).key(key).responseContentType("text/html")
+						.responseContentDisposition("inline")))
+				.url().toString();
+		var result = SimpleHttp.get(url);
+		assertEquals(HttpStatus.SC_OK, result.status(), result.body());
+		assertEquals("text/html", result.header("Content-Type"));
+		assertEquals("inline", result.header("Content-Disposition"));
+		assertEquals(DIGITS, result.body());
+
+		// versionId 를 넣어 서명하면 그 버전을 받는다
+		var versionUrl = presigner.presignGetObject(s -> s.signatureDuration(Duration.ofMinutes(10))
+				.getObjectRequest(g -> g.bucket(bucketName).key(key).versionId(oldVersionId)
+						.responseContentType("text/html")))
+				.url().toString();
+		result = SimpleHttp.get(versionUrl);
+		assertEquals(HttpStatus.SC_OK, result.status(), result.body());
+		assertEquals(oldVersionId, result.header("x-amz-version-id"));
+		assertEquals("text/html", result.header("Content-Type"));
+		assertEquals("old", result.body());
+	}
+
+	@Test
+	@Tag("Presigned")
+	public void testGetObjectPresignedInvalid() {
+		var key = "testGetObjectPresignedInvalid";
+		var client = getClient();
+		var bucketName = putDigits(client, 64, key);
+		client.putObject(p -> p.bucket(bucketName).key("other"), RequestBody.fromString(DIGITS));
+		var presigner = getS3Presigner();
+		var url = presigner.presignGetObject(s -> s.signatureDuration(Duration.ofMinutes(10))
+				.getObjectRequest(g -> g.bucket(bucketName).key(key))).url().toString();
+		assertEquals(DIGITS, SimpleHttp.get(url).body());
+
+		// 서명을 바꾸면 403 SignatureDoesNotMatch
+		var signature = url.substring(url.indexOf("X-Amz-Signature=") + "X-Amz-Signature=".length());
+		var tampered = signature.substring(0, signature.length() - 1) + (signature.endsWith("0") ? "1" : "0");
+		var result = SimpleHttp.get(url.replace(signature, tampered));
+		assertEquals(HttpStatus.SC_FORBIDDEN, result.status(), result.body());
+		assertEquals(MainData.SIGNATURE_DOES_NOT_MATCH, result.errorCode());
+
+		// 같은 서명으로 다른 키를 받으면 403 SignatureDoesNotMatch
+		result = SimpleHttp.get(url.replace("/" + key + "?", "/other?"));
+		assertEquals(HttpStatus.SC_FORBIDDEN, result.status(), result.body());
+		assertEquals(MainData.SIGNATURE_DOES_NOT_MATCH, result.errorCode());
+
+		// 만료된 URL 은 403 AccessDenied
+		var expired = presigner.presignGetObject(s -> s.signatureDuration(Duration.ofSeconds(1))
+				.getObjectRequest(g -> g.bucket(bucketName).key(key))).url().toString();
+		delay(3000);
+		result = SimpleHttp.get(expired);
+		assertEquals(HttpStatus.SC_FORBIDDEN, result.status(), result.body());
+		assertEquals(MainData.ACCESS_DENIED, result.errorCode());
+	}
+
+	@Test
+	@Tag("Versioning")
+	public void testGetObjectConditionalVersionId() {
+		var key = "testGetObjectConditionalVersionId";
+		var client = getClient();
+		var bucketName = createBucket(client, 65);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var old = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("old"));
+		var latestETag = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(DIGITS)).eTag();
+
+		// versionId 를 주면 그 버전의 ETag 와 비교한다
+		assertEquals("old", getBody(client.getObject(
+				g -> g.bucket(bucketName).key(key).versionId(old.versionId()).ifMatch(old.eTag()))));
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED, () -> client.getObject(
+				g -> g.bucket(bucketName).key(key).versionId(old.versionId()).ifMatch(latestETag)));
+		assertS3Error(HttpStatus.SC_NOT_MODIFIED, null, () -> client.getObject(
+				g -> g.bucket(bucketName).key(key).versionId(old.versionId()).ifNoneMatch(old.eTag())));
+		assertEquals("old", getBody(client.getObject(
+				g -> g.bucket(bucketName).key(key).versionId(old.versionId()).ifNoneMatch(latestETag))));
+
+		// versionId 가 없으면 최신 버전의 ETag 와 비교한다
+		assertS3Error(HttpStatus.SC_PRECONDITION_FAILED, MainData.PRECONDITION_FAILED,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key).ifMatch(old.eTag())));
+		assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key).ifMatch(latestETag))));
+	}
+
+	@Test
+	@Tag("Multipart")
+	public void testGetObjectMultipartInProgress() {
+		var key = "testGetObjectMultipartInProgress";
+		var client = getClient();
+		var bucketName = putDigits(client, 66, key);
+		var eTag = client.headObject(h -> h.bucket(bucketName).key(key)).eTag();
+		var part = Utils.randomTextToLong(5 * MainData.MB);
+
+		// 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 그대로 받는다
+		var uploadId = client.createMultipartUpload(c -> c.bucket(bucketName).key(key)).uploadId();
+		client.uploadPart(u -> u.bucket(bucketName).key(key).uploadId(uploadId).partNumber(1),
+				RequestBody.fromString(part));
+		var response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals(eTag, response.response().eTag());
+		assertEquals(DIGITS, getBody(response));
+
+		// 업로드만 있고 오브젝트가 없는 키는 404 다
+		var pending = "pending";
+		var pendingId = client.createMultipartUpload(c -> c.bucket(bucketName).key(pending)).uploadId();
+		var pendingPart = client.uploadPart(u -> u.bucket(bucketName).key(pending).uploadId(pendingId).partNumber(1),
+				RequestBody.fromString(part));
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY,
+				() -> client.getObject(g -> g.bucket(bucketName).key(pending)));
+		assertS3Error(HttpStatus.SC_NOT_FOUND, null, () -> client.headObject(h -> h.bucket(bucketName).key(pending)));
+
+		// 중단하면 기존 오브젝트가 그대로이고, 완료하면 그때부터 새 내용을 받는다
+		client.abortMultipartUpload(a -> a.bucket(bucketName).key(key).uploadId(uploadId));
+		assertEquals(DIGITS, getBody(client.getObject(g -> g.bucket(bucketName).key(key))));
+		client.completeMultipartUpload(c -> c.bucket(bucketName).key(pending).uploadId(pendingId)
+				.multipartUpload(m -> m.parts(CompletedPart.builder().partNumber(1).eTag(pendingPart.eTag()).build())));
+		assertEquals(part, getBody(client.getObject(g -> g.bucket(bucketName).key(pending))));
+	}
+
+	@Test
+	@Tag("Header")
+	public void testGetObjectStoredContentEncoding() {
+		var key = "testGetObjectStoredContentEncoding";
+		var client = getClient();
+		var bucketName = createBucket(client, 67);
+		var body = Utils.gzip(DIGITS);
+		client.putObject(p -> p.bucket(bucketName).key(key).contentEncoding("gzip").contentType("text/plain"),
+				RequestBody.fromBytes(body));
+
+		// 저장한 Content-Encoding 이 GET·HEAD 에 그대로 오고, 본문은 압축된 바이트 그대로다
+		var response = client.getObjectAsBytes(g -> g.bucket(bucketName).key(key));
+		assertEquals("gzip", response.response().contentEncoding());
+		assertEquals(body.length, response.response().contentLength());
+		assertArrayEquals(body, response.asByteArray());
+		assertEquals("gzip", client.headObject(h -> h.bucket(bucketName).key(key)).contentEncoding());
+
+		// response-content-encoding 은 헤더만 덮어쓰고 본문은 바꾸지 않는다
+		var overridden = client.getObjectAsBytes(
+				g -> g.bucket(bucketName).key(key).responseContentEncoding("identity"));
+		assertEquals("identity", overridden.response().contentEncoding());
+		assertArrayEquals(body, overridden.asByteArray());
+	}
+
+	@Test
+	@Tag("metadata")
+	public void testGetObjectUserMetadata() {
+		var key = "testGetObjectUserMetadata";
+		var client = getClient();
+		var bucketName = createBucket(client, 68);
+		client.putObject(p -> p.bucket(bucketName).key(key).metadata(Map.of("meta1", "my", "Mixed-Case", "Value Two")),
+				RequestBody.fromString(DIGITS));
+		client.putObject(p -> p.bucket(bucketName).key("plain"), RequestBody.fromString(DIGITS));
+
+		// 사용자 메타데이터가 GET·HEAD 에 오고, 키는 소문자로 바뀐다
+		var expected = Map.of("meta1", "my", "mixed-case", "Value Two");
+		var response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals(expected, response.response().metadata());
+		assertEquals(DIGITS, getBody(response));
+		assertEquals(expected, client.headObject(h -> h.bucket(bucketName).key(key)).metadata());
+
+		// 메타데이터 없이 올린 오브젝트는 비어 있다
+		var plain = client.getObject(g -> g.bucket(bucketName).key("plain"));
+		assertTrue(plain.response().metadata().isEmpty(), plain.response().metadata().toString());
+		getBody(plain);
+	}
+
+	@Test
+	@Tag("Tagging")
+	public void testGetObjectTagCount() {
+		var key = "testGetObjectTagCount";
+		var client = getClient();
+		var bucketName = createBucket(client, 69);
+		client.putObject(p -> p.bucket(bucketName).key(key).tagging("a=1&b=2"), RequestBody.fromString(DIGITS));
+		client.putObject(p -> p.bucket(bucketName).key("plain"), RequestBody.fromString(DIGITS));
+
+		// 태그 수가 GET·HEAD 에 x-amz-tagging-count 로 온다
+		var response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals(2, response.response().tagCount());
+		getBody(response);
+		assertEquals(2, client.headObject(h -> h.bucket(bucketName).key(key)).tagCount());
+
+		// 태그를 바꾸면 수가 따라 바뀌고, 지우면 헤더가 없다
+		client.putObjectTagging(p -> p.bucket(bucketName).key(key).tagging(t -> t.tagSet(
+				software.amazon.awssdk.services.s3.model.Tag.builder().key("a").value("1").build(),
+				software.amazon.awssdk.services.s3.model.Tag.builder().key("b").value("2").build(),
+				software.amazon.awssdk.services.s3.model.Tag.builder().key("c").value("3").build())));
+		response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals(3, response.response().tagCount());
+		getBody(response);
+		client.deleteObjectTagging(d -> d.bucket(bucketName).key(key));
+		response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertNull(response.response().tagCount());
+		getBody(response);
+
+		// 태그 없이 올린 오브젝트도 헤더가 없다
+		var plain = client.getObject(g -> g.bucket(bucketName).key("plain"));
+		assertNull(plain.response().tagCount());
+		getBody(plain);
+	}
+
+	@Test
+	@Tag("Multipart")
+	public void testGetObjectMultipartPartsCount() {
+		var key = "testGetObjectMultipartPartsCount";
+		var client = getClient();
+		var bucketName = createBucket(client, 70);
+		var uploadData = multipartUpload(client, bucketName, key, PART_TOTAL, 5 * MainData.MB);
+		var eTag = Utils.multipartETag(uploadData.parts.stream().map(CompletedPart::eTag).toList());
+
+		// partNumber 없이 받으면 전체가 200 으로 오고, ETag 는 "MD5-3" 이며 파트 수 헤더는 없다
+		var response = client.getObject(g -> g.bucket(bucketName).key(key));
+		assertEquals(HttpStatus.SC_OK, response.response().sdkHttpResponse().statusCode());
+		assertEquals(eTag, response.response().eTag());
+		assertEquals((long) PART_TOTAL, response.response().contentLength());
+		assertNull(response.response().partsCount());
+		assertEquals(uploadData.getBody(), getBody(response));
+
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		assertEquals(eTag, head.eTag());
+		assertEquals((long) PART_TOTAL, head.contentLength());
+		assertNull(head.partsCount());
 	}
 }

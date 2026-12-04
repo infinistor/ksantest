@@ -651,4 +651,84 @@ class GetObject {
 		test.testGetObjectStoredHeaders();
 		testV2.testGetObjectStoredHeaders();
 	}
+
+	/**
+	 * presigned GET URL 에는 response-* 를 쓸 수 있고, versionId 를 넣어 서명하면 그 버전을 받는지 확인
+	 */
+	@Test
+	@Tag("Presigned")
+	void testGetObjectPresignedResponseHeaders() {
+		test.testGetObjectPresignedResponseHeaders();
+		testV2.testGetObjectPresignedResponseHeaders();
+	}
+
+	/**
+	 * presigned GET URL 의 서명을 바꾸거나 다른 키에 쓰면 403 SignatureDoesNotMatch, 만료되면 403 AccessDenied인지 확인
+	 */
+	@Test
+	@Tag("Presigned")
+	void testGetObjectPresignedInvalid() {
+		test.testGetObjectPresignedInvalid();
+		testV2.testGetObjectPresignedInvalid();
+	}
+
+	/**
+	 * versionId 와 If-Match/If-None-Match 를 함께 주면 최신 버전이 아니라 그 버전의 ETag 와 비교하는지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testGetObjectConditionalVersionId() {
+		test.testGetObjectConditionalVersionId();
+		testV2.testGetObjectConditionalVersionId();
+	}
+
+	/**
+	 * 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 받고, 업로드만 있는 키는 404, 완료한 뒤에야 새 내용을 받는지 확인
+	 */
+	@Test
+	@Tag("Multipart")
+	void testGetObjectMultipartInProgress() {
+		test.testGetObjectMultipartInProgress();
+		testV2.testGetObjectMultipartInProgress();
+	}
+
+	/**
+	 * Content-Encoding: gzip 으로 올린 오브젝트는 GET·HEAD 에 헤더가 그대로 오고 본문도 압축된 그대로이며, response-content-encoding 이 헤더만 덮어쓰는지 확인
+	 */
+	@Test
+	@Tag("Header")
+	void testGetObjectStoredContentEncoding() throws java.io.IOException {
+		test.testGetObjectStoredContentEncoding();
+		testV2.testGetObjectStoredContentEncoding();
+	}
+
+	/**
+	 * 사용자 메타데이터가 GET·HEAD 에 오고 키가 소문자로 바뀌며, 없으면 비어 있는지 확인
+	 */
+	@Test
+	@Tag("metadata")
+	void testGetObjectUserMetadata() {
+		test.testGetObjectUserMetadata();
+		testV2.testGetObjectUserMetadata();
+	}
+
+	/**
+	 * GET·HEAD 에 x-amz-tagging-count 가 오고 태그를 바꾸면 따라 바뀌며, 태그가 없으면 헤더가 없는지 확인
+	 */
+	@Test
+	@Tag("Tagging")
+	void testGetObjectTagCount() {
+		test.testGetObjectTagCount();
+		testV2.testGetObjectTagCount();
+	}
+
+	/**
+	 * 멀티파트 오브젝트를 partNumber 없이 받으면 ETag 가 파트 MD5 로 만든 "MD5-3" 이고 x-amz-mp-parts-count 가 없는지 확인
+	 */
+	@Test
+	@Tag("Multipart")
+	void testGetObjectMultipartPartsCount() {
+		test.testGetObjectMultipartPartsCount();
+		testV2.testGetObjectMultipartPartsCount();
+	}
 }

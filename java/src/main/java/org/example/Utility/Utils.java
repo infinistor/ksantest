@@ -195,4 +195,26 @@ public class Utils {
 		return String.format("arn:aws:s3:::%s", path);
 	}
 
+	/** 문자열을 gzip 으로 압축한 바이트 */
+	public static byte[] gzip(String content) {
+		var buffer = new java.io.ByteArrayOutputStream();
+		try (var gzip = new java.util.zip.GZIPOutputStream(buffer)) {
+			gzip.write(content.getBytes(StandardCharsets.UTF_8));
+		} catch (IOException e) {
+			throw new java.io.UncheckedIOException(e);
+		}
+		return buffer.toByteArray();
+	}
+
+	/** 파트 ETag 들로 멀티파트 오브젝트의 ETag("파트 MD5 를 이은 값의 MD5-파트수", 따옴표 포함)를 만든다. */
+	public static String multipartETag(List<String> partETags) {
+		try {
+			var md5 = MessageDigest.getInstance("MD5");
+			for (var partETag : partETags)
+				md5.update(java.util.HexFormat.of().parseHex(partETag.replace("\"", "")));
+			return "\"" + java.util.HexFormat.of().formatHex(md5.digest()) + "-" + partETags.size() + "\"";
+		} catch (NoSuchAlgorithmException e) {
+			throw new IllegalStateException(e);
+		}
+	}
 }
