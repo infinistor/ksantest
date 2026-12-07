@@ -1,8 +1,10 @@
 package s3tests
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"testing"
@@ -11,6 +13,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // 버킷의 Lifecycle 규칙을 추가 가능한지 확인
@@ -848,5 +852,92 @@ func TestLifecycleExpirationHeader(t *testing.T) {
 	}
 	if head.Expiration != nil {
 		t.Fatalf("HeadObject expiration=%q want none", aws.ToString(head.Expiration))
+	}
+}
+
+// Transition 에 StorageClass 가 없거나 비어 있으면 거부된다
+func TestLifecycleTransitionNoStorageClass(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 50)
+	rule := baseLifecycleRule()
+	rule.Transitions = []types.Transition{{Days: aws.Int32(30)}}
+	_, err := putLifecycleError(s, bucket, []types.LifecycleRule{rule})
+	assertS3Error(t, err, 400, "MalformedXML")
+	// go-v2 SDK 는 빈 StorageClass 를 직렬화하지 않으므로 본문에 빈 요소를 직접 넣는다
+	_, err = s.client.PutBucketLifecycleConfiguration(context.Background(), &s3.PutBucketLifecycleConfigurationInput{Bucket: aws.String(bucket), LifecycleConfiguration: &types.BucketLifecycleConfiguration{Rules: []types.LifecycleRule{rule}}}, emptyStorageClassOption("</Transition>"))
+	assertS3Error(t, err, 400, "MalformedXML")
+}
+
+// NoncurrentVersionTransition 에 StorageClass 가 없거나 비어 있으면 거부된다
+func TestLifecycleNoncurrentTransitionNoStorageClass(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	bucket := s.bucket(t, 51)
+	rule := baseLifecycleRule()
+	rule.NoncurrentVersionTransitions = []types.NoncurrentVersionTransition{{NoncurrentDays: aws.Int32(30)}}
+	_, err := putLifecycleError(s, bucket, []types.LifecycleRule{rule})
+	assertS3Error(t, err, 400, "MalformedXML")
+	// go-v2 SDK 는 빈 StorageClass 를 직렬화하지 않으므로 본문에 빈 요소를 직접 넣는다
+	_, err = s.client.PutBucketLifecycleConfiguration(context.Background(), &s3.PutBucketLifecycleConfigurationInput{Bucket: aws.String(bucket), LifecycleConfiguration: &types.BucketLifecycleConfiguration{Rules: []types.LifecycleRule{rule}}}, emptyStorageClassOption("</NoncurrentVersionTransition>"))
+	assertS3Error(t, err, 400, "MalformedXML")
+}
+
+// 아카이브 클래스가 아닌 오브젝트는 복원할 수 없다
+func TestRestoreObjectNotArchived(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 52), "TestRestoreObjectNotArchived"
+	put(t, s, bucket, key, key, nil)
+
+	_, err := s.client.RestoreObject(ctx, &s3.RestoreObjectInput{
+		Bucket: aws.String(bucket), Key: aws.String(key),
+		RestoreRequest: &types.RestoreRequest{Days: aws.Int32(1), GlacierJobParameters: &types.GlacierJobParameters{Tier: types.TierStandard}},
+	})
+	assertS3Error(t, err, 403, "InvalidObjectState")
+
+	// 스토리지 클래스와 내용은 그대로다
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.StorageClass != "" && head.StorageClass != types.StorageClassStandard {
+		t.Fatalf("storageClass=%q, want empty or STANDARD", head.StorageClass)
+	}
+	if got := read(t, s, bucket, key); got != key {
+		t.Fatalf("body=%q, want %q", got, key)
+	}
+}
+
+// emptyStorageClassOption은 직렬화된 요청 본문의 closing 요소(예: </Transition>) 앞에 빈 <StorageClass></StorageClass> 를 넣는다.
+// go-v2 SDK 는 StorageClass 가 빈 값이면 요소를 아예 빼므로, 빈 값 요청을 보내려면 본문을 고쳐야 한다.
+// 체크섬·서명은 이 단계 뒤에 계산되므로 고친 본문 기준으로 붙는다.
+func emptyStorageClassOption(closing string) func(*s3.Options) {
+	return func(options *s3.Options) {
+		options.APIOptions = append(options.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Serialize.Add(middleware.SerializeMiddlewareFunc("empty-storage-class", func(ctx context.Context, in middleware.SerializeInput, next middleware.SerializeHandler) (middleware.SerializeOutput, middleware.Metadata, error) {
+				request, ok := in.Request.(*smithyhttp.Request)
+				if !ok {
+					return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("unexpected request type %T", in.Request)
+				}
+				body, err := io.ReadAll(request.GetStream())
+				if err != nil {
+					return middleware.SerializeOutput{}, middleware.Metadata{}, err
+				}
+				if !bytes.Contains(body, []byte(closing)) {
+					return middleware.SerializeOutput{}, middleware.Metadata{}, fmt.Errorf("%s not found in request body: %s", closing, body)
+				}
+				body = bytes.ReplaceAll(body, []byte(closing), []byte("<StorageClass></StorageClass>"+closing))
+				if request, err = request.SetStream(bytes.NewReader(body)); err != nil {
+					return middleware.SerializeOutput{}, middleware.Metadata{}, err
+				}
+				in.Request = request
+				return next.HandleSerialize(ctx, in)
+			}), middleware.After)
+		})
 	}
 }

@@ -8,11 +8,14 @@ from datetime import datetime, timezone
 import pytest
 from botocore.exceptions import ClientError
 
+from s3tests.auth import aws4_signer_base as aws4
+from s3tests.auth.aws4_signer_auth_header import AWS4SignerForAuthorizationHeader
 from s3tests.data import backend_headers as bh
+from s3tests.data.http_result import HttpResult
 from s3tests.data import main_data as md
 from s3tests.data.multipart_upload_data import MultipartUploadData, MultipartUploadV2Data
 from s3tests.test_base import DEFAULT_PART_SIZE, S3TestBase
-from s3tests.utils import checksum, utils
+from s3tests.utils import checksum, net_utils, utils
 
 
 # 복제 시 원본 GetObject 응답에서 대상으로 넘어오는 체크섬 알고리즘 목록
@@ -1749,6 +1752,147 @@ class TestBackend(S3TestBase):
             [old_version_id, new_version_id]
         )
 
+    # 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+    STORAGE_MOVE_ARCHIVE_CLASS = "GLACIER"
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_no_storage_class(self):
+        """storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 65)
+        key = "testBackendStorageMoveNoStorageClass"
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+        before = client.head_object(Bucket=bucket_name, Key=key)
+
+        self._assert_storage_move_status(
+            400, self._backend_storage_move(bucket_name, key, None, None), "StorageClass 없음"
+        )
+        self._assert_storage_move_status(
+            400, self._backend_storage_move(bucket_name, key, "", None), "StorageClass 빈 값"
+        )
+
+        self._assert_object_unchanged(client, bucket_name, key, None, before, key)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_unknown_storage_class(self):
+        """storagemove 에 사용자 디스크 풀에 없는 StorageClass 를 주면 400 이고 오브젝트가 그대로인지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 66)
+        key = "testBackendStorageMoveUnknownStorageClass"
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+        before = client.head_object(Bucket=bucket_name, Key=key)
+
+        self._assert_storage_move_status(
+            400, self._backend_storage_move(bucket_name, key, "NOT_EXIST_CLASS", None), "없는 클래스"
+        )
+
+        self._assert_object_unchanged(client, bucket_name, key, None, before, key)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_same_class(self):
+        """이미 STANDARD 인 오브젝트에 StorageClass=STANDARD 로 두 번 보내면 둘 다 200 이고 아무것도 바뀌지 않는지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 67)
+        key = "testBackendStorageMoveSameClass"
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+        before = client.head_object(Bucket=bucket_name, Key=key)
+
+        for i in range(1, 3):
+            self._assert_storage_move_status(
+                200, self._backend_storage_move(bucket_name, key, "STANDARD", None), f"{i}번째"
+            )
+            self._assert_object_unchanged(client, bucket_name, key, None, before, key)
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_archive(self):
+        """StorageClass 로 옮기면 HeadObject 의 StorageClass 가 그 값이 되고, 같은 요청을 다시 보내도 200 이고 그대로인지 확인
+        (GW 수정 전에는 StorageClass 를 보지 않고 STANDARD<->GLACIER 를 뒤집는다)"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 68)
+        key = "testBackendStorageMoveArchive"
+        client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))
+        before = client.head_object(Bucket=bucket_name, Key=key)
+
+        for i in range(1, 3):
+            self._assert_storage_move_status(
+                200, self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, None), f"{i}번째"
+            )
+            head = client.head_object(Bucket=bucket_name, Key=key)
+            assert head.get("StorageClass") == self.STORAGE_MOVE_ARCHIVE_CLASS, f"{i}번째"
+            assert head["ETag"] == before["ETag"], f"{i}번째"
+            assert head["ContentLength"] == before["ContentLength"], f"{i}번째"
+
+        # STANDARD 로 되돌리면 내용도 그대로 읽힌다
+        self._assert_storage_move_status(
+            200, self._backend_storage_move(bucket_name, key, "STANDARD", None), "STANDARD 로 복귀"
+        )
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        assert head.get("StorageClass") in (None, "STANDARD"), head.get("StorageClass")
+        assert head["ETag"] == before["ETag"]
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == key
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_noncurrent_version(self):
+        """버전 관리 버킷에서 비현재 버전을 옮겨도 현재 버전이 그대로인지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 69)
+        key = "testBackendStorageMoveNoncurrentVersion"
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        old_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"old")["VersionId"]
+        current_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"current")["VersionId"]
+        current = client.head_object(Bucket=bucket_name, Key=key)
+
+        self._assert_storage_move_status(
+            200,
+            self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, old_version_id),
+            "비현재 버전 이동",
+        )
+
+        # 옮긴 비현재 버전만 클래스가 바뀐다
+        moved = client.head_object(Bucket=bucket_name, Key=key, VersionId=old_version_id)
+        assert moved.get("StorageClass") == self.STORAGE_MOVE_ARCHIVE_CLASS
+        assert moved["VersionId"] == old_version_id
+
+        # 현재 버전은 그대로다
+        self._assert_object_unchanged(client, bucket_name, key, None, current, "current")
+        assert client.head_object(Bucket=bucket_name, Key=key)["VersionId"] == current_version_id
+        versions = client.list_object_versions(Bucket=bucket_name).get("Versions", [])
+        assert len(versions) == 2
+        for version in versions:
+            assert version["IsLatest"] == (version["VersionId"] == current_version_id), version["VersionId"]
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_delete_marker(self):
+        """버전 관리 버킷에서 삭제 마커 버전에 storagemove 를 보내면 200(아무것도 하지 않음)이고 버전 목록이 그대로인지 확인"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 70)
+        key = "testBackendStorageMoveDeleteMarker"
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))["VersionId"]
+        marker_version_id = client.delete_object(Bucket=bucket_name, Key=key)["VersionId"]
+        before = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+
+        self._assert_storage_move_status(
+            200,
+            self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, marker_version_id),
+            "삭제 마커",
+        )
+
+        # 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
+        response = client.list_object_versions(Bucket=bucket_name)
+        delete_markers = response.get("DeleteMarkers", [])
+        assert len(delete_markers) == 1
+        assert delete_markers[0]["VersionId"] == marker_version_id
+        assert delete_markers[0]["IsLatest"] is True
+        assert len(response.get("Versions", [])) == 1
+        self._assert_object_unchanged(client, bucket_name, key, version_id, before, key)
+
     # endregion
 
     def _get_backend_client(self, headers: dict):
@@ -1769,6 +1913,57 @@ class TestBackend(S3TestBase):
             client.delete_object(
                 Bucket=bucket_name, Key=item["Key"], VersionId=item["VersionId"], BypassGovernanceRetention=True
             )
+
+    def _backend_storage_move(self, bucket_name: str, key: str, storage_class, version_id) -> HttpResult:
+        """수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보낸다.
+        storage_class·version_id 가 None 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
+        버전 ID 는 GW 가 읽는 versionId 로 보낸다(수명주기 KsanClient 는 VersionId 로 보내 GW 가 읽지 못한다)."""
+        query = {"storagemove": "", "encoding-type": "url"}
+        if storage_class is not None:
+            query["StorageClass"] = storage_class
+        if version_id is not None:
+            query["versionId"] = version_id
+
+        query_string = "&".join(
+            name if name == "storagemove" else f"{name}={net_utils.url_encode(value)}" for name, value in query.items()
+        )
+        endpoint = f"{self.create_url(bucket_name, key)}?{query_string}"
+
+        headers = {
+            aws4.X_AMZ_CONTENT_SHA256: aws4.EMPTY_BODY_SHA256,
+            bh.KSAN_BACKEND: bh.HEADER_DATA,
+            bh.KSAN_LIFECYCLE: bh.HEADER_DATA,
+        }
+        signer = AWS4SignerForAuthorizationHeader(endpoint, "POST", "s3", self.config.region_name)
+        headers["Authorization"] = signer.compute_signature(
+            headers,
+            query,
+            aws4.EMPTY_BODY_SHA256,
+            self.config.backend_user.access_key,
+            self.config.backend_user.secret_key,
+        )
+        headers[bh.HEADER_USER_AGENT] = bh.HEADER_USER_AGENT_LIFECYCLE
+        return net_utils.put_upload(endpoint, "POST", headers, "")
+
+    @staticmethod
+    def _assert_storage_move_status(expected: int, result: HttpResult, message: str) -> None:
+        assert result is not None, message
+        assert result.status_code == expected, f"{message} : {result.message}"
+
+    def _assert_object_unchanged(
+        self, client, bucket_name: str, key: str, version_id, before: dict, content: str
+    ) -> None:
+        """오브젝트(버전)의 ETag·크기·수정 시각·버전 ID·StorageClass·내용이 before 와 같은지 확인"""
+        params = {"Bucket": bucket_name, "Key": key}
+        if version_id is not None:
+            params["VersionId"] = version_id
+        head = client.head_object(**params)
+        assert head["ETag"] == before["ETag"]
+        assert head["ContentLength"] == before["ContentLength"]
+        assert head["LastModified"] == before["LastModified"]
+        assert head.get("VersionId") == before.get("VersionId")
+        assert head.get("StorageClass") == before.get("StorageClass")
+        assert self.get_body(client.get_object(**params)) == content
 
     # 복제 상태 갱신 API 의 객체 이름. GW 는 Backend 헤더 + PUT + 이 이름 + x-amz-replication-status 헤더를 이 API 로 처리한다.
     REPLICATION_STATUS_KEY = "-"

@@ -12,9 +12,11 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using Amazon.S3;
 using Amazon.S3.Model;
 using Newtonsoft.Json.Linq;
+using s3tests.Signers;
 using s3tests.Utils;
 using Xunit;
 
@@ -2160,6 +2162,227 @@ namespace s3tests.Test
 			Assert.Equal(1, GetDeleteMarkerCount(listResponse.Versions));
 			Assert.Equal(new[] { oldVersionId, newVersionId }.OrderBy(v => v, StringComparer.Ordinal).ToList(),
 				GetVersions(listResponse.Versions ?? []).Select(v => v.VersionId).OrderBy(v => v, StringComparer.Ordinal).ToList());
+		}
+
+		/// <summary>수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.</summary>
+		const string StorageMoveArchiveClass = "GLACIER";
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBackendStorageMoveNoStorageClass()
+		{
+			TestId = 65;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveNoStorageClass";
+			client.PutObject(bucketName, key, body: key);
+			var before = client.HeadObject(bucketName, key);
+
+			AssertStorageMoveStatus(HttpStatusCode.BadRequest, BackendStorageMove(bucketName, key, null, null), "StorageClass 없음");
+			AssertStorageMoveStatus(HttpStatusCode.BadRequest, BackendStorageMove(bucketName, key, "", null), "StorageClass 빈 값");
+
+			AssertObjectUnchanged(client, bucketName, key, null, before, key);
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "storagemove 에 사용자 디스크 풀에 없는 StorageClass 를 주면 400 이고 오브젝트가 그대로인지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestBackendStorageMoveUnknownStorageClass()
+		{
+			TestId = 66;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveUnknownStorageClass";
+			client.PutObject(bucketName, key, body: key);
+			var before = client.HeadObject(bucketName, key);
+
+			AssertStorageMoveStatus(HttpStatusCode.BadRequest, BackendStorageMove(bucketName, key, "NOT_EXIST_CLASS", null), "없는 클래스");
+
+			AssertObjectUnchanged(client, bucketName, key, null, before, key);
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "이미 STANDARD 인 오브젝트에 StorageClass=STANDARD 로 두 번 보내면 둘 다 200 이고 아무것도 바뀌지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveSameClass()
+		{
+			TestId = 67;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveSameClass";
+			client.PutObject(bucketName, key, body: key);
+			var before = client.HeadObject(bucketName, key);
+
+			for (var i = 1; i <= 2; i++)
+			{
+				AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, "STANDARD", null), $"{i}번째");
+				AssertObjectUnchanged(client, bucketName, key, null, before, key);
+			}
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "StorageClass 로 옮기면 HeadObject 의 StorageClass 가 그 값이 되고, 같은 요청을 다시 보내도 200 이고 그대로인지 확인(GW 수정 전에는 StorageClass 를 보지 않고 STANDARD↔GLACIER 를 뒤집는다)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveArchive()
+		{
+			TestId = 68;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveArchive";
+			client.PutObject(bucketName, key, body: key);
+			var before = client.HeadObject(bucketName, key);
+
+			for (var i = 1; i <= 2; i++)
+			{
+				AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, null), $"{i}번째");
+				var archived = client.HeadObject(bucketName, key);
+				Assert.True(StorageMoveArchiveClass == archived.StorageClass?.Value, $"{i}번째 : StorageClass={archived.StorageClass?.Value}");
+				Assert.True(before.ETag == archived.ETag, $"{i}번째 : ETag");
+				Assert.True(before.ContentLength == archived.ContentLength, $"{i}번째 : ContentLength");
+			}
+
+			// STANDARD 로 되돌리면 내용도 그대로 읽힌다
+			AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, "STANDARD", null), "STANDARD 로 복귀");
+			var head = client.HeadObject(bucketName, key);
+			Assert.True(head.StorageClass == null || head.StorageClass == S3StorageClass.Standard, $"StorageClass={head.StorageClass?.Value}");
+			Assert.Equal(before.ETag, head.ETag);
+			Assert.Equal(key, GetBody(client.GetObject(bucketName, key)));
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "버전 관리 버킷에서 비현재 버전을 옮겨도 현재 버전이 그대로인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveNoncurrentVersion()
+		{
+			TestId = 69;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveNoncurrentVersion";
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var oldVersionId = client.PutObject(bucketName, key, body: "old").VersionId;
+			var currentVersionId = client.PutObject(bucketName, key, body: "current").VersionId;
+			var current = client.HeadObject(bucketName, key);
+
+			AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, oldVersionId), "비현재 버전 이동");
+
+			// 옮긴 비현재 버전만 클래스가 바뀐다
+			var moved = client.HeadObject(bucketName, key, versionId: oldVersionId);
+			Assert.Equal(StorageMoveArchiveClass, moved.StorageClass?.Value);
+			Assert.Equal(oldVersionId, moved.VersionId);
+
+			// 현재 버전은 그대로다
+			AssertObjectUnchanged(client, bucketName, key, null, current, "current");
+			Assert.Equal(currentVersionId, client.HeadObject(bucketName, key).VersionId);
+			var versions = GetVersions(client.ListVersions(bucketName).Versions ?? []);
+			Assert.Equal(2, versions.Count);
+			foreach (var version in versions)
+				Assert.True((version.VersionId == currentVersionId) == version.IsLatest, version.VersionId);
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "버전 관리 버킷에서 삭제 마커 버전에 storagemove 를 보내면 200(아무것도 하지 않음)이고 버전 목록이 그대로인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveDeleteMarker()
+		{
+			TestId = 70;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveDeleteMarker";
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var versionId = client.PutObject(bucketName, key, body: key).VersionId;
+			var markerVersionId = client.DeleteObject(bucketName, key).VersionId;
+			var before = client.HeadObject(bucketName, key, versionId: versionId);
+
+			AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, markerVersionId), "삭제 마커");
+
+			// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
+			var response = client.ListVersions(bucketName).Versions ?? [];
+			var markers = GetDeleteMarkers(response);
+			Assert.Single(markers);
+			Assert.Equal(markerVersionId, markers[0].VersionId);
+			Assert.True(markers[0].IsLatest);
+			Assert.Single(GetVersions(response));
+			AssertObjectUnchanged(client, bucketName, key, versionId, before, key);
+		}
+
+		/// <summary>
+		/// 수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보낸다.
+		/// storageClass·versionId 가 null 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
+		/// 버전 ID 는 GW 가 읽는 versionId 로 보낸다(수명주기 KsanClient 는 VersionId 로 보내 GW 가 읽지 못한다).
+		/// </summary>
+		MyResult BackendStorageMove(string bucketName, string key, string storageClass, string versionId)
+		{
+			var query = new List<KeyValuePair<string, string>>() { new("storagemove", null), new("encoding-type", "url") };
+			if (storageClass != null) query.Add(new("StorageClass", storageClass));
+			if (versionId != null) query.Add(new("versionId", versionId));
+			var queryString = string.Join("&", query.Select(p => p.Value == null ? p.Key : $"{p.Key}={HttpHelpers.UrlEncode(p.Value)}"));
+			var endpoint = new Uri($"{GetURL(bucketName, key)}?{queryString}");
+
+			// 서명기가 Host·X-Amz-Date 를 넣는다. User-Agent 는 송신기처럼 서명 뒤에 붙인다
+			var user = Config.BackendUser ?? Config.MainUser;
+			var region = string.IsNullOrWhiteSpace(Config.S3.RegionName) ? "us-east-1" : Config.S3.RegionName;
+			var headers = new Dictionary<string, string>()
+			{
+				{ AWS4SignerBase.X_Amz_Content_SHA256, AWS4SignerBase.EMPTY_BODY_SHA256 },
+				{ BackendHeaders.KSAN_BACKEND, BackendHeaders.HEADER_DATA },
+				{ BackendHeaders.KSAN_LIFECYCLE, BackendHeaders.HEADER_DATA },
+			};
+			var signer = new AWS4SignerForAuthorizationHeader { EndpointUri = endpoint, HttpMethod = "POST", Service = "s3", Region = region };
+			headers.Add("Authorization", signer.ComputeSignature(headers, queryString, AWS4SignerBase.EMPTY_BODY_SHA256, user.AccessKey, user.SecretKey));
+			headers.Remove("Host");
+			headers.Add(BackendHeaders.HEADER_USER_AGENT, BackendHeaders.HEADER_USER_AGENT_LIFECYCLE);
+
+			using var httpClient = new HttpClient();
+			using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new ByteArrayContent([]) };
+			foreach (var header in headers)
+				request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+			using var response = httpClient.Send(request);
+			var text = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+			return new MyResult()
+			{
+				URL = endpoint.AbsoluteUri,
+				StatusCode = response.StatusCode,
+				ErrorCode = S3Utils.GetXmlValue(text, "Code"),
+				Message = text,
+			};
+		}
+
+		static void AssertStorageMoveStatus(HttpStatusCode expected, MyResult result, string message)
+		{
+			Assert.NotNull(result);
+			Assert.True(expected == result.StatusCode, $"{message} : expected={(int)expected} actual={(int)result.StatusCode} {result.Message}");
+		}
+
+		/// <summary>오브젝트(버전)의 ETag·크기·수정 시각·버전 ID·StorageClass·내용이 before 와 같은지 확인</summary>
+		static void AssertObjectUnchanged(S3Client client, string bucketName, string key, string versionId,
+			GetObjectMetadataResponse before, string content)
+		{
+			var head = client.HeadObject(bucketName, key, versionId: versionId);
+			Assert.Equal(before.ETag, head.ETag);
+			Assert.Equal(before.ContentLength, head.ContentLength);
+			Assert.Equal(before.LastModified, head.LastModified);
+			Assert.Equal(before.VersionId, head.VersionId);
+			Assert.Equal(before.StorageClass?.Value, head.StorageClass?.Value);
+			Assert.Equal(content, GetBody(client.GetObject(bucketName, key, versionId: versionId)));
 		}
 
 		#endregion

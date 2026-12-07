@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -1603,6 +1606,267 @@ func TestVersionIdHeaderIgnoredWithPolicy(t *testing.T) {
 	sort.Strings(want)
 	if strings.Join(remains, ",") != strings.Join(want, ",") {
 		t.Fatalf("versions=%s, want %v", describeBackendVersions(listed.Versions), want)
+	}
+}
+
+// storageMoveArchiveClass는 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스다. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+const storageMoveArchiveClass = "GLACIER"
+
+// [Lifecycle] storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인
+func TestBackendStorageMoveNoStorageClass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	bucket, key := s.bucket(t, 65), "TestBackendStorageMoveNoStorageClass"
+	put(t, s, bucket, key, key, nil)
+	before := headStorageMoveObject(t, s.client, bucket, key, "")
+
+	assertStorageMoveStatus(t, s, bucket, key, nil, nil, 400, "StorageClass 없음")
+	assertStorageMoveStatus(t, s, bucket, key, aws.String(""), nil, 400, "StorageClass 빈 값")
+
+	assertObjectUnchanged(t, s.client, bucket, key, "", before, key)
+}
+
+// [Lifecycle] storagemove 에 사용자 디스크 풀에 없는 StorageClass 를 주면 400 이고 오브젝트가 그대로인지 확인
+func TestBackendStorageMoveUnknownStorageClass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	bucket, key := s.bucket(t, 66), "TestBackendStorageMoveUnknownStorageClass"
+	put(t, s, bucket, key, key, nil)
+	before := headStorageMoveObject(t, s.client, bucket, key, "")
+
+	assertStorageMoveStatus(t, s, bucket, key, aws.String("NOT_EXIST_CLASS"), nil, 400, "없는 클래스")
+
+	assertObjectUnchanged(t, s.client, bucket, key, "", before, key)
+}
+
+// [Lifecycle] 이미 STANDARD 인 오브젝트에 StorageClass=STANDARD 로 두 번 보내면 둘 다 200 이고 아무것도 바뀌지 않는지 확인
+func TestBackendStorageMoveSameClass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	bucket, key := s.bucket(t, 67), "TestBackendStorageMoveSameClass"
+	put(t, s, bucket, key, key, nil)
+	before := headStorageMoveObject(t, s.client, bucket, key, "")
+
+	for i := 1; i <= 2; i++ {
+		assertStorageMoveStatus(t, s, bucket, key, aws.String("STANDARD"), nil, 200, fmt.Sprintf("%d번째", i))
+		assertObjectUnchanged(t, s.client, bucket, key, "", before, key)
+	}
+}
+
+// [Lifecycle] StorageClass 로 옮기면 HeadObject 의 StorageClass 가 그 값이 되고, 같은 요청을 다시 보내도 200 이고 그대로인지 확인
+// (GW 수정 전에는 StorageClass 를 보지 않고 STANDARD↔GLACIER 를 뒤집는다)
+func TestBackendStorageMoveArchive(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	bucket, key := s.bucket(t, 68), "TestBackendStorageMoveArchive"
+	put(t, s, bucket, key, key, nil)
+	before := headStorageMoveObject(t, s.client, bucket, key, "")
+
+	for i := 1; i <= 2; i++ {
+		message := fmt.Sprintf("%d번째", i)
+		assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), nil, 200, message)
+		head := headStorageMoveObject(t, s.client, bucket, key, "")
+		if string(head.StorageClass) != storageMoveArchiveClass {
+			t.Fatalf("%s: storageClass=%q, want %q", message, head.StorageClass, storageMoveArchiveClass)
+		}
+		if aws.ToString(head.ETag) != aws.ToString(before.ETag) || aws.ToInt64(head.ContentLength) != aws.ToInt64(before.ContentLength) {
+			t.Fatalf("%s: etag=%s size=%d, want etag=%s size=%d", message, aws.ToString(head.ETag), aws.ToInt64(head.ContentLength), aws.ToString(before.ETag), aws.ToInt64(before.ContentLength))
+		}
+	}
+
+	// STANDARD 로 되돌리면 내용도 그대로 읽힌다
+	assertStorageMoveStatus(t, s, bucket, key, aws.String("STANDARD"), nil, 200, "STANDARD 로 복귀")
+	head := headStorageMoveObject(t, s.client, bucket, key, "")
+	if head.StorageClass != "" && head.StorageClass != types.StorageClassStandard {
+		t.Fatalf("storageClass=%q, want empty or STANDARD", head.StorageClass)
+	}
+	if aws.ToString(head.ETag) != aws.ToString(before.ETag) {
+		t.Fatalf("etag=%s, want %s", aws.ToString(head.ETag), aws.ToString(before.ETag))
+	}
+	if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); body != key {
+		t.Fatalf("body=%q, want %q", body, key)
+	}
+}
+
+// [Lifecycle] 버전 관리 버킷에서 비현재 버전을 옮겨도 현재 버전이 그대로인지 확인
+func TestBackendStorageMoveNoncurrentVersion(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	bucket, key := s.bucket(t, 69), "TestBackendStorageMoveNoncurrentVersion"
+	enableVersioning(t, s, bucket)
+	oldVersionID := aws.ToString(put(t, s, bucket, key, "old", nil).VersionId)
+	currentVersionID := aws.ToString(put(t, s, bucket, key, "current", nil).VersionId)
+	current := headStorageMoveObject(t, s.client, bucket, key, "")
+
+	assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), aws.String(oldVersionID), 200, "비현재 버전 이동")
+
+	// 옮긴 비현재 버전만 클래스가 바뀐다
+	moved := headStorageMoveObject(t, s.client, bucket, key, oldVersionID)
+	if string(moved.StorageClass) != storageMoveArchiveClass {
+		t.Fatalf("moved storageClass=%q, want %q", moved.StorageClass, storageMoveArchiveClass)
+	}
+	if aws.ToString(moved.VersionId) != oldVersionID {
+		t.Fatalf("moved versionId=%q, want %q", aws.ToString(moved.VersionId), oldVersionID)
+	}
+
+	// 현재 버전은 그대로다
+	assertObjectUnchanged(t, s.client, bucket, key, "", current, "current")
+	if got := aws.ToString(headStorageMoveObject(t, s.client, bucket, key, "").VersionId); got != currentVersionID {
+		t.Fatalf("current versionId=%q, want %q", got, currentVersionID)
+	}
+	versions := listBackendVersions(t, s.client, bucket).Versions
+	if len(versions) != 2 {
+		t.Fatalf("versions=%s, want 2", describeBackendVersions(versions))
+	}
+	for _, version := range versions {
+		if want := aws.ToString(version.VersionId) == currentVersionID; aws.ToBool(version.IsLatest) != want {
+			t.Fatalf("%s isLatest=%v, want %v", aws.ToString(version.VersionId), aws.ToBool(version.IsLatest), want)
+		}
+	}
+}
+
+// [Lifecycle] 버전 관리 버킷에서 삭제 마커 버전에 storagemove 를 보내면 200(아무것도 하지 않음)이고 버전 목록이 그대로인지 확인
+func TestBackendStorageMoveDeleteMarker(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 70), "TestBackendStorageMoveDeleteMarker"
+	enableVersioning(t, s, bucket)
+	versionID := aws.ToString(put(t, s, bucket, key, key, nil).VersionId)
+	deleted, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerVersionID := aws.ToString(deleted.VersionId)
+	before := headStorageMoveObject(t, s.client, bucket, key, versionID)
+
+	assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), aws.String(markerVersionID), 200, "삭제 마커")
+
+	// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
+	listed := listBackendVersions(t, s.client, bucket)
+	if len(listed.DeleteMarkers) != 1 {
+		t.Fatalf("deleteMarkers=%d, want 1", len(listed.DeleteMarkers))
+	}
+	marker := listed.DeleteMarkers[0]
+	if aws.ToString(marker.VersionId) != markerVersionID {
+		t.Fatalf("delete marker versionId=%q, want %q", aws.ToString(marker.VersionId), markerVersionID)
+	}
+	if !aws.ToBool(marker.IsLatest) {
+		t.Fatal("delete marker isLatest=false, want true")
+	}
+	if len(listed.Versions) != 1 {
+		t.Fatalf("versions=%s, want 1", describeBackendVersions(listed.Versions))
+	}
+	assertObjectUnchanged(t, s.client, bucket, key, versionID, before, key)
+}
+
+// backendStorageMove는 수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보내고
+// 상태 코드와 본문을 돌려준다. storageClass·versionID 가 nil 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
+// 버전 ID 는 GW 가 읽는 versionId 로 보낸다(수명주기 KsanClient 는 VersionId 로 보내 GW 가 읽지 못한다).
+// SDK 에 없는 내부 API 라 Backend 사용자 키로 직접 SigV4 서명한다.
+func backendStorageMove(t *testing.T, s *suite, bucket, key string, storageClass, versionID *string) (int, []byte) {
+	t.Helper()
+	user := s.cfg.Backend
+	if user.AccessKey == "" || user.SecretKey == "" {
+		t.Fatal("config.ini의 Backend User 자격 증명을 설정하세요")
+	}
+	query := "storagemove&encoding-type=url"
+	if storageClass != nil {
+		query += "&StorageClass=" + url.QueryEscape(*storageClass)
+	}
+	if versionID != nil {
+		query += "&versionId=" + url.QueryEscape(*versionID)
+	}
+	request, err := http.NewRequest(http.MethodPost, policyObjectURL(s, bucket, key)+"?"+query, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadHash := hex.EncodeToString(sha256Sum(nil))
+	request.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	request.Header.Set(backendKSANHeader, backendHeaderData)
+	request.Header.Set(backendKSANLifecycleHeader, backendHeaderData)
+	credential := aws.Credentials{AccessKeyID: user.AccessKey, SecretAccessKey: user.SecretKey}
+	signer := v4.NewSigner(func(options *v4.SignerOptions) { options.DisableURIPathEscaping = true })
+	if err := signer.SignHTTP(context.Background(), credential, request, payloadHash, "s3", policyRegion(s), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// User-Agent 는 서명 대상이 아니다 (Java 와 같이 서명 뒤에 붙인다)
+	request.Header.Set("User-Agent", backendLifecycleHeaders["User-Agent"])
+	return sendPolicyRequest(t, request)
+}
+
+// assertStorageMoveStatus는 storagemove 요청의 상태 코드가 기대값인지 확인한다.
+func assertStorageMoveStatus(t *testing.T, s *suite, bucket, key string, storageClass, versionID *string, want int, message string) {
+	t.Helper()
+	status, body := backendStorageMove(t, s, bucket, key, storageClass, versionID)
+	if status != want {
+		t.Fatalf("%s: storagemove status=%d, want %d : %s", message, status, want, body)
+	}
+}
+
+// headStorageMoveObject는 오브젝트(versionID 가 비면 현재 버전)를 HeadObject 한다.
+func headStorageMoveObject(t *testing.T, client *s3.Client, bucket, key, versionID string) *s3.HeadObjectOutput {
+	t.Helper()
+	input := &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}
+	if versionID != "" {
+		input.VersionId = aws.String(versionID)
+	}
+	out, err := client.HeadObject(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// assertObjectUnchanged는 오브젝트(버전)의 ETag·크기·수정 시각·버전 ID·StorageClass·내용이 before 와 같은지 확인한다.
+func assertObjectUnchanged(t *testing.T, client *s3.Client, bucket, key, versionID string, before *s3.HeadObjectOutput, content string) {
+	t.Helper()
+	head := headStorageMoveObject(t, client, bucket, key, versionID)
+	if aws.ToString(head.ETag) != aws.ToString(before.ETag) {
+		t.Fatalf("etag=%s, want %s", aws.ToString(head.ETag), aws.ToString(before.ETag))
+	}
+	if aws.ToInt64(head.ContentLength) != aws.ToInt64(before.ContentLength) {
+		t.Fatalf("contentLength=%d, want %d", aws.ToInt64(head.ContentLength), aws.ToInt64(before.ContentLength))
+	}
+	if !aws.ToTime(head.LastModified).Equal(aws.ToTime(before.LastModified)) {
+		t.Fatalf("lastModified=%v, want %v", aws.ToTime(head.LastModified), aws.ToTime(before.LastModified))
+	}
+	if aws.ToString(head.VersionId) != aws.ToString(before.VersionId) {
+		t.Fatalf("versionId=%q, want %q", aws.ToString(head.VersionId), aws.ToString(before.VersionId))
+	}
+	if head.StorageClass != before.StorageClass {
+		t.Fatalf("storageClass=%q, want %q", head.StorageClass, before.StorageClass)
+	}
+	input := &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}
+	if versionID != "" {
+		input.VersionId = aws.String(versionID)
+	}
+	if _, body := getObjectBody(t, client, input); body != content {
+		t.Fatalf("body=%q, want %q", body, content)
 	}
 }
 
