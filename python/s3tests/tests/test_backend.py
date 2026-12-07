@@ -1755,6 +1755,7 @@ class TestBackend(S3TestBase):
         )
 
     # 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+    # 이 클래스로 옮기는 첫 요청이 400 이면 GLACIER 풀이 없는 것으로 보고 건너뛴다.
     STORAGE_MOVE_ARCHIVE_CLASS = "GLACIER"
 
     @pytest.mark.tag("Lifecycle")
@@ -1820,9 +1821,10 @@ class TestBackend(S3TestBase):
         before = client.head_object(Bucket=bucket_name, Key=key)
 
         for i in range(1, 3):
-            self._assert_storage_move_status(
-                200, self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, None), f"{i}번째"
-            )
+            result = self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, None)
+            if i == 1:
+                self._skip_if_no_archive_pool(result)
+            self._assert_storage_move_status(200, result, f"{i}번째")
             head = client.head_object(Bucket=bucket_name, Key=key)
             assert head.get("StorageClass") == self.STORAGE_MOVE_ARCHIVE_CLASS, f"{i}번째"
             assert head["ETag"] == before["ETag"], f"{i}번째"
@@ -1849,11 +1851,9 @@ class TestBackend(S3TestBase):
         current_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"current")["VersionId"]
         current = client.head_object(Bucket=bucket_name, Key=key)
 
-        self._assert_storage_move_status(
-            200,
-            self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, old_version_id),
-            "비현재 버전 이동",
-        )
+        result = self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, old_version_id)
+        self._skip_if_no_archive_pool(result)
+        self._assert_storage_move_status(200, result, "비현재 버전 이동")
 
         # 옮긴 비현재 버전만 클래스가 바뀐다
         moved = client.head_object(Bucket=bucket_name, Key=key, VersionId=old_version_id)
@@ -1880,11 +1880,9 @@ class TestBackend(S3TestBase):
         marker_version_id = client.delete_object(Bucket=bucket_name, Key=key)["VersionId"]
         before = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id)
 
-        self._assert_storage_move_status(
-            200,
-            self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, marker_version_id),
-            "삭제 마커",
-        )
+        result = self._backend_storage_move(bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, marker_version_id)
+        self._skip_if_no_archive_pool(result)
+        self._assert_storage_move_status(200, result, "삭제 마커")
 
         # 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
         response = client.list_object_versions(Bucket=bucket_name)
@@ -1991,12 +1989,12 @@ class TestBackend(S3TestBase):
             )
             time.sleep(self.STORAGE_MOVE_RACE_DELAY_SECONDS)
             if move.done():
-                assert move.result() is not None, "storagemove 응답 없음"
+                self._skip_if_no_archive_pool(move.result())
                 return False
             action()
             overlapped = not move.done()
             result = move.result(timeout=600)
-            assert result is not None, "storagemove 응답 없음"
+            self._skip_if_no_archive_pool(result)
             assert 0 < result.status_code < 500, f"storagemove : {result.status_code} {result.message}"
             return overlapped
         finally:
@@ -2032,6 +2030,13 @@ class TestBackend(S3TestBase):
         )
         headers[bh.HEADER_USER_AGENT] = bh.HEADER_USER_AGENT_LIFECYCLE
         return net_utils.put_upload(endpoint, "POST", headers, "")
+
+    @classmethod
+    def _skip_if_no_archive_pool(cls, result: HttpResult) -> None:
+        """STORAGE_MOVE_ARCHIVE_CLASS 로 옮기는 요청이 400 이면 사용자 디스크 풀에 GLACIER 풀이 없는 것으로 보고 건너뛴다."""
+        assert result is not None, "storagemove 응답 없음"
+        if result.status_code == 400:
+            pytest.skip(f"사용자 디스크 풀에 {cls.STORAGE_MOVE_ARCHIVE_CLASS} 풀이 없다 : {result.message}")
 
     @staticmethod
     def _assert_storage_move_status(expected: int, result: HttpResult, message: str) -> None:

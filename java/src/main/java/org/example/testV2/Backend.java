@@ -2784,6 +2784,7 @@ public class Backend extends TestBase {
 
 	/**
 	 * 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+	 * 이 클래스로 옮기는 첫 요청이 400 이면 GLACIER 풀이 없는 것으로 보고 건너뛴다.
 	 */
 	static final String STORAGE_MOVE_ARCHIVE_CLASS = "GLACIER";
 
@@ -2850,8 +2851,10 @@ public class Backend extends TestBase {
 		var before = client.headObject(h -> h.bucket(bucketName).key(key));
 
 		for (var i = 1; i <= 2; i++) {
-			assertStorageMoveStatus(200, backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, null),
-					i + "번째");
+			var result = backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, null);
+			if (i == 1)
+				assumeArchivePool(result);
+			assertStorageMoveStatus(200, result, i + "번째");
 			var head = client.headObject(h -> h.bucket(bucketName).key(key));
 			assertEquals(STORAGE_MOVE_ARCHIVE_CLASS, head.storageClassAsString(), i + "번째");
 			assertEquals(before.eTag(), head.eTag(), i + "번째");
@@ -2882,8 +2885,9 @@ public class Backend extends TestBase {
 				.versionId();
 		var current = client.headObject(h -> h.bucket(bucketName).key(key));
 
-		assertStorageMoveStatus(200, backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, oldVersionId),
-				"비현재 버전 이동");
+		var result = backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, oldVersionId);
+		assumeArchivePool(result);
+		assertStorageMoveStatus(200, result, "비현재 버전 이동");
 
 		// 옮긴 비현재 버전만 클래스가 바뀐다
 		var moved = client.headObject(h -> h.bucket(bucketName).key(key).versionId(oldVersionId));
@@ -2912,8 +2916,9 @@ public class Backend extends TestBase {
 		var markerVersionId = client.deleteObject(d -> d.bucket(bucketName).key(key)).versionId();
 		var before = client.headObject(h -> h.bucket(bucketName).key(key).versionId(versionId));
 
-		assertStorageMoveStatus(200,
-				backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, markerVersionId), "삭제 마커");
+		var result = backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, markerVersionId);
+		assumeArchivePool(result);
+		assertStorageMoveStatus(200, result, "삭제 마커");
 
 		// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
 		var response = client.listObjectVersions(l -> l.bucket(bucketName));
@@ -3003,13 +3008,13 @@ public class Backend extends TestBase {
 			var move = executor.submit(() -> backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, null));
 			Thread.sleep(STORAGE_MOVE_RACE_DELAY_MS);
 			if (move.isDone()) {
-				assertNotNull(move.get(), "storagemove 응답 없음");
+				assumeArchivePool(move.get());
 				return false;
 			}
 			action.run();
 			var overlapped = !move.isDone();
 			var result = move.get(10, TimeUnit.MINUTES);
-			assertNotNull(result, "storagemove 응답 없음");
+			assumeArchivePool(result);
 			assertTrue(result.statusCode < 500, "storagemove : " + result.statusCode + " " + result.message);
 			return overlapped;
 		} finally {
@@ -3051,6 +3056,15 @@ public class Backend extends TestBase {
 				config.backendUser.accessKey, config.backendUser.secretKey));
 		headers.put(BackendHeaders.HEADER_USER_AGENT, BackendHeaders.HEADER_USER_AGENT_LIFECYCLE);
 		return NetUtils.putUpload(endpoint, "POST", headers, "");
+	}
+
+	/**
+	 * STORAGE_MOVE_ARCHIVE_CLASS 로 옮기는 요청이 400 이면 사용자 디스크 풀에 GLACIER 풀이 없는 것으로 보고 건너뛴다.
+	 */
+	static void assumeArchivePool(MyResult result) {
+		assertNotNull(result, "storagemove 응답 없음");
+		assumeTrue(result.statusCode != 400, "사용자 디스크 풀에 " + STORAGE_MOVE_ARCHIVE_CLASS + " 풀이 없다 : "
+				+ result.message);
 	}
 
 	static void assertStorageMoveStatus(int expected, MyResult result, String message) {

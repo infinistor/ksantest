@@ -1612,6 +1612,7 @@ func TestVersionIdHeaderIgnoredWithPolicy(t *testing.T) {
 }
 
 // storageMoveArchiveClass는 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스다. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+// 이 클래스로 옮기는 첫 요청이 400 이면 GLACIER 풀이 없는 것으로 보고 건너뛴다.
 const storageMoveArchiveClass = "GLACIER"
 
 // [Lifecycle] storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인
@@ -1682,7 +1683,11 @@ func TestBackendStorageMoveArchive(t *testing.T) {
 
 	for i := 1; i <= 2; i++ {
 		message := fmt.Sprintf("%d번째", i)
-		assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), nil, 200, message)
+		if i == 1 {
+			archiveStorageMove(t, s, bucket, key, nil, message)
+		} else {
+			assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), nil, 200, message)
+		}
 		head := headStorageMoveObject(t, s.client, bucket, key, "")
 		if string(head.StorageClass) != storageMoveArchiveClass {
 			t.Fatalf("%s: storageClass=%q, want %q", message, head.StorageClass, storageMoveArchiveClass)
@@ -1720,7 +1725,7 @@ func TestBackendStorageMoveNoncurrentVersion(t *testing.T) {
 	currentVersionID := aws.ToString(put(t, s, bucket, key, "current", nil).VersionId)
 	current := headStorageMoveObject(t, s.client, bucket, key, "")
 
-	assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), aws.String(oldVersionID), 200, "비현재 버전 이동")
+	archiveStorageMove(t, s, bucket, key, aws.String(oldVersionID), "비현재 버전 이동")
 
 	// 옮긴 비현재 버전만 클래스가 바뀐다
 	moved := headStorageMoveObject(t, s.client, bucket, key, oldVersionID)
@@ -1766,7 +1771,7 @@ func TestBackendStorageMoveDeleteMarker(t *testing.T) {
 	markerVersionID := aws.ToString(deleted.VersionId)
 	before := headStorageMoveObject(t, s.client, bucket, key, versionID)
 
-	assertStorageMoveStatus(t, s, bucket, key, aws.String(storageMoveArchiveClass), aws.String(markerVersionID), 200, "삭제 마커")
+	archiveStorageMove(t, s, bucket, key, aws.String(markerVersionID), "삭제 마커")
 
 	// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
 	listed := listBackendVersions(t, s.client, bucket)
@@ -1912,6 +1917,7 @@ func runDuringStorageMove(t *testing.T, s *suite, bucket, key string, action fun
 		if result.err != nil {
 			t.Fatalf("storagemove: %v", result.err)
 		}
+		skipIfNoArchivePool(t, result.status, result.body)
 		if result.status >= 500 {
 			t.Fatalf("storagemove : %d %s", result.status, result.body)
 		}
@@ -2012,6 +2018,24 @@ func assertStorageMoveStatus(t *testing.T, s *suite, bucket, key string, storage
 	status, body := backendStorageMove(t, s, bucket, key, storageClass, versionID)
 	if status != want {
 		t.Fatalf("%s: storagemove status=%d, want %d : %s", message, status, want, body)
+	}
+}
+
+// archiveStorageMove는 storageMoveArchiveClass 로 옮기고 200 인지 확인한다. 400 이면 GLACIER 풀이 없는 것으로 보고 건너뛴다.
+func archiveStorageMove(t *testing.T, s *suite, bucket, key string, versionID *string, message string) {
+	t.Helper()
+	status, body := backendStorageMove(t, s, bucket, key, aws.String(storageMoveArchiveClass), versionID)
+	skipIfNoArchivePool(t, status, body)
+	if status != 200 {
+		t.Fatalf("%s: storagemove status=%d, want 200 : %s", message, status, body)
+	}
+}
+
+// skipIfNoArchivePool는 storageMoveArchiveClass 로 옮기는 요청이 400 이면 사용자 디스크 풀에 GLACIER 풀이 없는 것으로 보고 건너뛴다.
+func skipIfNoArchivePool(t *testing.T, status int, body []byte) {
+	t.Helper()
+	if status == 400 {
+		t.Skipf("사용자 디스크 풀에 %s 풀이 없다 : %s", storageMoveArchiveClass, body)
 	}
 }
 

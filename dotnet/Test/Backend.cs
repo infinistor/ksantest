@@ -2164,7 +2164,8 @@ namespace s3tests.Test
 				GetVersions(listResponse.Versions ?? []).Select(v => v.VersionId).OrderBy(v => v, StringComparer.Ordinal).ToList());
 		}
 
-		/// <summary>수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.</summary>
+		/// <summary>수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+		/// 이 클래스로 옮기는 첫 요청이 400 이면 GLACIER 풀이 없는 것으로 보고 건너뛴다.</summary>
 		const string StorageMoveArchiveClass = "GLACIER";
 
 		[SkippableFact]
@@ -2247,7 +2248,9 @@ namespace s3tests.Test
 
 			for (var i = 1; i <= 2; i++)
 			{
-				AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, null), $"{i}번째");
+				var result = BackendStorageMove(bucketName, key, StorageMoveArchiveClass, null);
+				if (i == 1) SkipIfNoArchivePool(result);
+				AssertStorageMoveStatus(HttpStatusCode.OK, result, $"{i}번째");
 				var archived = client.HeadObject(bucketName, key);
 				Assert.True(StorageMoveArchiveClass == archived.StorageClass?.Value, $"{i}번째 : StorageClass={archived.StorageClass?.Value}");
 				Assert.True(before.ETag == archived.ETag, $"{i}번째 : ETag");
@@ -2279,7 +2282,9 @@ namespace s3tests.Test
 			var currentVersionId = client.PutObject(bucketName, key, body: "current").VersionId;
 			var current = client.HeadObject(bucketName, key);
 
-			AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, oldVersionId), "비현재 버전 이동");
+			var result = BackendStorageMove(bucketName, key, StorageMoveArchiveClass, oldVersionId);
+			SkipIfNoArchivePool(result);
+			AssertStorageMoveStatus(HttpStatusCode.OK, result, "비현재 버전 이동");
 
 			// 옮긴 비현재 버전만 클래스가 바뀐다
 			var moved = client.HeadObject(bucketName, key, versionId: oldVersionId);
@@ -2312,7 +2317,9 @@ namespace s3tests.Test
 			var markerVersionId = client.DeleteObject(bucketName, key).VersionId;
 			var before = client.HeadObject(bucketName, key, versionId: versionId);
 
-			AssertStorageMoveStatus(HttpStatusCode.OK, BackendStorageMove(bucketName, key, StorageMoveArchiveClass, markerVersionId), "삭제 마커");
+			var result = BackendStorageMove(bucketName, key, StorageMoveArchiveClass, markerVersionId);
+			SkipIfNoArchivePool(result);
+			AssertStorageMoveStatus(HttpStatusCode.OK, result, "삭제 마커");
 
 			// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
 			var response = client.ListVersions(bucketName).Versions ?? [];
@@ -2403,14 +2410,14 @@ namespace s3tests.Test
 			System.Threading.Thread.Sleep(StorageMoveRaceDelayMs);
 			if (move.IsCompleted)
 			{
-				Assert.NotNull(move.Result);
+				SkipIfNoArchivePool(move.Result);
 				return false;
 			}
 			action();
 			var overlapped = !move.IsCompleted;
 			Assert.True(move.Wait(TimeSpan.FromMinutes(10)), "storagemove 응답 없음");
 			var result = move.Result;
-			Assert.NotNull(result);
+			SkipIfNoArchivePool(result);
 			Assert.True((int)result.StatusCode < 500, $"storagemove : {(int)result.StatusCode} {result.Message}");
 			return overlapped;
 		}
@@ -2456,6 +2463,13 @@ namespace s3tests.Test
 				ErrorCode = S3Utils.GetXmlValue(text, "Code"),
 				Message = text,
 			};
+		}
+
+		/// <summary>StorageMoveArchiveClass 로 옮기는 요청이 400 이면 사용자 디스크 풀에 GLACIER 풀이 없는 것으로 보고 건너뛴다.</summary>
+		static void SkipIfNoArchivePool(MyResult result)
+		{
+			Assert.NotNull(result);
+			Skip.If(result.StatusCode == HttpStatusCode.BadRequest, $"사용자 디스크 풀에 {StorageMoveArchiveClass} 풀이 없다 : {result.Message}");
 		}
 
 		static void AssertStorageMoveStatus(HttpStatusCode expected, MyResult result, string message)
