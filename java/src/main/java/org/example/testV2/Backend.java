@@ -15,6 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Instant;
 import java.net.MalformedURLException;
@@ -24,6 +25,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Executors;
 
 import org.example.Data.BackendHeaders;
 import org.example.Data.MainData;
@@ -2918,6 +2922,99 @@ public class Backend extends TestBase {
 		assertTrue(response.deleteMarkers().get(0).isLatest());
 		assertEquals(1, response.versions().size());
 		assertObjectUnchanged(client, bucketName, key, versionId, before, key);
+	}
+
+	/**
+	 * 이동 중 경합 테스트의 오브젝트 크기. storagemove 가 충분히 오래 걸려 그 사이에 다른 요청이 끼어들 수 있어야 한다.
+	 */
+	static final int STORAGE_MOVE_RACE_SIZE = 256 * MainData.MB;
+	/**
+	 * 이동과 다른 요청이 겹치지 않으면 다시 시도하는 횟수
+	 */
+	static final int STORAGE_MOVE_RACE_ATTEMPTS = 3;
+	/**
+	 * storagemove 를 보낸 뒤 다른 요청을 보내기까지 기다리는 시간. GW 가 원본 메타를 읽은 뒤에 끼어들게 한다.
+	 */
+	static final long STORAGE_MOVE_RACE_DELAY_MS = 500;
+
+	/**
+	 * storagemove 가 진행되는 동안 같은 오브젝트를 지우면, 이동이 끝난 뒤에도 오브젝트가 다시 생기지 않는지 확인
+	 * (storagemove 응답은 404 여도 된다. GW 수정 전에는 이동이 지운 오브젝트를 GLACIER 로 다시 넣는다)
+	 */
+	public void testBackendStorageMoveDeleteDuringMove() throws Exception {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 71);
+		var key = "testBackendStorageMoveDeleteDuringMove";
+		var data = new byte[STORAGE_MOVE_RACE_SIZE];
+
+		var overlapped = false;
+		for (var attempt = 1; attempt <= STORAGE_MOVE_RACE_ATTEMPTS && !overlapped; attempt++) {
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromBytes(data));
+			overlapped = runDuringStorageMove(bucketName, key,
+					() -> client.deleteObject(d -> d.bucket(bucketName).key(key)));
+		}
+		assumeTrue(overlapped, "storagemove 와 DeleteObject 가 " + STORAGE_MOVE_RACE_ATTEMPTS + "번 모두 겹치지 않았다");
+
+		// 지운 오브젝트가 다시 생기지 않는다
+		var e = assertThrows(AwsServiceException.class, () -> client.headObject(h -> h.bucket(bucketName).key(key)));
+		assertEquals(404, e.statusCode());
+		var response = client.listObjectVersions(l -> l.bucket(bucketName));
+		assertEquals(0, response.versions().size(), String.valueOf(response.versions()));
+		assertEquals(0, response.deleteMarkers().size());
+	}
+
+	/**
+	 * 버전 관리 없는 버킷에서 storagemove 가 진행되는 동안 같은 키에 다른 내용을 올리면, 이동이 끝난 뒤 새 내용이 남는지 확인
+	 * (GW 수정 전에는 이동이 처음 읽은 옛 메타를 다시 넣어 새 내용을 덮어쓸 수 있다)
+	 */
+	public void testBackendStorageMoveOverwriteDuringMove() throws Exception {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 72);
+		var key = "testBackendStorageMoveOverwriteDuringMove";
+		var data = new byte[STORAGE_MOVE_RACE_SIZE];
+		var newContent = "new content";
+		var newETag = new AtomicReference<String>();
+
+		var overlapped = false;
+		for (var attempt = 1; attempt <= STORAGE_MOVE_RACE_ATTEMPTS && !overlapped; attempt++) {
+			client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromBytes(data));
+			overlapped = runDuringStorageMove(bucketName, key, () -> newETag.set(client
+					.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(newContent)).eTag()));
+		}
+		assumeTrue(overlapped, "storagemove 와 PutObject 가 " + STORAGE_MOVE_RACE_ATTEMPTS + "번 모두 겹치지 않았다");
+
+		// 이동이 끝난 뒤에도 새로 올린 내용이 남는다
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		assertEquals(newETag.get(), head.eTag());
+		assertEquals(newContent.length(), head.contentLength().longValue());
+		assertEquals(newContent, getBody(client.getObject(g -> g.bucket(bucketName).key(key))));
+		assertEquals(1, client.listObjectVersions(l -> l.bucket(bucketName)).versions().size());
+	}
+
+	/**
+	 * storagemove(GLACIER) 를 다른 스레드에서 보내고, STORAGE_MOVE_RACE_DELAY_MS 뒤 그때까지 응답이 없으면 action 을 실행한다.
+	 * action 이 storagemove 응답보다 먼저 끝났으면(이동 도중에 끼어들었으면) true 를 돌려준다.
+	 */
+	boolean runDuringStorageMove(String bucketName, String key, Runnable action) throws Exception {
+		var executor = Executors.newSingleThreadExecutor();
+		try {
+			var move = executor.submit(() -> backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, null));
+			Thread.sleep(STORAGE_MOVE_RACE_DELAY_MS);
+			if (move.isDone()) {
+				assertNotNull(move.get(), "storagemove 응답 없음");
+				return false;
+			}
+			action.run();
+			var overlapped = !move.isDone();
+			var result = move.get(10, TimeUnit.MINUTES);
+			assertNotNull(result, "storagemove 응답 없음");
+			assertTrue(result.statusCode < 500, "storagemove : " + result.statusCode + " " + result.message);
+			return overlapped;
+		} finally {
+			executor.shutdownNow();
+		}
 	}
 
 	/**

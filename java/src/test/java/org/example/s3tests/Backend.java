@@ -683,4 +683,22 @@ public class Backend {
 	void testBackendStorageMoveDeleteMarker() throws Exception {
 		testV2.testBackendStorageMoveDeleteMarker();
 	}
+
+	/**
+	 * storagemove 도중 같은 오브젝트를 지우면 이동이 끝난 뒤에도 다시 생기지 않는지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveDeleteDuringMove() throws Exception {
+		testV2.testBackendStorageMoveDeleteDuringMove();
+	}
+
+	/**
+	 * 버전 관리 없는 버킷에서 storagemove 도중 같은 키에 새로 올리면 이동이 끝난 뒤 새 내용이 남는지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveOverwriteDuringMove() throws Exception {
+		testV2.testBackendStorageMoveOverwriteDuringMove();
+	}
 }
