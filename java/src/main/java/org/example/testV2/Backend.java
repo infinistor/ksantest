@@ -11,10 +11,14 @@
 package org.example.testV2;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.time.Instant;
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -24,9 +28,13 @@ import java.util.Map;
 import org.example.Data.BackendHeaders;
 import org.example.Data.MainData;
 import org.example.Data.MultipartUploadV2Data;
+import org.example.Data.MyResult;
 import org.example.Data.UserData;
 import org.example.Utility.CheckSum;
+import org.example.Utility.NetUtils;
 import org.example.Utility.Utils;
+import org.example.auth.AWS4SignerBase;
+import org.example.auth.AWS4SignerForAuthorizationHeader;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -47,6 +55,7 @@ import software.amazon.awssdk.services.s3.model.ChecksumAlgorithm;
 import software.amazon.awssdk.services.s3.model.ChecksumMode;
 import software.amazon.awssdk.services.s3.model.ChecksumType;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.MetadataDirective;
 import software.amazon.awssdk.services.s3.model.ObjectAttributes;
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
@@ -59,6 +68,7 @@ import software.amazon.awssdk.services.s3.model.Permission;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ReplicationStatus;
 import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
+import software.amazon.awssdk.services.s3.model.StorageClass;
 import software.amazon.awssdk.services.s3.model.Tag;
 import software.amazon.awssdk.services.s3.model.Tagging;
 
@@ -2766,6 +2776,203 @@ public class Backend extends TestBase {
 			client.deleteObject(d -> d.bucket(bucketName).key(item.key()).versionId(item.versionId())
 					.bypassGovernanceRetention(true));
 		}
+	}
+
+	/**
+	 * 수명주기 전이·복원에서 쓰는 아카이브 스토리지 클래스. 사용자 디스크 풀에 GLACIER 풀이 있어야 한다.
+	 */
+	static final String STORAGE_MOVE_ARCHIVE_CLASS = "GLACIER";
+
+	/**
+	 * storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인
+	 */
+	public void testBackendStorageMoveNoStorageClass() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 65);
+		var key = "testBackendStorageMoveNoStorageClass";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+		var before = client.headObject(h -> h.bucket(bucketName).key(key));
+
+		assertStorageMoveStatus(400, backendStorageMove(bucketName, key, null, null), "StorageClass 없음");
+		assertStorageMoveStatus(400, backendStorageMove(bucketName, key, "", null), "StorageClass 빈 값");
+
+		assertObjectUnchanged(client, bucketName, key, null, before, key);
+	}
+
+	/**
+	 * storagemove 에 사용자 디스크 풀에 없는 StorageClass 를 주면 400 이고 오브젝트가 그대로인지 확인
+	 */
+	public void testBackendStorageMoveUnknownStorageClass() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 66);
+		var key = "testBackendStorageMoveUnknownStorageClass";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+		var before = client.headObject(h -> h.bucket(bucketName).key(key));
+
+		assertStorageMoveStatus(400, backendStorageMove(bucketName, key, "NOT_EXIST_CLASS", null), "없는 클래스");
+
+		assertObjectUnchanged(client, bucketName, key, null, before, key);
+	}
+
+	/**
+	 * 이미 STANDARD 인 오브젝트에 StorageClass=STANDARD 로 두 번 보내면 둘 다 200 이고 아무것도 바뀌지 않는지 확인
+	 */
+	public void testBackendStorageMoveSameClass() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 67);
+		var key = "testBackendStorageMoveSameClass";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+		var before = client.headObject(h -> h.bucket(bucketName).key(key));
+
+		for (var i = 1; i <= 2; i++) {
+			assertStorageMoveStatus(200, backendStorageMove(bucketName, key, "STANDARD", null), i + "번째");
+			assertObjectUnchanged(client, bucketName, key, null, before, key);
+		}
+	}
+
+	/**
+	 * StorageClass 로 옮기면 HeadObject 의 StorageClass 가 그 값이 되고, 같은 요청을 다시 보내도 200 이고 그대로인지 확인
+	 * (GW 수정 전에는 StorageClass 를 보지 않고 STANDARD↔GLACIER 를 뒤집는다)
+	 */
+	public void testBackendStorageMoveArchive() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 68);
+		var key = "testBackendStorageMoveArchive";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+		var before = client.headObject(h -> h.bucket(bucketName).key(key));
+
+		for (var i = 1; i <= 2; i++) {
+			assertStorageMoveStatus(200, backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, null),
+					i + "번째");
+			var head = client.headObject(h -> h.bucket(bucketName).key(key));
+			assertEquals(STORAGE_MOVE_ARCHIVE_CLASS, head.storageClassAsString(), i + "번째");
+			assertEquals(before.eTag(), head.eTag(), i + "번째");
+			assertEquals(before.contentLength(), head.contentLength(), i + "번째");
+		}
+
+		// STANDARD 로 되돌리면 내용도 그대로 읽힌다
+		assertStorageMoveStatus(200, backendStorageMove(bucketName, key, "STANDARD", null), "STANDARD 로 복귀");
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		assertTrue(head.storageClass() == null || head.storageClass() == StorageClass.STANDARD,
+				String.valueOf(head.storageClassAsString()));
+		assertEquals(before.eTag(), head.eTag());
+		assertEquals(key, getBody(client.getObject(g -> g.bucket(bucketName).key(key))));
+	}
+
+	/**
+	 * 버전 관리 버킷에서 비현재 버전을 옮겨도 현재 버전이 그대로인지 확인
+	 */
+	public void testBackendStorageMoveNoncurrentVersion() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 69);
+		var key = "testBackendStorageMoveNoncurrentVersion";
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var oldVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("old"))
+				.versionId();
+		var currentVersionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString("current"))
+				.versionId();
+		var current = client.headObject(h -> h.bucket(bucketName).key(key));
+
+		assertStorageMoveStatus(200, backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, oldVersionId),
+				"비현재 버전 이동");
+
+		// 옮긴 비현재 버전만 클래스가 바뀐다
+		var moved = client.headObject(h -> h.bucket(bucketName).key(key).versionId(oldVersionId));
+		assertEquals(STORAGE_MOVE_ARCHIVE_CLASS, moved.storageClassAsString());
+		assertEquals(oldVersionId, moved.versionId());
+
+		// 현재 버전은 그대로다
+		assertObjectUnchanged(client, bucketName, key, null, current, "current");
+		assertEquals(currentVersionId, client.headObject(h -> h.bucket(bucketName).key(key)).versionId());
+		var versions = client.listObjectVersions(l -> l.bucket(bucketName)).versions();
+		assertEquals(2, versions.size());
+		for (var version : versions)
+			assertEquals(version.versionId().equals(currentVersionId), version.isLatest(), version.versionId());
+	}
+
+	/**
+	 * 버전 관리 버킷에서 삭제 마커 버전에 storagemove 를 보내면 200(아무것도 하지 않음)이고 버전 목록이 그대로인지 확인
+	 */
+	public void testBackendStorageMoveDeleteMarker() throws MalformedURLException {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 70);
+		var key = "testBackendStorageMoveDeleteMarker";
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var versionId = client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key)).versionId();
+		var markerVersionId = client.deleteObject(d -> d.bucket(bucketName).key(key)).versionId();
+		var before = client.headObject(h -> h.bucket(bucketName).key(key).versionId(versionId));
+
+		assertStorageMoveStatus(200,
+				backendStorageMove(bucketName, key, STORAGE_MOVE_ARCHIVE_CLASS, markerVersionId), "삭제 마커");
+
+		// 삭제 마커가 여전히 최신이고 이전 버전도 그대로다
+		var response = client.listObjectVersions(l -> l.bucket(bucketName));
+		assertEquals(1, response.deleteMarkers().size());
+		assertEquals(markerVersionId, response.deleteMarkers().get(0).versionId());
+		assertTrue(response.deleteMarkers().get(0).isLatest());
+		assertEquals(1, response.versions().size());
+		assertObjectUnchanged(client, bucketName, key, versionId, before, key);
+	}
+
+	/**
+	 * 수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보낸다.
+	 * storageClass·versionId 가 null 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
+	 * 버전 ID 는 GW 가 읽는 versionId 로 보낸다(수명주기 KsanClient 는 VersionId 로 보내 GW 가 읽지 못한다).
+	 */
+	MyResult backendStorageMove(String bucketName, String key, String storageClass, String versionId)
+			throws MalformedURLException {
+		var query = new LinkedHashMap<String, String>();
+		query.put("storagemove", "");
+		query.put("encoding-type", "url");
+		if (storageClass != null)
+			query.put("StorageClass", storageClass);
+		if (versionId != null)
+			query.put("versionId", versionId);
+
+		var queryString = new StringBuilder();
+		for (var entry : query.entrySet()) {
+			if (queryString.length() > 0)
+				queryString.append('&');
+			queryString.append(entry.getKey());
+			if (!entry.getKey().equals("storagemove"))
+				queryString.append('=').append(NetUtils.urlEncode(entry.getValue(), false));
+		}
+		var endpoint = new URL(createURL(bucketName, key) + "?" + queryString);
+
+		var headers = new HashMap<String, String>();
+		headers.put(AWS4SignerBase.X_AMZ_CONTENT_SHA256, AWS4SignerBase.EMPTY_BODY_SHA256);
+		headers.put(BackendHeaders.KSAN_BACKEND, BackendHeaders.HEADER_DATA);
+		headers.put(BackendHeaders.KSAN_LIFECYCLE, BackendHeaders.HEADER_DATA);
+		var signer = new AWS4SignerForAuthorizationHeader(endpoint, "POST", "s3", config.regionName);
+		headers.put("Authorization", signer.computeSignature(headers, query, AWS4SignerBase.EMPTY_BODY_SHA256,
+				config.backendUser.accessKey, config.backendUser.secretKey));
+		headers.put(BackendHeaders.HEADER_USER_AGENT, BackendHeaders.HEADER_USER_AGENT_LIFECYCLE);
+		return NetUtils.putUpload(endpoint, "POST", headers, "");
+	}
+
+	static void assertStorageMoveStatus(int expected, MyResult result, String message) {
+		assertNotNull(result, message);
+		assertEquals(expected, result.statusCode, message + " : " + result.message);
+	}
+
+	/**
+	 * 오브젝트(버전)의 ETag·크기·수정 시각·버전 ID·StorageClass·내용이 before 와 같은지 확인
+	 */
+	void assertObjectUnchanged(S3Client client, String bucketName, String key, String versionId,
+			HeadObjectResponse before, String content) {
+		var head = client.headObject(h -> h.bucket(bucketName).key(key).versionId(versionId));
+		assertEquals(before.eTag(), head.eTag());
+		assertEquals(before.contentLength(), head.contentLength());
+		assertEquals(before.lastModified(), head.lastModified());
+		assertEquals(before.versionId(), head.versionId());
+		assertEquals(before.storageClassAsString(), head.storageClassAsString());
+		assertEquals(content, getBody(client.getObject(g -> g.bucket(bucketName).key(key).versionId(versionId))));
 	}
 
 	/**

@@ -629,4 +629,58 @@ public class Backend {
 	void testBackendHeadObjectPartNumber() {
 		testV2.testBackendHeadObjectPartNumber();
 	}
+
+	/**
+	 * storagemove 에 StorageClass 가 없거나 비어 있으면 400 이고 오브젝트가 그대로인지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveNoStorageClass() throws Exception {
+		testV2.testBackendStorageMoveNoStorageClass();
+	}
+
+	/**
+	 * storagemove 에 사용자 디스크 풀에 없는 StorageClass 를 주면 400 이고 오브젝트가 그대로인지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveUnknownStorageClass() throws Exception {
+		testV2.testBackendStorageMoveUnknownStorageClass();
+	}
+
+	/**
+	 * 이미 STANDARD 인 오브젝트에 StorageClass=STANDARD 로 두 번 보내면 둘 다 200 이고 아무것도 바뀌지 않는지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveSameClass() throws Exception {
+		testV2.testBackendStorageMoveSameClass();
+	}
+
+	/**
+	 * StorageClass=GLACIER 로 옮기면 HeadObject 의 StorageClass 가 GLACIER 가 되고, 다시 보내도 그대로인지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveArchive() throws Exception {
+		testV2.testBackendStorageMoveArchive();
+	}
+
+	/**
+	 * 버전 관리 버킷에서 비현재 버전을 옮겨도 현재 버전이 그대로인지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveNoncurrentVersion() throws Exception {
+		testV2.testBackendStorageMoveNoncurrentVersion();
+	}
+
+	/**
+	 * 삭제 마커 버전에 storagemove 를 보내면 200(아무것도 하지 않음)이고 버전 목록이 그대로인지 확인
+	 */
+	@Test
+	@Tag("StorageMove")
+	void testBackendStorageMoveDeleteMarker() throws Exception {
+		testV2.testBackendStorageMoveDeleteMarker();
+	}
 }

@@ -492,6 +492,33 @@ class LifeCycle {
 	}
 
 	/**
+	 * Transition 의 StorageClass 가 없거나 비어 있으면 MalformedXML 로 거부되는지 확인
+	 */
+	@Test
+	@Tag("Transition")
+	void testLifecycleTransitionNoStorageClass() {
+		testV2.testLifecycleTransitionNoStorageClass();
+	}
+
+	/**
+	 * NoncurrentVersionTransition 의 StorageClass 가 없거나 비어 있으면 MalformedXML 로 거부되는지 확인
+	 */
+	@Test
+	@Tag("Transition")
+	void testLifecycleNoncurrentTransitionNoStorageClass() {
+		testV2.testLifecycleNoncurrentTransitionNoStorageClass();
+	}
+
+	/**
+	 * 아카이브 클래스가 아닌(STANDARD) 오브젝트에 RestoreObject 하면 403 InvalidObjectState 이고 클래스가 그대로인지 확인
+	 */
+	@Test
+	@Tag("Restore")
+	void testRestoreObjectNotArchived() {
+		testV2.testRestoreObjectNotArchived();
+	}
+
+	/**
 	 * 규칙을 1000개까지 넣을 수 있고 1001개는 거부되는지 확인
 	 */
 	@Test

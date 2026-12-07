@@ -37,6 +37,8 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.LifecycleRule;
 import software.amazon.awssdk.services.s3.model.LifecycleRuleFilter;
 import software.amazon.awssdk.services.s3.model.NoncurrentVersionTransition;
+import software.amazon.awssdk.services.s3.model.StorageClass;
+import software.amazon.awssdk.services.s3.model.Tier;
 import software.amazon.awssdk.services.s3.model.Transition;
 
 public class LifeCycle extends TestBase {
@@ -867,6 +869,59 @@ public class LifeCycle extends TestBase {
 		// Prefix 와 Filter 를 함께 줄 수는 없다
 		assertPutRulesError(client, bucketName, legacy.filter(f -> f.prefix("test1/")).build(),
 				HttpStatus.SC_BAD_REQUEST, MainData.MALFORMED_XML);
+	}
+
+	@Test
+	@Tag("Transition")
+	public void testLifecycleTransitionNoStorageClass() {
+		var client = getClient();
+		var bucketName = createBucket(client, 50);
+
+		// Transition 에 StorageClass 가 없거나 비어 있으면 거부된다
+		assertPutRulesError(client, bucketName,
+				rule().transitions(Transition.builder().days(30).build()).build(),
+				HttpStatus.SC_BAD_REQUEST, MainData.MALFORMED_XML);
+		assertPutRulesError(client, bucketName,
+				rule().transitions(transition(30, "")).build(),
+				HttpStatus.SC_BAD_REQUEST, MainData.MALFORMED_XML);
+	}
+
+	@Test
+	@Tag("Transition")
+	public void testLifecycleNoncurrentTransitionNoStorageClass() {
+		var client = getClient();
+		var bucketName = createBucket(client, 51);
+
+		// NoncurrentVersionTransition 에 StorageClass 가 없거나 비어 있으면 거부된다
+		assertPutRulesError(client, bucketName,
+				rule().noncurrentVersionTransitions(NoncurrentVersionTransition.builder().noncurrentDays(30).build())
+						.build(),
+				HttpStatus.SC_BAD_REQUEST, MainData.MALFORMED_XML);
+		assertPutRulesError(client, bucketName,
+				rule().noncurrentVersionTransitions(NoncurrentVersionTransition.builder().noncurrentDays(30)
+						.storageClass("").build()).build(),
+				HttpStatus.SC_BAD_REQUEST, MainData.MALFORMED_XML);
+	}
+
+	@Test
+	@Tag("Restore")
+	public void testRestoreObjectNotArchived() {
+		var client = getClient();
+		var bucketName = createBucket(client, 52);
+		var key = "testRestoreObjectNotArchived";
+		client.putObject(p -> p.bucket(bucketName).key(key), RequestBody.fromString(key));
+
+		// 아카이브 클래스가 아닌 오브젝트는 복원할 수 없다
+		var e = assertThrows(AwsServiceException.class, () -> client.restoreObject(r -> r.bucket(bucketName).key(key)
+				.restoreRequest(q -> q.days(1).glacierJobParameters(g -> g.tier(Tier.STANDARD)))));
+		assertEquals(HttpStatus.SC_FORBIDDEN, e.statusCode());
+		assertEquals(MainData.INVALID_OBJECT_STATE, e.awsErrorDetails().errorCode());
+
+		// 스토리지 클래스와 내용은 그대로다
+		var head = client.headObject(h -> h.bucket(bucketName).key(key));
+		assertTrue(head.storageClass() == null || head.storageClass() == StorageClass.STANDARD,
+				String.valueOf(head.storageClassAsString()));
+		assertEquals(key, getBody(client.getObject(g -> g.bucket(bucketName).key(key))));
 	}
 
 	private static List<LifecycleRule> makeRules(int count) {
