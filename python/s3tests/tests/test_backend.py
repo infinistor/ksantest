@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import pytest
@@ -11,8 +13,8 @@ from botocore.exceptions import ClientError
 from s3tests.auth import aws4_signer_base as aws4
 from s3tests.auth.aws4_signer_auth_header import AWS4SignerForAuthorizationHeader
 from s3tests.data import backend_headers as bh
-from s3tests.data.http_result import HttpResult
 from s3tests.data import main_data as md
+from s3tests.data.http_result import HttpResult
 from s3tests.data.multipart_upload_data import MultipartUploadData, MultipartUploadV2Data
 from s3tests.test_base import DEFAULT_PART_SIZE, S3TestBase
 from s3tests.utils import checksum, net_utils, utils
@@ -1893,6 +1895,71 @@ class TestBackend(S3TestBase):
         assert len(response.get("Versions", [])) == 1
         self._assert_object_unchanged(client, bucket_name, key, version_id, before, key)
 
+    # 이동 중 경합 테스트의 오브젝트 크기. storagemove 가 충분히 오래 걸려 그 사이에 다른 요청이 끼어들 수 있어야 한다.
+    STORAGE_MOVE_RACE_SIZE = 256 * md.MB
+    # 이동과 다른 요청이 겹치지 않으면 다시 시도하는 횟수
+    STORAGE_MOVE_RACE_ATTEMPTS = 3
+    # storagemove 를 보낸 뒤 다른 요청을 보내기까지 기다리는 시간(초). GW 가 원본 메타를 읽은 뒤에 끼어들게 한다.
+    STORAGE_MOVE_RACE_DELAY_SECONDS = 0.5
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_delete_during_move(self):
+        """storagemove 가 진행되는 동안 같은 오브젝트를 지우면, 이동이 끝난 뒤에도 오브젝트가 다시 생기지 않는지 확인
+        (storagemove 응답은 404 여도 된다. GW 수정 전에는 이동이 지운 오브젝트를 GLACIER 로 다시 넣는다)"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 71)
+        key = "testBackendStorageMoveDeleteDuringMove"
+        data = bytes(self.STORAGE_MOVE_RACE_SIZE)
+
+        overlapped = False
+        for _ in range(self.STORAGE_MOVE_RACE_ATTEMPTS):
+            client.put_object(Bucket=bucket_name, Key=key, Body=data)
+            overlapped = self._run_during_storage_move(
+                bucket_name, key, lambda: client.delete_object(Bucket=bucket_name, Key=key)
+            )
+            if overlapped:
+                break
+        if not overlapped:
+            pytest.skip(f"storagemove 와 DeleteObject 가 {self.STORAGE_MOVE_RACE_ATTEMPTS}번 모두 겹치지 않았다")
+
+        # 지운 오브젝트가 다시 생기지 않는다
+        self.assert_client_error(lambda: client.head_object(Bucket=bucket_name, Key=key), 404, md.NO_SUCH_KEY)
+        response = client.list_object_versions(Bucket=bucket_name)
+        assert response.get("Versions", []) == [], str(response.get("Versions"))
+        assert response.get("DeleteMarkers", []) == []
+
+    @pytest.mark.tag("Lifecycle")
+    def test_backend_storage_move_overwrite_during_move(self):
+        """버전 관리 없는 버킷에서 storagemove 가 진행되는 동안 같은 키에 다른 내용을 올리면, 이동이 끝난 뒤 새 내용이 남는지 확인
+        (GW 수정 전에는 이동이 처음 읽은 옛 메타를 다시 넣어 새 내용을 덮어쓸 수 있다)"""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 72)
+        key = "testBackendStorageMoveOverwriteDuringMove"
+        data = bytes(self.STORAGE_MOVE_RACE_SIZE)
+        new_content = "new content"
+        new_etag = {}
+
+        def _overwrite():
+            new_etag["ETag"] = client.put_object(Bucket=bucket_name, Key=key, Body=new_content.encode("utf-8"))["ETag"]
+
+        overlapped = False
+        for _ in range(self.STORAGE_MOVE_RACE_ATTEMPTS):
+            client.put_object(Bucket=bucket_name, Key=key, Body=data)
+            overlapped = self._run_during_storage_move(bucket_name, key, _overwrite)
+            if overlapped:
+                break
+        if not overlapped:
+            pytest.skip(f"storagemove 와 PutObject 가 {self.STORAGE_MOVE_RACE_ATTEMPTS}번 모두 겹치지 않았다")
+
+        # 이동이 끝난 뒤에도 새로 올린 내용이 남는다
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        assert head["ETag"] == new_etag.get("ETag")
+        assert head["ContentLength"] == len(new_content)
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == new_content
+        assert len(client.list_object_versions(Bucket=bucket_name).get("Versions", [])) == 1
+
     # endregion
 
     def _get_backend_client(self, headers: dict):
@@ -1913,6 +1980,27 @@ class TestBackend(S3TestBase):
             client.delete_object(
                 Bucket=bucket_name, Key=item["Key"], VersionId=item["VersionId"], BypassGovernanceRetention=True
             )
+
+    def _run_during_storage_move(self, bucket_name: str, key: str, action) -> bool:
+        """storagemove(GLACIER) 를 다른 스레드에서 보내고, STORAGE_MOVE_RACE_DELAY_SECONDS 뒤 그때까지 응답이 없으면 action 을 실행한다.
+        action 이 storagemove 응답보다 먼저 끝났으면(이동 도중에 끼어들었으면) True 를 돌려준다."""
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            move = executor.submit(
+                self._backend_storage_move, bucket_name, key, self.STORAGE_MOVE_ARCHIVE_CLASS, None
+            )
+            time.sleep(self.STORAGE_MOVE_RACE_DELAY_SECONDS)
+            if move.done():
+                assert move.result() is not None, "storagemove 응답 없음"
+                return False
+            action()
+            overlapped = not move.done()
+            result = move.result(timeout=600)
+            assert result is not None, "storagemove 응답 없음"
+            assert 0 < result.status_code < 500, f"storagemove : {result.status_code} {result.message}"
+            return overlapped
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def _backend_storage_move(self, bucket_name: str, key: str, storage_class, version_id) -> HttpResult:
         """수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보낸다.

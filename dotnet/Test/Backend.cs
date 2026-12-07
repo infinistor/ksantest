@@ -2324,6 +2324,97 @@ namespace s3tests.Test
 			AssertObjectUnchanged(client, bucketName, key, versionId, before, key);
 		}
 
+		/// <summary>이동 중 경합 테스트의 오브젝트 크기. storagemove 가 충분히 오래 걸려 그 사이에 다른 요청이 끼어들 수 있어야 한다.</summary>
+		const int StorageMoveRaceSize = 256 * MainData.MB;
+		/// <summary>이동과 다른 요청이 겹치지 않으면 다시 시도하는 횟수</summary>
+		const int StorageMoveRaceAttempts = 3;
+		/// <summary>storagemove 를 보낸 뒤 다른 요청을 보내기까지 기다리는 시간. GW 가 원본 메타를 읽은 뒤에 끼어들게 한다.</summary>
+		const int StorageMoveRaceDelayMs = 500;
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "storagemove 가 진행되는 동안 같은 오브젝트를 지우면, 이동이 끝난 뒤에도 오브젝트가 다시 생기지 않는지 확인(storagemove 응답은 404 여도 된다. GW 수정 전에는 이동이 지운 오브젝트를 GLACIER 로 다시 넣는다)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveDeleteDuringMove()
+		{
+			TestId = 71;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveDeleteDuringMove";
+			var data = new byte[StorageMoveRaceSize];
+
+			var overlapped = false;
+			for (var attempt = 1; attempt <= StorageMoveRaceAttempts && !overlapped; attempt++)
+			{
+				client.PutObject(bucketName, key, byteBody: data);
+				overlapped = RunDuringStorageMove(bucketName, key, () => client.DeleteObject(bucketName, key));
+			}
+			Skip.IfNot(overlapped, $"storagemove 와 DeleteObject 가 {StorageMoveRaceAttempts}번 모두 겹치지 않았다");
+
+			// 지운 오브젝트가 다시 생기지 않는다
+			var e = Assert.Throws<AggregateException>(() => client.HeadObject(bucketName, key));
+			Assert.Equal(HttpStatusCode.NotFound, GetStatus(e));
+			var versions = client.ListVersions(bucketName).Versions ?? [];
+			Assert.True(GetVersions(versions).Count == 0, string.Join(", ", GetVersions(versions).Select(v => $"{v.Key}:{v.VersionId}:{v.StorageClass?.Value}")));
+			Assert.Empty(GetDeleteMarkers(versions));
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Lifecycle")]
+		[Trait(MainData.Explanation, "버전 관리 없는 버킷에서 storagemove 가 진행되는 동안 같은 키에 다른 내용을 올리면, 이동이 끝난 뒤 새 내용이 남는지 확인(GW 수정 전에는 이동이 처음 읽은 옛 메타를 다시 넣어 새 내용을 덮어쓸 수 있다)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendStorageMoveOverwriteDuringMove()
+		{
+			TestId = 72;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var key = "testBackendStorageMoveOverwriteDuringMove";
+			var data = new byte[StorageMoveRaceSize];
+			var newContent = "new content";
+			string newETag = null;
+
+			var overlapped = false;
+			for (var attempt = 1; attempt <= StorageMoveRaceAttempts && !overlapped; attempt++)
+			{
+				client.PutObject(bucketName, key, byteBody: data);
+				overlapped = RunDuringStorageMove(bucketName, key, () => newETag = client.PutObject(bucketName, key, body: newContent).ETag);
+			}
+			Skip.IfNot(overlapped, $"storagemove 와 PutObject 가 {StorageMoveRaceAttempts}번 모두 겹치지 않았다");
+
+			// 이동이 끝난 뒤에도 새로 올린 내용이 남는다
+			var head = client.HeadObject(bucketName, key);
+			Assert.Equal(newETag, head.ETag);
+			Assert.Equal(newContent.Length, head.ContentLength);
+			Assert.Equal(newContent, GetBody(client.GetObject(bucketName, key)));
+			Assert.Single(GetVersions(client.ListVersions(bucketName).Versions ?? []));
+		}
+
+		/// <summary>
+		/// storagemove(GLACIER) 를 다른 Task 에서 보내고, StorageMoveRaceDelayMs 뒤 그때까지 응답이 없으면 action 을 실행한다.
+		/// action 이 storagemove 응답보다 먼저 끝났으면(이동 도중에 끼어들었으면) true 를 돌려준다.
+		/// </summary>
+		bool RunDuringStorageMove(string bucketName, string key, Action action)
+		{
+			var move = System.Threading.Tasks.Task.Run(() => BackendStorageMove(bucketName, key, StorageMoveArchiveClass, null));
+			System.Threading.Thread.Sleep(StorageMoveRaceDelayMs);
+			if (move.IsCompleted)
+			{
+				Assert.NotNull(move.Result);
+				return false;
+			}
+			action();
+			var overlapped = !move.IsCompleted;
+			Assert.True(move.Wait(TimeSpan.FromMinutes(10)), "storagemove 응답 없음");
+			var result = move.Result;
+			Assert.NotNull(result);
+			Assert.True((int)result.StatusCode < 500, $"storagemove : {(int)result.StatusCode} {result.Message}");
+			return overlapped;
+		}
+
 		/// <summary>
 		/// 수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보낸다.
 		/// storageClass·versionId 가 null 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
@@ -2351,7 +2442,8 @@ namespace s3tests.Test
 			headers.Remove("Host");
 			headers.Add(BackendHeaders.HEADER_USER_AGENT, BackendHeaders.HEADER_USER_AGENT_LIFECYCLE);
 
-			using var httpClient = new HttpClient();
+			// 큰 오브젝트 이동은 기본 타임아웃(100초)을 넘길 수 있다
+			using var httpClient = new HttpClient() { Timeout = TimeSpan.FromMinutes(10) };
 			using var request = new HttpRequestMessage(HttpMethod.Post, endpoint) { Content = new ByteArrayContent([]) };
 			foreach (var header in headers)
 				request.Headers.TryAddWithoutValidation(header.Key, header.Value);

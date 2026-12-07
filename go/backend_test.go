@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1784,15 +1786,189 @@ func TestBackendStorageMoveDeleteMarker(t *testing.T) {
 	assertObjectUnchanged(t, s.client, bucket, key, versionID, before, key)
 }
 
+// storageMoveRaceSize는 이동 중 경합 테스트의 오브젝트 크기다. storagemove 가 충분히 오래 걸려 그 사이에 다른 요청이 끼어들 수 있어야 한다.
+const storageMoveRaceSize = 256 * backendMB
+
+// storageMoveRaceAttempts는 이동과 다른 요청이 겹치지 않으면 다시 시도하는 횟수다.
+const storageMoveRaceAttempts = 3
+
+// storageMoveRaceDelay는 storagemove 를 보낸 뒤 다른 요청을 보내기까지 기다리는 시간이다. GW 가 원본 메타를 읽은 뒤에 끼어들게 한다.
+const storageMoveRaceDelay = 500 * time.Millisecond
+
+// storageMoveRaceTimeout은 storagemove 응답을 기다리는 최대 시간이다 (Java 와 같은 10분). HTTP 클라이언트 타임아웃으로 건다.
+const storageMoveRaceTimeout = 10 * time.Minute
+
+// storageMoveRaceData는 경합 테스트가 올리는 256MB 본문이다. t.Parallel 로 두 테스트가 같이 돌아도 메모리를 한 번만 쓰도록
+// 처음 쓸 때 한 번 만들어 읽기 전용으로 함께 쓴다(요청마다 bytes.NewReader 로 감싼다).
+var storageMoveRaceData = sync.OnceValue(func() []byte { return make([]byte, storageMoveRaceSize) })
+
+// [Lifecycle] storagemove 가 진행되는 동안 같은 오브젝트를 지우면, 이동이 끝난 뒤에도 오브젝트가 다시 생기지 않는지 확인
+// (storagemove 응답은 404 여도 된다. GW 수정 전에는 이동이 지운 오브젝트를 GLACIER 로 다시 넣는다)
+func TestBackendStorageMoveDeleteDuringMove(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 71), "TestBackendStorageMoveDeleteDuringMove"
+	data := storageMoveRaceData()
+
+	overlapped := false
+	for attempt := 1; attempt <= storageMoveRaceAttempts && !overlapped; attempt++ {
+		if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(data)}); err != nil {
+			t.Fatal(err)
+		}
+		overlapped = runDuringStorageMove(t, s, bucket, key, func() {
+			if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if !overlapped {
+		t.Skipf("storagemove 와 DeleteObject 가 %d번 모두 겹치지 않았다", storageMoveRaceAttempts)
+	}
+
+	// 지운 오브젝트가 다시 생기지 않는다
+	_, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	if err == nil {
+		t.Fatal("HeadObject succeeded after delete, want 404")
+	}
+	var responseErr *smithyhttp.ResponseError
+	if !errors.As(err, &responseErr) || responseErr.HTTPStatusCode() != 404 {
+		t.Fatalf("HeadObject error=%v, want 404", err)
+	}
+	listed := listBackendVersions(t, s.client, bucket)
+	if len(listed.Versions) != 0 {
+		t.Fatalf("versions=%s, want none", describeBackendVersions(listed.Versions))
+	}
+	if len(listed.DeleteMarkers) != 0 {
+		t.Fatalf("deleteMarkers=%d, want 0", len(listed.DeleteMarkers))
+	}
+}
+
+// [Lifecycle] 버전 관리 없는 버킷에서 storagemove 가 진행되는 동안 같은 키에 다른 내용을 올리면, 이동이 끝난 뒤 새 내용이 남는지 확인
+// (GW 수정 전에는 이동이 처음 읽은 옛 메타를 다시 넣어 새 내용을 덮어쓸 수 있다)
+func TestBackendStorageMoveOverwriteDuringMove(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+
+	ctx := context.Background()
+	bucket, key := s.bucket(t, 72), "TestBackendStorageMoveOverwriteDuringMove"
+	data := storageMoveRaceData()
+	newContent := "new content"
+	var newETag string
+
+	overlapped := false
+	for attempt := 1; attempt <= storageMoveRaceAttempts && !overlapped; attempt++ {
+		if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(data)}); err != nil {
+			t.Fatal(err)
+		}
+		overlapped = runDuringStorageMove(t, s, bucket, key, func() {
+			newETag = aws.ToString(put(t, s, bucket, key, newContent, nil).ETag)
+		})
+	}
+	if !overlapped {
+		t.Skipf("storagemove 와 PutObject 가 %d번 모두 겹치지 않았다", storageMoveRaceAttempts)
+	}
+
+	// 이동이 끝난 뒤에도 새로 올린 내용이 남는다
+	head := headStorageMoveObject(t, s.client, bucket, key, "")
+	if aws.ToString(head.ETag) != newETag {
+		t.Fatalf("etag=%s, want %s", aws.ToString(head.ETag), newETag)
+	}
+	if aws.ToInt64(head.ContentLength) != int64(len(newContent)) {
+		t.Fatalf("contentLength=%d, want %d", aws.ToInt64(head.ContentLength), len(newContent))
+	}
+	if got := read(t, s, bucket, key); got != newContent {
+		t.Fatalf("body=%q, want %q", got, newContent)
+	}
+	if versions := listBackendVersions(t, s.client, bucket).Versions; len(versions) != 1 {
+		t.Fatalf("versions=%s, want 1", describeBackendVersions(versions))
+	}
+}
+
+// runDuringStorageMove는 storagemove(GLACIER) 를 다른 goroutine 에서 보내고, storageMoveRaceDelay 뒤 그때까지 응답이 없으면 action 을 실행한다.
+// action 이 storagemove 응답보다 먼저 끝났으면(이동 도중에 끼어들었으면) true 를 돌려준다.
+// storagemove 응답은 5xx 만 아니면 된다. action 은 테스트 goroutine 에서 돌므로 t.Fatal 을 써도 된다.
+func runDuringStorageMove(t *testing.T, s *suite, bucket, key string, action func()) bool {
+	t.Helper()
+	type moveResult struct {
+		status int
+		body   []byte
+		err    error
+	}
+	done := make(chan moveResult, 1)
+	go func() {
+		status, body, err := storageMoveRequest(s, bucket, key, aws.String(storageMoveArchiveClass), nil)
+		done <- moveResult{status, body, err}
+	}()
+	check := func(result moveResult) {
+		t.Helper()
+		if result.err != nil {
+			t.Fatalf("storagemove: %v", result.err)
+		}
+		if result.status >= 500 {
+			t.Fatalf("storagemove : %d %s", result.status, result.body)
+		}
+	}
+
+	select {
+	case result := <-done:
+		check(result)
+		t.Logf("storagemove 가 %v 안에 끝나 겹치지 않았다(status=%d)", storageMoveRaceDelay, result.status)
+		return false
+	case <-time.After(storageMoveRaceDelay):
+	}
+
+	// action 이 실패해 테스트가 끝나더라도 storagemove 응답까지는 기다린다(버킷 정리와 겹치지 않게).
+	// storagemove 요청은 storageMoveRaceTimeout 이 지나면 끊기므로 무한히 기다리지 않는다.
+	finished := false
+	defer func() {
+		if !finished {
+			<-done
+		}
+	}()
+	action()
+	var result moveResult
+	overlapped := true
+	select {
+	case result = <-done:
+		overlapped = false
+	default:
+		result = <-done
+	}
+	if !overlapped {
+		t.Logf("storagemove 가 action 보다 먼저 끝나 겹치지 않았다(status=%d)", result.status)
+	}
+	finished = true
+	check(result)
+	return overlapped
+}
+
 // backendStorageMove는 수명주기 송신기(KsanClient.storageMove)와 같이 Backend 헤더를 붙여 POST /{bucket}/{key}?storagemove 를 보내고
 // 상태 코드와 본문을 돌려준다. storageClass·versionID 가 nil 이면 해당 쿼리를 빼고, 빈 문자열이면 빈 값으로 보낸다.
 // 버전 ID 는 GW 가 읽는 versionId 로 보낸다(수명주기 KsanClient 는 VersionId 로 보내 GW 가 읽지 못한다).
 // SDK 에 없는 내부 API 라 Backend 사용자 키로 직접 SigV4 서명한다.
 func backendStorageMove(t *testing.T, s *suite, bucket, key string, storageClass, versionID *string) (int, []byte) {
 	t.Helper()
+	status, body, err := storageMoveRequest(s, bucket, key, storageClass, versionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status, body
+}
+
+// storageMoveRequest는 backendStorageMove 의 본체다. 다른 goroutine 에서도 부를 수 있도록 t 대신 error 를 돌려준다.
+// 큰 오브젝트 이동은 오래 걸릴 수 있어 요청 전체에 storageMoveRaceTimeout 을 건다.
+func storageMoveRequest(s *suite, bucket, key string, storageClass, versionID *string) (int, []byte, error) {
 	user := s.cfg.Backend
 	if user.AccessKey == "" || user.SecretKey == "" {
-		t.Fatal("config.ini의 Backend User 자격 증명을 설정하세요")
+		return 0, nil, errors.New("config.ini의 Backend User 자격 증명을 설정하세요")
 	}
 	query := "storagemove&encoding-type=url"
 	if storageClass != nil {
@@ -1803,7 +1979,7 @@ func backendStorageMove(t *testing.T, s *suite, bucket, key string, storageClass
 	}
 	request, err := http.NewRequest(http.MethodPost, policyObjectURL(s, bucket, key)+"?"+query, nil)
 	if err != nil {
-		t.Fatal(err)
+		return 0, nil, err
 	}
 	payloadHash := hex.EncodeToString(sha256Sum(nil))
 	request.Header.Set("X-Amz-Content-Sha256", payloadHash)
@@ -1812,11 +1988,22 @@ func backendStorageMove(t *testing.T, s *suite, bucket, key string, storageClass
 	credential := aws.Credentials{AccessKeyID: user.AccessKey, SecretAccessKey: user.SecretKey}
 	signer := v4.NewSigner(func(options *v4.SignerOptions) { options.DisableURIPathEscaping = true })
 	if err := signer.SignHTTP(context.Background(), credential, request, payloadHash, "s3", policyRegion(s), time.Now().UTC()); err != nil {
-		t.Fatal(err)
+		return 0, nil, err
 	}
 	// User-Agent 는 서명 대상이 아니다 (Java 와 같이 서명 뒤에 붙인다)
 	request.Header.Set("User-Agent", backendLifecycleHeaders["User-Agent"])
-	return sendPolicyRequest(t, request)
+	client := insecureHTTPClient()
+	client.Timeout = storageMoveRaceTimeout
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		return 0, nil, err
+	}
+	return response.StatusCode, body, nil
 }
 
 // assertStorageMoveStatus는 storagemove 요청의 상태 코드가 기대값인지 확인한다.
