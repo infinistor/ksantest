@@ -13,6 +13,7 @@ package org.example.test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -582,5 +583,45 @@ public class DeleteObjects extends TestBase {
 		var getResponse = client.getObject(bucketName, key);
 		assertEquals(versionId, getResponse.getObjectMetadata().getVersionId());
 		getBody(getResponse.getObjectContent());
+	}
+
+	@Test
+	@Tag("Version")
+	public void testDeleteObjectsRemoveDeleteMarker() {
+		var removed = "removed";
+		var created = "created";
+		var client = getClient();
+		var bucketName = createBucket(client, 34);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningConfiguration.ENABLED);
+		var versionId = client.putObject(bucketName, removed, "content").getVersionId();
+		client.putObject(bucketName, created, "content");
+		client.deleteObject(bucketName, removed);
+		var markers = getDeleteMarkers(client.listVersions(bucketName, "").getVersionSummaries());
+		assertEquals(1, markers.size());
+		var markerId = markers.get(0).getVersionId();
+
+		// 마커를 versionId 로 지우면 삭제(VersionId = DeleteMarkerVersionId = 마커 ID), versionId 없는 키는 새 마커 생성
+		var response = client.deleteObjects(new DeleteObjectsRequest(bucketName)
+				.withKeys(List.of(new KeyVersion(removed, markerId), new KeyVersion(created))));
+		assertEquals(2, response.getDeletedObjects().size());
+		for (var deleted : response.getDeletedObjects()) {
+			assertEquals(true, deleted.isDeleteMarker(), deleted.getKey());
+			if (removed.equals(deleted.getKey())) {
+				assertEquals(markerId, deleted.getVersionId());
+				assertEquals(markerId, deleted.getDeleteMarkerVersionId());
+			} else {
+				assertEquals(created, deleted.getKey());
+				assertNull(deleted.getVersionId());
+				assertNotNull(deleted.getDeleteMarkerVersionId());
+			}
+		}
+
+		// 지운 마커 대신 이전 버전이 다시 보이고, 남은 마커는 새로 만든 하나뿐이다
+		var getResponse = client.getObject(bucketName, removed);
+		assertEquals(versionId, getResponse.getObjectMetadata().getVersionId());
+		getBody(getResponse.getObjectContent());
+		markers = getDeleteMarkers(client.listVersions(bucketName, "").getVersionSummaries());
+		assertEquals(1, markers.size());
+		assertEquals(created, markers.get(0).getKey());
 	}
 }

@@ -366,4 +366,14 @@ class DeleteObjects {
 		test.testDeleteObjectRemoveDeleteMarker();
 		testV2.testDeleteObjectRemoveDeleteMarker();
 	}
+
+	/**
+	 * DeleteObjects 로 삭제 마커를 versionId 지정해 지우면 마커 생성이 아니라 삭제로 응답하는지 확인
+	 */
+	@Test
+	@Tag("Version")
+	void testDeleteObjectsRemoveDeleteMarker() {
+		test.testDeleteObjectsRemoveDeleteMarker();
+		testV2.testDeleteObjectsRemoveDeleteMarker();
+	}
 }
