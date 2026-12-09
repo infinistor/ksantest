@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -39,22 +38,21 @@ def main() -> int:
         print(f"Error: expected JUnit XML at {junit_xml}", file=sys.stderr)
         return 1
 
-    xunit_dir = repo_root / "xunit-to-html"
-    result_xml = xunit_dir / "Result_python.xml"
-    shutil.copyfile(junit_xml, result_xml)
-
+    report_html = repo_root / "reports" / "Result_python.html"
     subprocess.run(
         [
-            "java",
-            "-jar",
-            str(xunit_dir / "saxon9he.jar"),
-            f"-o:{xunit_dir / 'Result_python.html'}",
-            f"-s:{result_xml}",
-            f"-xsl:{xunit_dir / 'xunit_to_html.xsl'}",
+            sys.executable,
+            str(repo_root / "scripts" / "junit_to_html.py"),
+            "-o",
+            str(report_html),
+            "--name",
+            "python",
+            "--known-failures",
+            str(root / "known-failures.txt"),
+            str(junit_xml),
         ],
         check=True,
     )
-    print(f"Report: {xunit_dir / 'Result_python.html'}")
     return 0
 
 

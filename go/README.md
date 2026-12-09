@@ -1,12 +1,11 @@
 # S3 compatibility test for Go
 
-Java `testV2`와 Python 포트를 기준으로 AWS SDK for Go v2로 작성한 S3 호환성 테스트 스위트입니다. Java/Python과 동일한 INI 및 `xunit-to-html` 리포트 흐름을 사용합니다.
+Java `testV2`와 Python 포트를 기준으로 AWS SDK for Go v2로 작성한 S3 호환성 테스트 스위트입니다. Java/Python과 동일한 INI 및 `scripts/junit_to_html.py` 리포트 흐름을 사용합니다.
 
 ## 구동환경
 
 - Go 1.25 이상
-- HTML 리포트용 Java 8 이상
-- 저장소의 `xunit-to-html/saxon9he.jar`
+- HTML 리포트용 Python 3
 
 ## 설정
 
@@ -48,8 +47,8 @@ GO_TEST_PARALLEL=8 ./start.sh awstests
 
 결과 파일:
 
-- JUnit XML: `xunit-to-html/Result_go.xml`
-- HTML: `xunit-to-html/Result_go.html`
+- JUnit XML: `reports/Result_go.xml`
+- HTML: `reports/Result_go.html`
 
 (`test-results.json`은 리포트 생성용 임시 파일이며, 종료 시 삭제됩니다.)
 
@@ -72,15 +71,11 @@ Python 및 Java 실행 스크립트와 동일하게 설정, 테스트 클래스,
 
 Go는 Java와 같이 **클래스(파일)당 시나리오=최상위 `TestXxx` 함수 1:1**입니다. 위 명령은 `TestBucketCreateNamingBadIp` 같은 `go test -run` 대상으로 변환됩니다. 패키지 전역 이름 충돌이 있는 일부 케이스만 충돌한 쪽에 클래스 접두사를 붙입니다(예: `ListObjectsVersions`의 `TestListObjectsVersionsVersioningObjListMarker`, `DeleteObjects`의 `TestDeleteObjectsVersioningMultiObjectDeleteWithMarker`).
 
-## HTML 리포트 준비
+## HTML 리포트
 
-`xunit-to-html`은 저장소 루트의 Git submodule입니다.
-
-```powershell
-git submodule update --init --recursive
-```
-
-일반 `git pull` 이후 submodule이 비어 있다면 위 명령을 다시 실행합니다.
+- 생성기: `scripts/junit_to_html.py` (Python 3 표준 라이브러리만 사용)
+- CSS·JS 가 HTML 안에 들어 있어 외부 네트워크 없이도 그대로 열립니다.
+- 알려진 실패: 이 폴더에 `known-failures.txt` 를 두면(한 줄에 테스트 하나, `#` 주석 가능) 해당 실패는 "Known failure" 로 따로 표시됩니다. 파일이 없으면 무시합니다.
 
 ## 프로젝트 구조
 
@@ -99,6 +94,6 @@ go/
 
 동일한 INI로 세 스위트를 실행한 뒤 공용 HTML 리포트를 비교합니다.
 
-- Java: `java/start.ps1` → `xunit-to-html/Result_java.html`
-- Python: `python/start.ps1` → `xunit-to-html/Result_python.html`
-- Go: `go/start.ps1` → `xunit-to-html/Result_go.html`
+- Java: `java/start.ps1` → `reports/Result_java.html`
+- Python: `python/start.ps1` → `reports/Result_python.html`
+- Go: `go/start.ps1` → `reports/Result_go.html`

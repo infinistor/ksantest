@@ -1,12 +1,12 @@
 # S3 compatibility test for .NET
 
 아마존 S3 API를 사용해 S3 호환 구현의 기능을 점검하는 테스트입니다.
-[xunit-to-html](https://github.com/Zir0-93/xunit-to-html)로 HTML 리포트를 생성합니다.
+`scripts/junit_to_html.py` 로 HTML 리포트를 생성합니다.
 
 ## 구동환경
 
 - **.NET 9** 이상 (`s3tests.csproj` `TargetFramework` 참고)
-- HTML 리포트용: Java 8+, `xunit-to-html/saxon9he.jar`
+- HTML 리포트용: Python 3
 
 ## 환경 구성 (Windows)
 
@@ -66,7 +66,7 @@ cd dotnet
 ./start.sh 11.151
 ```
 
-리포트: `../xunit-to-html/Result_dotnet.html`
+리포트: `../reports/Result_dotnet.html`
 
 ### 단일 테스트 (클래스/메서드)
 
@@ -89,9 +89,7 @@ cd dotnet
 $env:S3TESTS_INI = "$PWD\config.ini"
 dotnet build s3tests.csproj -clp:ErrorsOnly
 dotnet test s3tests.csproj --no-build --logger "junit;LogFilePath=$PWD\TestResults\junit.xml"
-Copy-Item TestResults\junit.xml ..\xunit-to-html\Result_dotnet.xml -Force
-cd ..\xunit-to-html
-java -jar saxon9he.jar -o:Result_dotnet.html -s:Result_dotnet.xml -xsl:xunit_to_html.xsl
+python ..\scripts\junit_to_html.py -o ..\reports\Result_dotnet.html --name dotnet TestResults\junit.xml
 ```
 
 #### Linux
@@ -101,21 +99,12 @@ cd dotnet
 export S3TESTS_INI="$PWD/config.ini"
 dotnet build s3tests.csproj -clp:ErrorsOnly
 dotnet test s3tests.csproj --no-build --logger "junit;LogFilePath=$PWD/TestResults/junit.xml"
-cp TestResults/junit.xml ../xunit-to-html/Result_dotnet.xml
-cd ../xunit-to-html
-java -jar saxon9he.jar -o:Result_dotnet.html -s:Result_dotnet.xml -xsl:xunit_to_html.xsl
+python3 ../scripts/junit_to_html.py -o ../reports/Result_dotnet.html --name dotnet TestResults/junit.xml
 ```
 
 ## 테스트 결과 레포트
 
-- 도구: [xunit-to-html](https://github.com/Zir0-93/xunit-to-html) (저장소 루트의 Git submodule)
-- 결과 파일: `../xunit-to-html/Result_dotnet.html`
-- **사전 준비**
-  - submodule 초기화: 일반 `git pull`만으로는 `xunit-to-html` 내용이 받아지지 않습니다.
-
-    ```powershell
-    git submodule update --init --recursive
-    ```
-
-    pull 때 함께 받으려면 `git pull --recurse-submodules`, 또는 pull 후 위 명령을 다시 실행합니다.
-  - `xunit-to-html/saxon9he.jar` 필요
+- 결과 파일: `../reports/Result_dotnet.html`
+- 생성기: `scripts/junit_to_html.py` (Python 3 표준 라이브러리만 사용)
+- CSS·JS 가 HTML 안에 들어 있어 외부 네트워크 없이도 그대로 열립니다.
+- 알려진 실패: 이 폴더에 `known-failures.txt` 를 두면(한 줄에 테스트 하나, `#` 주석 가능) 해당 실패는 "Known failure" 로 따로 표시됩니다. 파일이 없으면 무시합니다.

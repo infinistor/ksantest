@@ -16,7 +16,8 @@ fi
 
 export S3TESTS_INI="$PWD/$INI_FILE"
 
-rm -f TestResults/junit.xml ../xunit-to-html/Result_dotnet.xml ../xunit-to-html/Result_dotnet.html
+PYTHON_BIN="$(command -v python3 || command -v python)" || { echo "Python 3 is required for the HTML report."; exit 1; }
+rm -f TestResults/junit.xml ../reports/Result_dotnet.html
 
 dotnet build s3tests.csproj -clp:ErrorsOnly
 if [ $? -ne 0 ]; then
@@ -34,8 +35,7 @@ if [ ! -f TestResults/junit.xml ]; then
     exit $TEST_EXIT
 fi
 
-cp TestResults/junit.xml ../xunit-to-html/Result_dotnet.xml
-cd ../xunit-to-html || exit 1
-java -jar saxon9he.jar -o:Result_dotnet.html -s:Result_dotnet.xml -xsl:xunit_to_html.xsl
+"$PYTHON_BIN" ../scripts/junit_to_html.py -o ../reports/Result_dotnet.html --name dotnet \
+    --known-failures known-failures.txt TestResults/junit.xml
 
 exit $TEST_EXIT

@@ -22,14 +22,14 @@ fi
 
 export S3TESTS_INI="${INI_FILE}"
 GO_TEST_PARALLEL="${GO_TEST_PARALLEL:-4}"
-XUNIT_DIR="$(cd .. && pwd)/xunit-to-html"
-XML_PATH="${XUNIT_DIR}/Result_go.xml"
-HTML_PATH="${XUNIT_DIR}/Result_go.html"
-SAXON_JAR="${XUNIT_DIR}/saxon9he.jar"
-XSL_FILE="${XUNIT_DIR}/xunit_to_html.xsl"
+REPO_ROOT="$(cd .. && pwd)"
+REPORT_SCRIPT="${REPO_ROOT}/scripts/junit_to_html.py"
+XML_PATH="${REPO_ROOT}/reports/Result_go.xml"
+HTML_PATH="${REPO_ROOT}/reports/Result_go.html"
 
-[[ -f "${SAXON_JAR}" ]] || { echo "Saxon not found: ${SAXON_JAR}" >&2; exit 1; }
-command -v java >/dev/null 2>&1 || { echo "Java not found. Java 8+ is required for HTML report generation." >&2; exit 1; }
+PYTHON_BIN="$(command -v python3 || command -v python || true)"
+[[ -n "${PYTHON_BIN}" ]] || { echo "Python not found. Python 3 is required for HTML report generation." >&2; exit 1; }
+mkdir -p "${REPO_ROOT}/reports"
 rm -f test-results.json "${XML_PATH}" "${HTML_PATH}"
 
 echo "Config : ${S3TESTS_INI}"
@@ -58,11 +58,8 @@ if [[ "${REPORT_EXIT}" -ne 0 ]]; then
   echo "JUnit XML generation failed with exit code ${REPORT_EXIT}" >&2
   exit "${REPORT_EXIT}"
 fi
-(
-  cd "${XUNIT_DIR}"
-  java -jar "${SAXON_JAR}" -o:Result_go.html -s:Result_go.xml -xsl:"${XSL_FILE}"
-)
-echo "Report: ${HTML_PATH}"
+"${PYTHON_BIN}" "${REPORT_SCRIPT}" -o "${HTML_PATH}" --name go \
+  --known-failures known-failures.txt "${XML_PATH}"
 
 if command -v xdg-open >/dev/null 2>&1; then
   xdg-open "${HTML_PATH}" >/dev/null 2>&1 || true

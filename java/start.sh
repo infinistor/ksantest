@@ -6,8 +6,14 @@ else
     INI_FILE="config.ini"
 fi
 
+cd "$(dirname "$0")" || exit 1
+PYTHON_BIN="$(command -v python3 || command -v python)"
+rm -f ../reports/Result_java.html
+
 mvn clean
 mvn test surefire-report:report "-Ds3tests.ini=$INI_FILE"
-python ../scripts/merge_junit_results.py ./target/results/*.xml > ../xunit-to-html/Result_java.xml
-cd ../xunit-to-html
-java -jar saxon9he.jar -o:Result_java.html -s:Result_java.xml -xsl:xunit_to_html.xsl
+TEST_EXIT=$?
+
+"$PYTHON_BIN" ../scripts/junit_to_html.py -o ../reports/Result_java.html --name java     --known-failures known-failures.txt ./target/results/*.xml
+
+exit $TEST_EXIT
