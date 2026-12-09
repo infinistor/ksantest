@@ -321,12 +321,12 @@ namespace s3tests.Test
 			CheckHeadBucketUsage(client, bucketName, sizes.Count - 1, total - sizes["d"], "객체 1개 삭제 뒤");
 		}
 
-		/// <summary>HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인</summary>
+		/// <summary>HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 2분 기다리며 확인</summary>
 		static void CheckHeadBucketUsage(S3Client client, string bucketName, long objectCount, long bytesUsed, string step)
 		{
 			var expected = $"{objectCount}/{bytesUsed}";
 			string actual = null;
-			for (var i = 0; i < 30; i++)
+			for (var i = 0; i < 120; i++)
 			{
 				client.HeadBucket(bucketName);
 				var headers = client.GetRawResponseHeaders();

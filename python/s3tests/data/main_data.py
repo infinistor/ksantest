@@ -90,5 +90,5 @@ ALL_USERS = "http://acs.amazonaws.com/groups/global/AllUsers" #NOSONAR
 AUTHENTICATED_USERS = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers" #NOSONAR
 
 # KSAN HeadBucket 응답의 버킷 객체 수·사용량(바이트)
-KSAN_BUCKET_OBJECT_COUNT = "x-ksan-bucket-object-count"
-KSAN_BUCKET_BYTES_USED = "x-ksan-bucket-bytes-used"
+KSAN_BUCKET_OBJECT_COUNT = "x-ksan-filecount"
+KSAN_BUCKET_BYTES_USED = "x-ksan-usedsize"

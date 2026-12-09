@@ -261,7 +261,7 @@ public class ListBuckets extends TestBase {
 	/**
 	 * [KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인.
 	 * 빈 버킷은 0/0, 크기가 다른 객체 3개를 올리면 3/합계, 하나를 지우면 2/남은 합계여야 한다.
-	 * 사용량 집계가 비동기일 수 있어 값이 맞을 때까지 잠시 기다린다.
+	 * GW 가 1분 주기로 집계해 반영이 늦으므로(11.151: 업로드 13초·삭제 60초 뒤) 값이 맞을 때까지 최대 2분 기다린다.
 	 */
 	@Test
 	@Tag("Metadata")
@@ -284,12 +284,12 @@ public class ListBuckets extends TestBase {
 	}
 
 	/**
-	 * HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인
+	 * HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 2분 기다리며 확인
 	 */
 	void checkHeadBucketUsage(S3Client client, String bucketName, long objectCount, long bytesUsed, String step) {
 		var expected = objectCount + "/" + bytesUsed;
 		String actual = null;
-		for (var i = 0; i < 30; i++) {
+		for (var i = 0; i < 120; i++) {
 			var response = client.headBucket(h -> h.bucket(bucketName)).sdkHttpResponse();
 			actual = response.firstMatchingHeader(MainData.KSAN_BUCKET_OBJECT_COUNT).orElse(null) + "/"
 					+ response.firstMatchingHeader(MainData.KSAN_BUCKET_BYTES_USED).orElse(null);

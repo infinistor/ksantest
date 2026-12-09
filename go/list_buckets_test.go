@@ -267,13 +267,13 @@ func TestListBucketsAltUser(t *testing.T) {
 
 // KSAN HeadBucket 응답의 버킷 객체 수·사용량(바이트) 헤더
 const (
-	ksanBucketObjectCountHeader = "x-ksan-bucket-object-count"
-	ksanBucketBytesUsedHeader   = "x-ksan-bucket-bytes-used"
+	ksanBucketObjectCountHeader = "x-ksan-filecount"
+	ksanBucketBytesUsedHeader   = "x-ksan-usedsize"
 )
 
 // TestHeadBucketUsage는 [KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인한다.
 // 빈 버킷은 0/0, 크기가 다른 객체 3개를 올리면 3/합계, 하나를 지우면 2/남은 합계여야 한다.
-// 사용량 집계가 비동기일 수 있어 값이 맞을 때까지 잠시 기다린다.
+// GW 가 1분 주기로 집계해 반영이 늦으므로(11.151: 업로드 13초·삭제 60초 뒤) 값이 맞을 때까지 최대 2분 기다린다.
 func TestHeadBucketUsage(t *testing.T) {
 	t.Parallel()
 
@@ -299,12 +299,12 @@ func TestHeadBucketUsage(t *testing.T) {
 	checkHeadBucketUsage(t, s, bucket, int64(len(sizes)-1), total-int64(sizes["d"]), "객체 1개 삭제 뒤")
 }
 
-// checkHeadBucketUsage는 HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인한다.
+// checkHeadBucketUsage는 HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 2분 기다리며 확인한다.
 func checkHeadBucketUsage(t *testing.T, s *suite, bucket string, objectCount, bytesUsed int64, step string) {
 	t.Helper()
 	want := fmt.Sprintf("%d/%d", objectCount, bytesUsed)
 	var got string
-	for range 30 {
+	for range 120 {
 		out, err := s.client.HeadBucket(context.Background(), &s3.HeadBucketInput{Bucket: aws.String(bucket)})
 		if err != nil {
 			t.Fatalf("%s HeadBucket: %v", step, err)

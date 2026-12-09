@@ -122,7 +122,7 @@ public class MainData {
 	public static final String AUTHENTICATED_USERS = "http://acs.amazonaws.com/groups/global/AuthenticatedUsers";
 
 	/** KSAN HeadBucket 응답의 버킷 객체 수 */
-	public static final String KSAN_BUCKET_OBJECT_COUNT = "x-ksan-bucket-object-count";
+	public static final String KSAN_BUCKET_OBJECT_COUNT = "x-ksan-filecount";
 	/** KSAN HeadBucket 응답의 버킷 사용량(바이트) */
-	public static final String KSAN_BUCKET_BYTES_USED = "x-ksan-bucket-bytes-used";
+	public static final String KSAN_BUCKET_BYTES_USED = "x-ksan-usedsize";
 }
