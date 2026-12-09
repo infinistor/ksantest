@@ -69,7 +69,6 @@ public class MainData {
 	public static final String INVALID_REQUEST = "InvalidRequest";
 	public static final String BAD_DIGEST = "BadDigest";
 	public static final String MALFORMED_XML = "MalformedXML";
-	public static final String INVALID_OBJECT_STATE = "InvalidObjectState";
 	public static final String MALFORMED_ACL_ERROR = "MalformedACLError";
 	public static final String INVALID_RANGE = "InvalidRange";
 	public static final String ENTITY_TOO_SMALL = "EntityTooSmall";

@@ -68,7 +68,6 @@ namespace s3tests
 		public const string MALFORMED_ACL_ERROR = "MalformedACLError";
 		public const string INVALID_REQUEST = "InvalidRequest";
 		public const string MALFORMED_XML = "MalformedXML";
-		public const string INVALID_OBJECT_STATE = "InvalidObjectState";
 		public const string INVALID_RANGE = "InvalidRange";
 		public const string ENTITY_TOO_SMALL = "EntityTooSmall";
 		public const string ENTITY_TOO_LARGE = "EntityTooLarge";
