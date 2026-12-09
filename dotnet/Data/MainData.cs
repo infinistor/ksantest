@@ -115,5 +115,10 @@ namespace s3tests
 		public const string UNEXPECTED_CONTENT = "UnexpectedContent";
 		public const string MISSING_SECURITY_HEADER = "MissingSecurityHeader";
 		#endregion
+
+		/// <summary>KSAN HeadBucket 응답의 버킷 객체 수</summary>
+		public const string KSAN_BUCKET_OBJECT_COUNT = "x-ksan-bucket-object-count";
+		/// <summary>KSAN HeadBucket 응답의 버킷 사용량(바이트)</summary>
+		public const string KSAN_BUCKET_BYTES_USED = "x-ksan-bucket-bytes-used";
 	}
 }

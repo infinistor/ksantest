@@ -11,6 +11,7 @@
 using s3tests.Utils;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using Xunit;
 
@@ -294,6 +295,47 @@ namespace s3tests.Test
 			// 다른 사용자의 목록에는 내 버킷이 나오지 않는다
 			var response = altClient.ListBuckets(prefix: bucketName);
 			Assert.Empty(response.Buckets ?? []);
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "ListBuckets")]
+		[Trait(MainData.Minor, "Metadata")]
+		[Trait(MainData.Explanation, "[KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인. 빈 버킷 0/0, 객체 3개 업로드 뒤 3/합계, 1개 삭제 뒤 2/남은 합계")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestHeadBucketUsage()
+		{
+			TestId = 17;
+			SkipIfAws();
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			CheckHeadBucketUsage(client, bucketName, 0, 0, "빈 버킷");
+
+			var sizes = new Dictionary<string, int> { ["a"] = 1, ["b/c"] = 1024, ["d"] = 5 * MainData.MB };
+			foreach (var (key, size) in sizes)
+				client.PutObject(bucketName, key, body: S3Utils.RandomTextToLong(size));
+			long total = sizes.Values.Sum(v => (long)v);
+			CheckHeadBucketUsage(client, bucketName, sizes.Count, total, "객체 3개 업로드 뒤");
+
+			client.DeleteObject(bucketName, "d");
+			CheckHeadBucketUsage(client, bucketName, sizes.Count - 1, total - sizes["d"], "객체 1개 삭제 뒤");
+		}
+
+		/// <summary>HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인</summary>
+		static void CheckHeadBucketUsage(S3Client client, string bucketName, long objectCount, long bytesUsed, string step)
+		{
+			var expected = $"{objectCount}/{bytesUsed}";
+			string actual = null;
+			for (var i = 0; i < 30; i++)
+			{
+				client.HeadBucket(bucketName);
+				var headers = client.GetRawResponseHeaders();
+				string Get(string name) => headers.FirstOrDefault(h => string.Equals(h.Key, name, StringComparison.OrdinalIgnoreCase)).Value;
+				actual = $"{Get(MainData.KSAN_BUCKET_OBJECT_COUNT)}/{Get(MainData.KSAN_BUCKET_BYTES_USED)}";
+				if (actual == expected) return;
+				Delay(1000);
+			}
+			Assert.Fail($"{step} HeadBucket {MainData.KSAN_BUCKET_OBJECT_COUNT}/{MainData.KSAN_BUCKET_BYTES_USED}: 기대 {expected}, 실제 {actual}");
 		}
 	}
 }

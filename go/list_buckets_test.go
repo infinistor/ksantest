@@ -7,8 +7,10 @@ import (
 	"slices"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"ksantest/go-s3tests/internal/testconfig"
@@ -261,6 +263,63 @@ func TestListBucketsAltUser(t *testing.T) {
 	if len(out.Buckets) != 0 {
 		t.Fatalf("buckets = %v, want empty", bucketNames(out))
 	}
+}
+
+// KSAN HeadBucket 응답의 버킷 객체 수·사용량(바이트) 헤더
+const (
+	ksanBucketObjectCountHeader = "x-ksan-bucket-object-count"
+	ksanBucketBytesUsedHeader   = "x-ksan-bucket-bytes-used"
+)
+
+// TestHeadBucketUsage는 [KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인한다.
+// 빈 버킷은 0/0, 크기가 다른 객체 3개를 올리면 3/합계, 하나를 지우면 2/남은 합계여야 한다.
+// 사용량 집계가 비동기일 수 있어 값이 맞을 때까지 잠시 기다린다.
+func TestHeadBucketUsage(t *testing.T) {
+	t.Parallel()
+
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("KSAN 확장 헤더라 AWS 에서는 건너뜀")
+	}
+	bucket := s.bucket(t, 17)
+
+	checkHeadBucketUsage(t, s, bucket, 0, 0, "빈 버킷")
+
+	sizes := map[string]int{"a": 1, "b/c": 1024, "d": 5 * 1024 * 1024}
+	var total int64
+	for key, size := range sizes {
+		put(t, s, bucket, key, string(randomTextToLong(size)), nil)
+		total += int64(size)
+	}
+	checkHeadBucketUsage(t, s, bucket, int64(len(sizes)), total, "객체 3개 업로드 뒤")
+
+	if _, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String("d")}); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	checkHeadBucketUsage(t, s, bucket, int64(len(sizes)-1), total-int64(sizes["d"]), "객체 1개 삭제 뒤")
+}
+
+// checkHeadBucketUsage는 HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인한다.
+func checkHeadBucketUsage(t *testing.T, s *suite, bucket string, objectCount, bytesUsed int64, step string) {
+	t.Helper()
+	want := fmt.Sprintf("%d/%d", objectCount, bytesUsed)
+	var got string
+	for range 30 {
+		out, err := s.client.HeadBucket(context.Background(), &s3.HeadBucketInput{Bucket: aws.String(bucket)})
+		if err != nil {
+			t.Fatalf("%s HeadBucket: %v", step, err)
+		}
+		raw, ok := awsmiddleware.GetRawResponse(out.ResultMetadata).(*smithyhttp.Response)
+		if !ok || raw == nil {
+			t.Fatal("HeadBucket 응답의 HTTP 헤더를 얻지 못했다")
+		}
+		got = raw.Header.Get(ksanBucketObjectCountHeader) + "/" + raw.Header.Get(ksanBucketBytesUsedHeader)
+		if got == want {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("%s HeadBucket %s/%s = %s, want %s", step, ksanBucketObjectCountHeader, ksanBucketBytesUsedHeader, got, want)
 }
 
 // HEAD 요청은 응답 본문이 없어 에러 코드 대신 상태 코드만 확인한다.

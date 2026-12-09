@@ -16,8 +16,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.util.ArrayList;
+import java.util.Map;
 
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
@@ -27,6 +29,8 @@ import org.junit.jupiter.api.Test;
 import org.apache.commons.lang3.StringUtils;
 
 import software.amazon.awssdk.awscore.exception.AwsServiceException;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.ListBucketsRequest;
 
 public class ListBuckets extends TestBase {
@@ -252,5 +256,48 @@ public class ListBuckets extends TestBase {
 		// 다른 사용자의 목록에는 내 버킷이 나오지 않는다
 		var response = altClient.listBuckets(l -> l.prefix(bucketName));
 		assertEquals(0, response.buckets().size());
+	}
+
+	/**
+	 * [KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인.
+	 * 빈 버킷은 0/0, 크기가 다른 객체 3개를 올리면 3/합계, 하나를 지우면 2/남은 합계여야 한다.
+	 * 사용량 집계가 비동기일 수 있어 값이 맞을 때까지 잠시 기다린다.
+	 */
+	@Test
+	@Tag("Metadata")
+	public void testHeadBucketUsage() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var bucketName = createBucket(client, 17);
+
+		checkHeadBucketUsage(client, bucketName, 0, 0, "빈 버킷");
+
+		var sizes = Map.of("a", 1, "b/c", 1024, "d", 5 * MainData.MB);
+		for (var entry : sizes.entrySet())
+			client.putObject(p -> p.bucket(bucketName).key(entry.getKey()),
+					RequestBody.fromString(Utils.randomTextToLong(entry.getValue())));
+		var total = sizes.values().stream().mapToLong(Integer::longValue).sum();
+		checkHeadBucketUsage(client, bucketName, sizes.size(), total, "객체 3개 업로드 뒤");
+
+		client.deleteObject(d -> d.bucket(bucketName).key("d"));
+		checkHeadBucketUsage(client, bucketName, sizes.size() - 1, total - sizes.get("d"), "객체 1개 삭제 뒤");
+	}
+
+	/**
+	 * HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인
+	 */
+	void checkHeadBucketUsage(S3Client client, String bucketName, long objectCount, long bytesUsed, String step) {
+		var expected = objectCount + "/" + bytesUsed;
+		String actual = null;
+		for (var i = 0; i < 30; i++) {
+			var response = client.headBucket(h -> h.bucket(bucketName)).sdkHttpResponse();
+			actual = response.firstMatchingHeader(MainData.KSAN_BUCKET_OBJECT_COUNT).orElse(null) + "/"
+					+ response.firstMatchingHeader(MainData.KSAN_BUCKET_BYTES_USED).orElse(null);
+			if (expected.equals(actual))
+				return;
+			delay(1000);
+		}
+		assertEquals(expected, actual, String.format("%s HeadBucket %s/%s", step, MainData.KSAN_BUCKET_OBJECT_COUNT,
+				MainData.KSAN_BUCKET_BYTES_USED));
 	}
 }

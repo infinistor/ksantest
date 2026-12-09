@@ -194,3 +194,35 @@ class TestListBuckets(S3TestBase):
         # 다른 사용자의 목록에는 내 버킷이 나오지 않는다
         response = alt_client.list_buckets(Prefix=bucket_name)
         assert len(response.get("Buckets", [])) == 0
+
+    @pytest.mark.tag("Metadata")
+    def test_head_bucket_usage(self):
+        """[KSAN] HeadBucket 응답 헤더로 버킷의 객체 수·사용량(바이트)을 돌려주는지 확인.
+        빈 버킷은 0/0, 크기가 다른 객체 3개를 올리면 3/합계, 하나를 지우면 2/남은 합계여야 한다.
+        사용량 집계가 비동기일 수 있어 값이 맞을 때까지 잠시 기다린다."""
+        self.skip_if_aws()
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 17)
+
+        self._check_head_bucket_usage(client, bucket_name, 0, 0, "빈 버킷")
+
+        sizes = {"a": 1, "b/c": 1024, "d": 5 * md.MB}
+        for key, size in sizes.items():
+            client.put_object(Bucket=bucket_name, Key=key, Body=utils.random_text_to_long(size))
+        total = sum(sizes.values())
+        self._check_head_bucket_usage(client, bucket_name, len(sizes), total, "객체 3개 업로드 뒤")
+
+        client.delete_object(Bucket=bucket_name, Key="d")
+        self._check_head_bucket_usage(client, bucket_name, len(sizes) - 1, total - sizes["d"], "객체 1개 삭제 뒤")
+
+    def _check_head_bucket_usage(self, client, bucket_name: str, object_count: int, bytes_used: int, step: str) -> None:
+        """HeadBucket 응답의 객체 수·사용량 헤더가 기대값이 될 때까지 최대 30초 기다리며 확인"""
+        want = f"{object_count}/{bytes_used}"
+        got = None
+        for _ in range(30):
+            headers = client.head_bucket(Bucket=bucket_name)["ResponseMetadata"]["HTTPHeaders"]
+            got = f"{headers.get(md.KSAN_BUCKET_OBJECT_COUNT)}/{headers.get(md.KSAN_BUCKET_BYTES_USED)}"
+            if got == want:
+                return
+            self.delay(1000)
+        assert got == want, f"{step} HeadBucket {md.KSAN_BUCKET_OBJECT_COUNT}/{md.KSAN_BUCKET_BYTES_USED}"
