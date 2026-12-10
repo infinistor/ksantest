@@ -640,6 +640,9 @@ class TestBackend(S3TestBase):
         put_response = client.put_object(Bucket=source_bucket_name, Key=key, Body=content.encode("utf-8"))
         version_id = put_response["VersionId"]
 
+        # 원본보다 5초 늦게 복제해, 복제 시각이 아니라 원본 수정 시각을 옮기는지 확인한다
+        self.delay(5000)
+
         self.backend_put_object(backend_client, source_bucket_name, key, target_bucket_name, key, version_id)
 
         get_response = client.get_object(Bucket=target_bucket_name, Key=key)

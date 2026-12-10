@@ -449,6 +449,8 @@ func TestPutObjectReplication(t *testing.T) {
 	putOut := put(t, s, sourceBucket, key, "test content", nil)
 	versionID := aws.ToString(putOut.VersionId)
 	requireVersionID(t, versionID)
+	// 원본보다 5초 늦게 복제해, 복제 시각이 아니라 원본 수정 시각을 옮기는지 확인한다
+	time.Sleep(5 * time.Second)
 	backendReplicatePut(t, backend, sourceBucket, key, targetBucket, key, versionID)
 	assertBackendBody(t, s.client, targetBucket, key, []byte("test content"), versionID)
 	// 복제본은 REPLICA 로 표시되고 원본의 수정 시각을 그대로 갖는다

@@ -877,6 +877,9 @@ namespace s3tests.Test
 			var putResponse = client.PutObject(sourceBucketName, key, body: content);
 			var versionId = putResponse.VersionId;
 
+			// 원본보다 5초 늦게 복제해, 복제 시각이 아니라 원본 수정 시각을 옮기는지 확인한다
+			Delay(5000);
+
 			// Backend 클라이언트로 복사
 			BackendPutObject(backendClient, sourceBucketName, key, targetBucketName, key, versionId);
 

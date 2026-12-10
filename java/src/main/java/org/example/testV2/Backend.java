@@ -853,6 +853,9 @@ public class Backend extends TestBase {
 		var putResponse = client.putObject(p -> p.bucket(sourceBucketName).key(key), RequestBody.fromString(content));
 		var versionId = putResponse.versionId();
 
+		// 원본보다 5초 늦게 복제해, 복제 시각이 아니라 원본 수정 시각을 옮기는지 확인한다
+		delay(5000);
+
 		// Backend 클라이언트로 복사
 		backendPutObject(backendClient, sourceBucketName, key, targetBucketName, key, versionId);
 
