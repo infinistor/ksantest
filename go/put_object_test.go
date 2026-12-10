@@ -24,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // 오브젝트가 올바르게 생성되는지 확인
@@ -375,27 +376,13 @@ func TestPutObjectSpecialCharacters(t *testing.T) {
 }
 
 // [AWS SDK V2] 특수문자를 포함한 오브젝트 업로드 성공 확인 (UseChunkEncoding = true)
-// UseChunkEncoding = true는 aws-sdk-go-v2의 기본 전송 방식이므로 별도 토글 없이 일반 업로드로 검증한다.
+// go-v2 는 서명한 청크(STREAMING-AWS4-HMAC-SHA256-PAYLOAD)를 만들지 못하므로, HTTPS + 체크섬 트레일러로
+// aws-chunked 전송을 만든다. 실제로 aws-chunked 로 나갔는지 요청마다 확인한다.
 // (java testPutObjectSpecialCharactersUseChunkEncoding 대응)
 func TestPutObjectSpecialCharactersUseChunkEncoding(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
-	ctx := context.Background()
-	bucket := s.bucket(t, 22)
-	keys := []string{"!", "!/", "!/!", "$", "$/", "$/$", "'", "'/", "'/'", "(", "(/", "(/(", ")", ")/", ")/)", "*", "*/", "*/*", ":", ":/", ":/:", "[", "[/", "[/[", "]", "]/", "]/]"}
-	for _, key := range keys {
-		put(t, s, bucket, key, strings.TrimSuffix(key, "/"), nil)
-	}
-	out, err := s.client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: aws.String(bucket)})
-	if err != nil || len(out.Contents) != len(keys) {
-		t.Fatalf("contents=%d want=%d err=%v", len(out.Contents), len(keys), err)
-	}
-	for _, object := range out.Contents {
-		key := aws.ToString(object.Key)
-		if got := read(t, s, bucket, key); got != strings.TrimSuffix(key, "/") && !(strings.HasSuffix(key, "/") && got == "") {
-			t.Fatalf("key=%q body=%q", key, got)
-		}
-	}
+	testPutObjectSpecialCharactersWith(t, s, 22, policyHTTPSClient(s), withChunkEncoding, requireAwsChunked(t))
 }
 
 // [AWS SDK V2, UseChunkEncoding = true, DisablePayloadSigning = true] 특수문자를 포함한 오브젝트 업로드 성공 확인
@@ -404,7 +391,7 @@ func TestPutObjectSpecialCharactersUseChunkEncoding(t *testing.T) {
 func TestPutObjectUseSpecialCharactersChunkEncodingAndDisablePayloadSigning(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
-	testPutObjectSpecialCharactersWith(t, s, 23, policyHTTPSClient(s), withChunkEncoding)
+	testPutObjectSpecialCharactersWith(t, s, 23, policyHTTPSClient(s), withChunkEncoding, requireAwsChunked(t))
 }
 
 // [AWS SDK V2, UseChunkEncoding = false] 특수문자를 포함한 오브젝트 업로드 성공 확인
@@ -449,6 +436,26 @@ func testPutObjectSpecialCharactersWith(t *testing.T, s *suite, id int, client *
 // withChunkEncoding은 체크섬을 항상 계산하게 해 HTTPS 에서 aws-chunked 트레일러로 보내게 한다(Java chunkedEncodingEnabled(true) 대응).
 func withChunkEncoding(o *s3.Options) {
 	o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenSupported
+}
+
+// requireAwsChunked는 본문이 있는 요청이 Content-Encoding: aws-chunked 로 나가지 않으면 테스트를 실패시킨다.
+// 서명·체크섬 미들웨어가 헤더를 다 붙인 뒤(전송 직전)에 확인한다.
+func requireAwsChunked(t *testing.T) func(*s3.Options) {
+	t.Helper()
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+			return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("requireAwsChunked", func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+				if request, ok := in.Request.(*smithyhttp.Request); ok {
+					if length, known, _ := request.StreamLength(); !known || length > 0 {
+						if encoding := request.Header.Get("Content-Encoding"); !strings.Contains(encoding, "aws-chunked") {
+							t.Errorf("%s %s: Content-Encoding=%q x-amz-content-sha256=%q, aws-chunked 로 보내지 않았다", request.Method, request.URL.Path, encoding, request.Header.Get("X-Amz-Content-Sha256"))
+						}
+					}
+				}
+				return next.HandleDeserialize(ctx, in)
+			}), middleware.After)
+		})
+	}
 }
 
 // withoutChunkEncoding은 체크섬을 필요할 때만 계산하게 해 aws-chunked 트레일러 전송을 끈다(Java chunkedEncodingEnabled(false) 대응).
@@ -611,13 +618,14 @@ func TestPutObjectChecksumWithValue(t *testing.T) {
 }
 
 // 체크섬 계산/검증 설정 조합에서 모든 알고리즘의 PutObject 체크섬이 올바른지 확인 (UseChunkEncoding = true)
-// UseChunkEncoding = true는 aws-sdk-go-v2의 기본 전송 방식이므로 별도 토글 없이 검증한다.
+// ChecksumAlgorithm 을 지정하고 HTTPS 로 보내면 go-v2 는 체크섬을 aws-chunked 트레일러로 보낸다. 요청마다 확인한다.
 // java testPutObjectChecksumUseChunkEncoding은 동일 시나리오를 동기/비동기 클라이언트로 각각 수행하나,
 // aws-sdk-go-v2에는 별도의 S3AsyncClient가 없어 동기 경로만 구현한다.
 func TestPutObjectChecksumUseChunkEncoding(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
 	bucket := s.bucket(t, 30)
+	httpsClient := policyHTTPSClient(s)
 	configs := []struct {
 		name     string
 		request  aws.RequestChecksumCalculation
@@ -643,10 +651,10 @@ func TestPutObjectChecksumUseChunkEncoding(t *testing.T) {
 						Body:              bytes.NewReader(body),
 						ChecksumAlgorithm: algorithm,
 					}
-					out, err := s.client.PutObject(context.Background(), input, func(options *s3.Options) {
+					out, err := httpsClient.PutObject(context.Background(), input, func(options *s3.Options) {
 						options.RequestChecksumCalculation = config.request
 						options.ResponseChecksumValidation = config.response
-					})
+					}, requireAwsChunked(t))
 					if err != nil {
 						t.Fatal(err)
 					}

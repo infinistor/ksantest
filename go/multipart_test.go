@@ -441,16 +441,18 @@ func TestMultipartListParts(t *testing.T) {
 // UseChunkEncoding을 사용하는 멀티파트 업로드 시 체크섬 계산 및 검증 확인
 func TestMultipartUploadChecksumUseChunkEncoding(t *testing.T) {
 	t.Parallel()
-	testMultipartUploadChecksum(t, "TestMultipartUploadChecksumUseChunkEncoding", 25)
+	testMultipartUploadChecksum(t, "TestMultipartUploadChecksumUseChunkEncoding", true, 25)
 }
 
 // UseChunkEncoding을 사용하지 않는 멀티파트 업로드 시 체크섬 계산 및 검증 확인
 func TestMultipartUploadChecksum(t *testing.T) {
 	t.Parallel()
-	testMultipartUploadChecksum(t, "TestMultipartUploadChecksum", 26)
+	testMultipartUploadChecksum(t, "TestMultipartUploadChecksum", false, 26)
 }
 
-func testMultipartUploadChecksum(t *testing.T, name string, id ...int) {
+// chunked 면 파트를 HTTPS + 체크섬 트레일러(aws-chunked)로 올리고 실제로 그렇게 나갔는지 확인한다.
+// 아니면 미리 계산한 체크섬 값을 헤더로 보내는 단일 PUT 이다.
+func testMultipartUploadChecksum(t *testing.T, name string, chunked bool, id ...int) {
 	t.Helper()
 	s := newSuite(t)
 	b := s.bucket(t, id...)
@@ -461,9 +463,19 @@ func testMultipartUploadChecksum(t *testing.T, name string, id ...int) {
 	}
 	body := bytes.Repeat([]byte("c"), 5*1024*1024)
 	value := checksumValue(algorithm, body)
-	part, err := s.client.UploadPart(context.Background(), &s3.UploadPartInput{Bucket: aws.String(b), Key: aws.String(name), UploadId: created.UploadId, PartNumber: aws.Int32(1), Body: bytes.NewReader(body), ChecksumAlgorithm: algorithm, ChecksumCRC32: aws.String(value)})
+	input := &s3.UploadPartInput{Bucket: aws.String(b), Key: aws.String(name), UploadId: created.UploadId, PartNumber: aws.Int32(1), Body: bytes.NewReader(body), ChecksumAlgorithm: algorithm}
+	var part *s3.UploadPartOutput
+	if chunked {
+		part, err = policyHTTPSClient(s).UploadPart(context.Background(), input, withChunkEncoding, requireAwsChunked(t))
+	} else {
+		input.ChecksumCRC32 = aws.String(value)
+		part, err = s.client.UploadPart(context.Background(), input)
+	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := aws.ToString(part.ChecksumCRC32); got != value {
+		t.Fatalf("part checksum=%q want=%q", got, value)
 	}
 	if _, err = s.client.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{Bucket: aws.String(b), Key: aws.String(name), UploadId: created.UploadId, ChecksumType: types.ChecksumTypeComposite, MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{ETag: part.ETag, PartNumber: aws.Int32(1), ChecksumCRC32: part.ChecksumCRC32}}}}); err != nil {
 		t.Fatal(err)

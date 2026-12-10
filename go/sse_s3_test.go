@@ -229,7 +229,8 @@ func TestSseS3BucketPutGet(t *testing.T) {
 	assertSSEObject(t, s, bucket, "bar", body, true)
 }
 
-// [버킷에 SSE-S3 설정, UseChunkEncoding = true] SDK 기본 전송 방식으로 업로드, 다운로드 성공 확인
+// [버킷에 SSE-S3 설정, UseChunkEncoding = true] aws-chunked 로 업로드, 다운로드 성공 확인
+// HTTPS + 체크섬 트레일러로 aws-chunked 전송을 만들고, 실제로 그렇게 나갔는지 확인한다.
 func TestSseS3BucketPutGetUseChunkEncoding(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
@@ -237,8 +238,11 @@ func TestSseS3BucketPutGetUseChunkEncoding(t *testing.T) {
 	putAESBucketEncryption(t, s.client, bucket)
 	getAndAssertAESBucketEncryption(t, s.client, bucket)
 	body := randomTextToLong(1000)
-	putBytes(t, s.client, bucket, "bar-chunked", body)
-	assertSSEObject(t, s, bucket, "bar-chunked", body, true)
+	key := "TestSseS3BucketPutGetUseChunkEncoding"
+	if _, err := policyHTTPSClient(s).PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(body)}, withChunkEncoding, requireAwsChunked(t)); err != nil {
+		t.Fatal(err)
+	}
+	assertSSEObject(t, s, bucket, key, body, true)
 }
 
 // [버킷에 SSE-S3 설정]PresignedURL로 오브젝트 업로드, 다운로드 성공 확인
