@@ -398,13 +398,63 @@ func TestPutObjectSpecialCharactersUseChunkEncoding(t *testing.T) {
 	}
 }
 
-// 아래 3개 테스트(java testV2 PutObject)는 aws-sdk-go-v2로 재현할 수 없어 미구현한다.
-//   - testPutObjectSpecialCharactersNotChunkEncoding
-//   - testPutObjectSpecialCharactersNotChunkEncodingAndDisablePayloadSigning
-//   - testPutObjectUseSpecialCharactersChunkEncodingAndDisablePayloadSigning
-// 사유: java SDK v2의 S3Configuration.chunkedEncodingEnabled(false) / disablePayloadSigning에
-// 대응하는 클라이언트 옵션이 aws-sdk-go-v2 s3.Options에 존재하지 않는다. 청크 인코딩 비활성화와
-// 페이로드 서명 비활성화 토글을 표현할 방법이 없어 UseChunkEncoding(기본 동작) 변형만 구현했다.
+// [AWS SDK V2, UseChunkEncoding = true, DisablePayloadSigning = true] 특수문자를 포함한 오브젝트 업로드 성공 확인
+// go-v2 는 HTTPS 에서 체크섬을 계산(WhenSupported)하면 본문을 aws-chunked 트레일러(STREAMING-UNSIGNED-PAYLOAD-TRAILER)로 보낸다.
+// 이 방식은 본문 서명이 원래 꺼져 있어 Java chunkedEncodingEnabled(true) + disablePayloadSigning 과 같은 요청이 된다.
+func TestPutObjectUseSpecialCharactersChunkEncodingAndDisablePayloadSigning(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	testPutObjectSpecialCharactersWith(t, s, 23, policyHTTPSClient(s), withChunkEncoding)
+}
+
+// [AWS SDK V2, UseChunkEncoding = false] 특수문자를 포함한 오브젝트 업로드 성공 확인
+// 체크섬 계산을 WhenRequired 로 두면 aws-chunked 없이 본문 해시로 서명한 단일 PUT 으로 보낸다.
+func TestPutObjectSpecialCharactersNotChunkEncoding(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	testPutObjectSpecialCharactersWith(t, s, 24, s.client, withoutChunkEncoding, withSignedPayload)
+}
+
+// [AWS SDK V2, UseChunkEncoding = false, DisablePayloadSigning = true] 특수문자를 포함한 오브젝트 업로드 성공 확인
+func TestPutObjectSpecialCharactersNotChunkEncodingAndDisablePayloadSigning(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	testPutObjectSpecialCharactersWith(t, s, 25, policyHTTPSClient(s), withoutChunkEncoding, withUnsignedPayload)
+}
+
+// testPutObjectSpecialCharactersWith는 client 에 optFns 를 적용해 특수문자 키를 올리고, 목록과 본문을 확인한다.
+func testPutObjectSpecialCharactersWith(t *testing.T, s *suite, id int, client *s3.Client, optFns ...func(*s3.Options)) {
+	t.Helper()
+	ctx := context.Background()
+	bucket := s.bucket(t, id)
+	keys := []string{"!", "!/", "!/!", "$", "$/", "$/$", "'", "'/", "'/'", "(", "(/", "(/(", ")", ")/", ")/)", "*", "*/", "*/*", ":", ":/", ":/:", "[", "[/", "[/[", "]", "]/", "]/]"}
+	for _, key := range keys {
+		body := strings.TrimSuffix(key, "/")
+		if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader([]byte(body))}, optFns...); err != nil {
+			t.Fatalf("PutObject key=%q: %v", key, err)
+		}
+	}
+	out, err := s.client.ListObjects(ctx, &s3.ListObjectsInput{Bucket: aws.String(bucket)})
+	if err != nil || len(out.Contents) != len(keys) {
+		t.Fatalf("contents=%d want=%d err=%v", len(out.Contents), len(keys), err)
+	}
+	for _, object := range out.Contents {
+		key := aws.ToString(object.Key)
+		if got := read(t, s, bucket, key); got != strings.TrimSuffix(key, "/") && !(strings.HasSuffix(key, "/") && got == "") {
+			t.Fatalf("key=%q body=%q", key, got)
+		}
+	}
+}
+
+// withChunkEncoding은 체크섬을 항상 계산하게 해 HTTPS 에서 aws-chunked 트레일러로 보내게 한다(Java chunkedEncodingEnabled(true) 대응).
+func withChunkEncoding(o *s3.Options) {
+	o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenSupported
+}
+
+// withoutChunkEncoding은 체크섬을 필요할 때만 계산하게 해 aws-chunked 트레일러 전송을 끈다(Java chunkedEncodingEnabled(false) 대응).
+func withoutChunkEncoding(o *s3.Options) {
+	o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+}
 
 // 폴더의 이름과 동일한 오브젝트 업로드가 가능한지 확인
 func TestPutObjectDirAndFile(t *testing.T) {

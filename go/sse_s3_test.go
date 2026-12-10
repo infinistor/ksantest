@@ -337,10 +337,21 @@ func TestSseS3BucketPresignedUrlPutGetV4(t *testing.T) {
 	}
 }
 
-// java testV2 testSseS3BucketPutGetNotChunkEncoding은 aws-sdk-go-v2로 재현할 수 없어 미구현한다.
-// 사유: java SDK v2의 S3Configuration.chunkedEncodingEnabled(false)에 대응하는 클라이언트 옵션이
-// aws-sdk-go-v2 s3.Options에 존재하지 않는다. 청크 인코딩 비활성화 전송을 표현할 방법이 없어
-// UseChunkEncoding(기본 동작) 변형(TestSseS3BucketPutGetUseChunkEncoding)만 구현했다.
+// [버킷에 SSE-S3 설정, UseChunkEncoding = false] aws-chunked 없이 업로드, 다운로드 성공 확인
+// 체크섬 계산을 WhenRequired 로 두어 Java chunkedEncodingEnabled(false) 와 같은 단일 PUT 으로 보낸다.
+func TestSseS3BucketPutGetNotChunkEncoding(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	bucket := s.bucket(t, 16)
+	putAESBucketEncryption(t, s.client, bucket)
+	getAndAssertAESBucketEncryption(t, s.client, bucket)
+	body := randomTextToLong(1000)
+	key := "TestSseS3BucketPutGetNotChunkEncoding"
+	if _, err := s.client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader(body)}, withoutChunkEncoding); err != nil {
+		t.Fatal(err)
+	}
+	assertSSEObject(t, s, bucket, key, body, true)
+}
 
 // SSE-S3설정한 오브젝트를 여러번 반복하여 다운로드 성공 확인
 func TestSseS3GetObjectMany(t *testing.T) {
