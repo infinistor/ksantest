@@ -21,6 +21,7 @@ var classFiles = map[string]string{
 	"acl":                 "acl_test.go",
 	"analytics":           "analytics_test.go",
 	"backend":             "backend_test.go",
+	"clockskew":           "clock_skew_test.go",
 	"copyobject":          "copy_object_test.go",
 	"cors":                "cors_test.go",
 	"cse":                 "cse_test.go",

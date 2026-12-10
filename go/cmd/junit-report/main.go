@@ -62,6 +62,7 @@ var fileToClass = map[string]string{
 	"analytics_test.go":             "Analytics",
 	"backend_test.go":               "Backend",
 	"bucket_owner_test.go":          "BucketOwner",
+	"clock_skew_test.go":            "ClockSkew",
 	"copy_object_test.go":           "CopyObject",
 	"cors_test.go":                  "Cors",
 	"cse_test.go":                   "CSE",
