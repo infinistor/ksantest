@@ -1053,6 +1053,557 @@ namespace s3tests.Test
 			client.DeleteObjects(bucketName, keyVersions, bypassGovernanceRetention: true);
 		}
 
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 없이 COMPLIANCE 같은 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeGovernanceToCompliance()
+		{
+			TestId = 37;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToCompliance", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, 0, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 로 COMPLIANCE 같은 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockChangeModeGovernanceToComplianceBypass()
+		{
+			TestId = 38;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToComplianceBypass", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, 0, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 없이 COMPLIANCE 연장한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeGovernanceToComplianceExtend()
+		{
+			TestId = 39;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToComplianceExtend", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, RetentionDeltaSeconds, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 로 COMPLIANCE 연장한 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockChangeModeGovernanceToComplianceExtendBypass()
+		{
+			TestId = 40;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToComplianceExtendBypass", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, RetentionDeltaSeconds, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 없이 COMPLIANCE 단축한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeGovernanceToComplianceShorten()
+		{
+			TestId = 41;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToComplianceShorten", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, -RetentionDeltaSeconds, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 로 COMPLIANCE 단축한 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockChangeModeGovernanceToComplianceShortenBypass()
+		{
+			TestId = 42;
+			RetentionChangeTest("TestObjectLockChangeModeGovernanceToComplianceShortenBypass", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Compliance, -RetentionDeltaSeconds, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 로 GOVERNANCE 연장한 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockPutObjRetentionIncreasePeriodBypass()
+		{
+			TestId = 43;
+			RetentionChangeTest("TestObjectLockPutObjRetentionIncreasePeriodBypass", ObjectLockRetentionMode.Governance, ObjectLockRetentionMode.Governance, RetentionDeltaSeconds, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 GOVERNANCE 같은 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernance()
+		{
+			TestId = 44;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernance", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, 0, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 GOVERNANCE 같은 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernanceBypass()
+		{
+			TestId = 45;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernanceBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, 0, true, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 GOVERNANCE 연장한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernanceExtend()
+		{
+			TestId = 46;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernanceExtend", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, RetentionDeltaSeconds, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 GOVERNANCE 연장한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernanceExtendBypass()
+		{
+			TestId = 47;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernanceExtendBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, RetentionDeltaSeconds, true, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 GOVERNANCE 단축한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernanceShorten()
+		{
+			TestId = 48;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernanceShorten", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, -RetentionDeltaSeconds, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 GOVERNANCE 단축한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeComplianceToGovernanceShortenBypass()
+		{
+			TestId = 49;
+			RetentionChangeTest("TestObjectLockChangeModeComplianceToGovernanceShortenBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Governance, -RetentionDeltaSeconds, true, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 COMPLIANCE 같은 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockComplianceSamePeriod()
+		{
+			TestId = 50;
+			RetentionChangeTest("TestObjectLockComplianceSamePeriod", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, 0, false, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 COMPLIANCE 같은 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockComplianceSamePeriodBypass()
+		{
+			TestId = 51;
+			RetentionChangeTest("TestObjectLockComplianceSamePeriodBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, 0, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 COMPLIANCE 연장한 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockComplianceIncreasePeriod()
+		{
+			TestId = 52;
+			RetentionChangeTest("TestObjectLockComplianceIncreasePeriod", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, RetentionDeltaSeconds, false, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 COMPLIANCE 연장한 기한으로 바꾸면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockComplianceIncreasePeriodBypass()
+		{
+			TestId = 53;
+			RetentionChangeTest("TestObjectLockComplianceIncreasePeriodBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, RetentionDeltaSeconds, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 COMPLIANCE 단축한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockComplianceShortenPeriod()
+		{
+			TestId = 54;
+			RetentionChangeTest("TestObjectLockComplianceShortenPeriod", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, -RetentionDeltaSeconds, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 COMPLIANCE 단축한 기한으로 바꾸면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockComplianceShortenPeriodBypass()
+		{
+			TestId = 55;
+			RetentionChangeTest("TestObjectLockComplianceShortenPeriodBypass", ObjectLockRetentionMode.Compliance, ObjectLockRetentionMode.Compliance, -RetentionDeltaSeconds, true, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 없이 빈 Retention 으로 제거하면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockRemoveRetentionGovernance()
+		{
+			TestId = 56;
+			RetentionRemoveTest("TestObjectLockRemoveRetentionGovernance", ObjectLockRetentionMode.Governance, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] GOVERNANCE 보존을 bypass 로 빈 Retention 으로 제거하면 허용되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestObjectLockRemoveRetentionGovernanceBypass()
+		{
+			TestId = 57;
+			RetentionRemoveTest("TestObjectLockRemoveRetentionGovernanceBypass", ObjectLockRetentionMode.Governance, true, true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 없이 빈 Retention 으로 제거하면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockRemoveRetentionCompliance()
+		{
+			TestId = 58;
+			RetentionRemoveTest("TestObjectLockRemoveRetentionCompliance", ObjectLockRetentionMode.Compliance, false, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존을 bypass 로 빈 Retention 으로 제거하면 거부되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockRemoveRetentionComplianceBypass()
+		{
+			TestId = 59;
+			RetentionRemoveTest("TestObjectLockRemoveRetentionComplianceBypass", ObjectLockRetentionMode.Compliance, true, false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존 중인 버전을 DeleteObject 로 지우면 실패하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockDeleteObjectCompliance()
+		{
+			TestId = 60;
+			ComplianceDeleteTest("TestObjectLockDeleteObjectCompliance", false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존 중인 버전은 bypass 를 줘도 DeleteObject 로 지울 수 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockDeleteObjectComplianceBypass()
+		{
+			TestId = 61;
+			ComplianceDeleteTest("TestObjectLockDeleteObjectComplianceBypass", true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존 중인 버전을 DeleteObjects 로 지우면 키별 AccessDenied 가 돌아오는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockDeleteObjectsCompliance()
+		{
+			TestId = 62;
+			ComplianceDeleteObjectsTest("TestObjectLockDeleteObjectsCompliance", false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] COMPLIANCE 보존 중인 버전은 bypass 를 줘도 DeleteObjects 로 지울 수 없고 키별 AccessDenied 가 돌아오는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockDeleteObjectsComplianceBypass()
+		{
+			TestId = 63;
+			ComplianceDeleteObjectsTest("TestObjectLockDeleteObjectsComplianceBypass", true);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] PutObject 헤더로 지정한 COMPLIANCE 를 GOVERNANCE 로 바꾸면 실패하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeHeaderComplianceToGovernance()
+		{
+			TestId = 64;
+			ComplianceHeaderToGovernanceTest("TestObjectLockChangeModeHeaderComplianceToGovernance", false);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "Lock")]
+		[Trait(MainData.Minor, "Mode")]
+		[Trait(MainData.Explanation, "[버킷의 Lock옵션을 활성화] PutObject 헤더로 지정한 COMPLIANCE 는 bypass 를 줘도 GOVERNANCE 로 바꿀 수 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultFailure)]
+		public void TestObjectLockChangeModeHeaderComplianceToGovernanceBypass()
+		{
+			TestId = 65;
+			ComplianceHeaderToGovernanceTest("TestObjectLockChangeModeHeaderComplianceToGovernanceBypass", true);
+		}
+
+		#region 보존 모드/기한 변경 (AWS 실측 기준)
+
+		/// <summary>보존 기간(초). COMPLIANCE 는 만료 전에는 지울 수 없으므로 짧게 잡는다.</summary>
+		private const int RetentionSeconds = 15;
+		/// <summary>기한 연장/단축 폭(초). 단축해도 미래여야 한다.</summary>
+		private const int RetentionDeltaSeconds = 5;
+
+		/// <summary>지금부터 보존 기간 뒤(초 단위로 자름)</summary>
+		private static DateTime RetentionBase()
+		{
+			var until = DateTime.UtcNow.AddSeconds(RetentionSeconds);
+			return new DateTime(until.Ticks - until.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+		}
+
+		private static ObjectLockRetention RetentionOf(ObjectLockRetentionMode mode, DateTime until)
+			=> new() { Mode = mode, RetainUntilDate = until };
+
+		/// <summary>false 일 때는 헤더 자체를 보내지 않는다.</summary>
+		private static bool? BypassHeader(bool bypass) => bypass ? true : null;
+
+		private static void AssertAccessDenied(AggregateException e)
+		{
+			Assert.Equal(HttpStatusCode.Forbidden, GetStatus(e));
+			Assert.Equal(MainData.ACCESS_DENIED, GetErrorCode(e));
+		}
+
+		/// <summary>COMPLIANCE 버전은 bypass 를 줘도 지워지면 안 된다(WORM).</summary>
+		private static void AssertComplianceProtected(S3Client client, string bucketName, string key, string versionId)
+		{
+			var e = Assert.Throws<AggregateException>(() =>
+				client.DeleteObject(bucketName, key, versionId: versionId, bypassGovernanceRetention: true));
+			AssertAccessDenied(e);
+		}
+
+		/// <summary>
+		/// 보존 설정 후 다른 모드/기한으로 PutObjectRetention 을 보낸다. 허용이면 바뀐 값, 거부면 403 과 원래 값을 확인한다.
+		/// 마지막 모드가 COMPLIANCE 면 bypass 삭제가 막히는지도 확인한다.
+		/// </summary>
+		private void RetentionChangeTest(string key, ObjectLockRetentionMode from, ObjectLockRetentionMode to,
+			int deltaSeconds, bool bypass, bool allowed)
+		{
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var versionId = client.PutObject(bucketName, key, body: key).VersionId;
+
+			var retainUntil = RetentionBase();
+			var initial = RetentionOf(from, retainUntil);
+			var changed = RetentionOf(to, retainUntil.AddSeconds(deltaSeconds));
+			try
+			{
+				client.PutObjectRetention(bucketName, key, initial, versionId: versionId);
+
+				if (allowed)
+					client.PutObjectRetention(bucketName, key, changed, versionId: versionId,
+						bypassGovernanceRetention: BypassHeader(bypass));
+				else
+				{
+					var e = Assert.Throws<AggregateException>(() => client.PutObjectRetention(bucketName, key, changed,
+						versionId: versionId, bypassGovernanceRetention: BypassHeader(bypass)));
+					AssertAccessDenied(e);
+				}
+
+				var expected = allowed ? changed : initial;
+				var response = client.GetObjectRetention(bucketName, key, versionId: versionId);
+				RetentionCompare(expected, response.Retention);
+
+				if (expected.Mode == ObjectLockRetentionMode.Compliance)
+					AssertComplianceProtected(client, bucketName, key, versionId);
+			}
+			finally
+			{
+				DeleteAfterRetentionExpires(client, bucketName, key, versionId,
+					retainUntil.AddSeconds(Math.Abs(deltaSeconds)));
+			}
+		}
+
+		/// <summary>빈 Retention 으로 보존 제거를 시도한다.</summary>
+		private void RetentionRemoveTest(string key, ObjectLockRetentionMode mode, bool bypass, bool allowed)
+		{
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var versionId = client.PutObject(bucketName, key, body: key).VersionId;
+
+			var retainUntil = RetentionBase();
+			var initial = RetentionOf(mode, retainUntil);
+			var empty = new ObjectLockRetention();
+			try
+			{
+				client.PutObjectRetention(bucketName, key, initial, versionId: versionId);
+
+				if (allowed)
+				{
+					client.PutObjectRetention(bucketName, key, empty, versionId: versionId,
+						bypassGovernanceRetention: BypassHeader(bypass));
+					var e = Assert.Throws<AggregateException>(() => client.GetObjectRetention(bucketName, key, versionId: versionId));
+					Assert.Equal(MainData.NO_SUCH_OBJECT_LOCK_CONFIGURATION, GetErrorCode(e));
+				}
+				else
+				{
+					var e = Assert.Throws<AggregateException>(() => client.PutObjectRetention(bucketName, key, empty,
+						versionId: versionId, bypassGovernanceRetention: BypassHeader(bypass)));
+					AssertAccessDenied(e);
+					var response = client.GetObjectRetention(bucketName, key, versionId: versionId);
+					RetentionCompare(initial, response.Retention);
+				}
+			}
+			finally
+			{
+				DeleteAfterRetentionExpires(client, bucketName, key, versionId, retainUntil);
+			}
+		}
+
+		/// <summary>COMPLIANCE 버전을 DeleteObject 로 지우면 bypass 여부와 상관없이 거부된다.</summary>
+		private void ComplianceDeleteTest(string key, bool bypass)
+		{
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var versionId = client.PutObject(bucketName, key, body: key).VersionId;
+
+			var retainUntil = RetentionBase();
+			var retention = RetentionOf(ObjectLockRetentionMode.Compliance, retainUntil);
+			try
+			{
+				client.PutObjectRetention(bucketName, key, retention, versionId: versionId);
+
+				var e = Assert.Throws<AggregateException>(() => client.DeleteObject(bucketName, key, versionId: versionId,
+					bypassGovernanceRetention: BypassHeader(bypass)));
+				AssertAccessDenied(e);
+
+				var response = client.GetObjectRetention(bucketName, key, versionId: versionId);
+				RetentionCompare(retention, response.Retention);
+			}
+			finally
+			{
+				DeleteAfterRetentionExpires(client, bucketName, key, versionId, retainUntil);
+			}
+		}
+
+		/// <summary>COMPLIANCE 버전을 DeleteObjects 로 지우면 요청은 200 이고 키별로 AccessDenied 가 돌아온다.</summary>
+		private void ComplianceDeleteObjectsTest(string key, bool bypass)
+		{
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var versionId = client.PutObject(bucketName, key, body: key).VersionId;
+
+			var retainUntil = RetentionBase();
+			var retention = RetentionOf(ObjectLockRetentionMode.Compliance, retainUntil);
+			try
+			{
+				client.PutObjectRetention(bucketName, key, retention, versionId: versionId);
+
+				// .NET SDK는 키별 오류가 있으면 DeleteObjectsException을 던지므로 예외에서 응답을 꺼낸다(요청 자체는 200).
+				DeleteObjectsResponse response;
+				var keyVersions = new System.Collections.Generic.List<KeyVersion>() { new() { Key = key, VersionId = versionId } };
+				try { response = client.DeleteObjects(bucketName, keyVersions, bypassGovernanceRetention: BypassHeader(bypass)); }
+				catch (AggregateException e) when (e.InnerException is DeleteObjectsException de) { response = de.Response; }
+				Assert.Empty(response.DeletedObjects ?? []);
+				Assert.Single(response.DeleteErrors);
+				Assert.Equal(key, response.DeleteErrors[0].Key);
+				Assert.Equal(MainData.ACCESS_DENIED, response.DeleteErrors[0].Code);
+
+				var get = client.GetObjectRetention(bucketName, key, versionId: versionId);
+				RetentionCompare(retention, get.Retention);
+			}
+			finally
+			{
+				DeleteAfterRetentionExpires(client, bucketName, key, versionId, retainUntil);
+			}
+		}
+
+		/// <summary>PutObject 헤더로 지정한 COMPLIANCE 도 PutObjectRetention 으로 건 것과 똑같이 GOVERNANCE 로 바꿀 수 없다.</summary>
+		private void ComplianceHeaderToGovernanceTest(string key, bool bypass)
+		{
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+
+			var retainUntil = RetentionBase();
+			var compliance = RetentionOf(ObjectLockRetentionMode.Compliance, retainUntil);
+			var governance = RetentionOf(ObjectLockRetentionMode.Governance, retainUntil);
+			var versionId = client.PutObject(bucketName, key, body: key, md5Digest: S3Utils.GetMD5(key),
+				objectLockMode: ObjectLockMode.Compliance, objectLockRetainUntilDate: retainUntil).VersionId;
+			try
+			{
+				var head = client.HeadObject(bucketName, key, versionId: versionId);
+				Assert.Equal(ObjectLockMode.Compliance, head.ObjectLockMode);
+				Assert.Equal(retainUntil, head.ObjectLockRetainUntilDate?.ToUniversalTime());
+
+				var e = Assert.Throws<AggregateException>(() => client.PutObjectRetention(bucketName, key, governance,
+					versionId: versionId, bypassGovernanceRetention: BypassHeader(bypass)));
+				AssertAccessDenied(e);
+
+				var response = client.GetObjectRetention(bucketName, key, versionId: versionId);
+				RetentionCompare(compliance, response.Retention);
+				AssertComplianceProtected(client, bucketName, key, versionId);
+			}
+			finally
+			{
+				DeleteAfterRetentionExpires(client, bucketName, key, versionId, retainUntil);
+			}
+		}
+
+		/// <summary>
+		/// COMPLIANCE 로 잠긴 버전은 만료 전에는 삭제할 수 없어 버킷 정리가 실패한다. 만료될 때까지 재시도하며 삭제한다.
+		/// GOVERNANCE 는 bypass 로 바로 지워진다. 서버와 클라이언트의 시계 차이를 고려해 넉넉히 기다린다.
+		/// </summary>
+		private static void DeleteAfterRetentionExpires(S3Client client, string bucketName, string key, string versionId,
+			DateTime retainUntil)
+		{
+			var deadline = retainUntil.AddSeconds(60);
+			while (true)
+			{
+				try
+				{
+					client.DeleteObject(bucketName, key, versionId: versionId, bypassGovernanceRetention: true);
+					return;
+				}
+				catch (AggregateException e)
+				{
+					if (GetStatus(e) != HttpStatusCode.Forbidden || DateTime.UtcNow > deadline)
+						throw;
+					Delay(1000);
+				}
+			}
+		}
+
+		#endregion
+
 		private static readonly DateTime RetentionDate = new(2030, 2, 1, 0, 0, 0, DateTimeKind.Utc);
 		private static readonly DateTime PastDate = new(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 

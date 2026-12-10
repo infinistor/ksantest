@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from botocore.exceptions import ClientError
@@ -13,6 +13,13 @@ from s3tests.utils import utils
 
 RETENTION_DATE = datetime(2030, 2, 1, tzinfo=timezone.utc)
 RETENTION_DATE_APRIL = datetime(2030, 4, 1, tzinfo=timezone.utc)
+
+# 보존 기간. COMPLIANCE 는 만료 전에는 지울 수 없으므로 짧게 잡는다.
+RETENTION_SECONDS = 15
+# 기한 연장/단축 폭. 단축해도 미래여야 한다.
+RETENTION_DELTA_SECONDS = 5
+GOVERNANCE = "GOVERNANCE"
+COMPLIANCE = "COMPLIANCE"
 
 
 class TestLock(S3TestBase):
@@ -774,6 +781,389 @@ class TestLock(S3TestBase):
             VersionId=put_response["VersionId"],
             BypassGovernanceRetention=True,
         )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance(self):
+        self._retention_change_test(
+            37, "test_object_lock_change_mode_governance_to_compliance",
+            GOVERNANCE, COMPLIANCE, 0, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance_bypass(self):
+        self._retention_change_test(
+            38, "test_object_lock_change_mode_governance_to_compliance_bypass",
+            GOVERNANCE, COMPLIANCE, 0, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance_extend(self):
+        self._retention_change_test(
+            39, "test_object_lock_change_mode_governance_to_compliance_extend",
+            GOVERNANCE, COMPLIANCE, RETENTION_DELTA_SECONDS, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance_extend_bypass(self):
+        self._retention_change_test(
+            40, "test_object_lock_change_mode_governance_to_compliance_extend_bypass",
+            GOVERNANCE, COMPLIANCE, RETENTION_DELTA_SECONDS, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance_shorten(self):
+        self._retention_change_test(
+            41, "test_object_lock_change_mode_governance_to_compliance_shorten",
+            GOVERNANCE, COMPLIANCE, -RETENTION_DELTA_SECONDS, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_governance_to_compliance_shorten_bypass(self):
+        self._retention_change_test(
+            42, "test_object_lock_change_mode_governance_to_compliance_shorten_bypass",
+            GOVERNANCE, COMPLIANCE, -RETENTION_DELTA_SECONDS, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_put_obj_retention_increase_period_bypass(self):
+        self._retention_change_test(
+            43, "test_object_lock_put_obj_retention_increase_period_bypass",
+            GOVERNANCE, GOVERNANCE, RETENTION_DELTA_SECONDS, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance(self):
+        self._retention_change_test(
+            44, "test_object_lock_change_mode_compliance_to_governance",
+            COMPLIANCE, GOVERNANCE, 0, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance_bypass(self):
+        self._retention_change_test(
+            45, "test_object_lock_change_mode_compliance_to_governance_bypass",
+            COMPLIANCE, GOVERNANCE, 0, True, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance_extend(self):
+        self._retention_change_test(
+            46, "test_object_lock_change_mode_compliance_to_governance_extend",
+            COMPLIANCE, GOVERNANCE, RETENTION_DELTA_SECONDS, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance_extend_bypass(self):
+        self._retention_change_test(
+            47, "test_object_lock_change_mode_compliance_to_governance_extend_bypass",
+            COMPLIANCE, GOVERNANCE, RETENTION_DELTA_SECONDS, True, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance_shorten(self):
+        self._retention_change_test(
+            48, "test_object_lock_change_mode_compliance_to_governance_shorten",
+            COMPLIANCE, GOVERNANCE, -RETENTION_DELTA_SECONDS, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_compliance_to_governance_shorten_bypass(self):
+        self._retention_change_test(
+            49, "test_object_lock_change_mode_compliance_to_governance_shorten_bypass",
+            COMPLIANCE, GOVERNANCE, -RETENTION_DELTA_SECONDS, True, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_same_period(self):
+        self._retention_change_test(
+            50, "test_object_lock_compliance_same_period",
+            COMPLIANCE, COMPLIANCE, 0, False, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_same_period_bypass(self):
+        self._retention_change_test(
+            51, "test_object_lock_compliance_same_period_bypass",
+            COMPLIANCE, COMPLIANCE, 0, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_increase_period(self):
+        self._retention_change_test(
+            52, "test_object_lock_compliance_increase_period",
+            COMPLIANCE, COMPLIANCE, RETENTION_DELTA_SECONDS, False, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_increase_period_bypass(self):
+        self._retention_change_test(
+            53, "test_object_lock_compliance_increase_period_bypass",
+            COMPLIANCE, COMPLIANCE, RETENTION_DELTA_SECONDS, True, True,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_shorten_period(self):
+        self._retention_change_test(
+            54, "test_object_lock_compliance_shorten_period",
+            COMPLIANCE, COMPLIANCE, -RETENTION_DELTA_SECONDS, False, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_compliance_shorten_period_bypass(self):
+        self._retention_change_test(
+            55, "test_object_lock_compliance_shorten_period_bypass",
+            COMPLIANCE, COMPLIANCE, -RETENTION_DELTA_SECONDS, True, False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_remove_retention_governance(self):
+        self._retention_remove_test(56, "test_object_lock_remove_retention_governance", GOVERNANCE, False, False)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_remove_retention_governance_bypass(self):
+        self._retention_remove_test(57, "test_object_lock_remove_retention_governance_bypass", GOVERNANCE, True, True)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_remove_retention_compliance(self):
+        self._retention_remove_test(58, "test_object_lock_remove_retention_compliance", COMPLIANCE, False, False)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_remove_retention_compliance_bypass(self):
+        self._retention_remove_test(59, "test_object_lock_remove_retention_compliance_bypass", COMPLIANCE, True, False)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_delete_object_compliance(self):
+        self._compliance_delete_test(60, "test_object_lock_delete_object_compliance", False)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_delete_object_compliance_bypass(self):
+        self._compliance_delete_test(61, "test_object_lock_delete_object_compliance_bypass", True)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_delete_objects_compliance(self):
+        self._compliance_delete_objects_test(62, "test_object_lock_delete_objects_compliance", False)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_delete_objects_compliance_bypass(self):
+        self._compliance_delete_objects_test(63, "test_object_lock_delete_objects_compliance_bypass", True)
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_header_compliance_to_governance(self):
+        self._compliance_header_to_governance_test(
+            64, "test_object_lock_change_mode_header_compliance_to_governance",
+            False,
+        )
+
+    @pytest.mark.tag("Mode")
+    def test_object_lock_change_mode_header_compliance_to_governance_bypass(self):
+        self._compliance_header_to_governance_test(
+            65, "test_object_lock_change_mode_header_compliance_to_governance_bypass",
+            True,
+        )
+
+    # region 보존 모드/기한 변경 (AWS 실측 기준)
+
+    @staticmethod
+    def _retention_base() -> datetime:
+        return datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=RETENTION_SECONDS)
+
+    @staticmethod
+    def _retention_of(mode: str, until: datetime) -> dict:
+        return {"Mode": mode, "RetainUntilDate": until}
+
+    @staticmethod
+    def _bypass_header(bypass: bool) -> dict:
+        """False 일 때는 헤더 자체를 보내지 않는다(Java bypassHeader 의 null 과 같음)."""
+        return {"BypassGovernanceRetention": True} if bypass else {}
+
+    @staticmethod
+    def _assert_access_denied(error: ClientError) -> None:
+        assert error.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+        assert error.response["Error"]["Code"] == md.ACCESS_DENIED
+
+    def _assert_compliance_protected(self, client, bucket_name: str, key: str, version_id: str) -> None:
+        """COMPLIANCE 버전은 bypass 를 줘도 지워지면 안 된다(WORM)."""
+        with pytest.raises(ClientError) as exc_info:
+            client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+        self._assert_access_denied(exc_info.value)
+
+    def _retention_change_test(
+        self, test_id: int, key: str, mode_from: str, mode_to: str, delta_seconds: int, bypass: bool, allowed: bool
+    ) -> None:
+        """보존 설정 후 다른 모드/기한으로 PutObjectRetention 을 보낸다. 허용이면 바뀐 값, 거부면 403 과 원래 값을 확인한다.
+        마지막 모드가 COMPLIANCE 면 bypass 삭제가 막히는지도 확인한다."""
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, test_id)
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))["VersionId"]
+
+        base = self._retention_base()
+        initial = self._retention_of(mode_from, base)
+        changed = self._retention_of(mode_to, base + timedelta(seconds=delta_seconds))
+        try:
+            client.put_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id, Retention=initial)
+
+            if allowed:
+                client.put_object_retention(
+                    Bucket=bucket_name,
+                    Key=key,
+                    VersionId=version_id,
+                    Retention=changed,
+                    **self._bypass_header(bypass),
+                )
+            else:
+                with pytest.raises(ClientError) as exc_info:
+                    client.put_object_retention(
+                        Bucket=bucket_name,
+                        Key=key,
+                        VersionId=version_id,
+                        Retention=changed,
+                        **self._bypass_header(bypass),
+                    )
+                self._assert_access_denied(exc_info.value)
+
+            expected = changed if allowed else initial
+            response = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+            self.retention_compare(expected, response["Retention"])
+
+            if expected["Mode"] == COMPLIANCE:
+                self._assert_compliance_protected(client, bucket_name, key, version_id)
+        finally:
+            self._delete_after_retention_expires(
+                client, bucket_name, key, version_id, base + timedelta(seconds=abs(delta_seconds))
+            )
+
+    def _retention_remove_test(self, test_id: int, key: str, mode: str, bypass: bool, allowed: bool) -> None:
+        """빈 Retention 으로 보존 제거를 시도한다. boto3 는 Retention={} 를 빈 <Retention/> 요소로 보낸다."""
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, test_id)
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))["VersionId"]
+
+        base = self._retention_base()
+        initial = self._retention_of(mode, base)
+        try:
+            client.put_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id, Retention=initial)
+
+            if allowed:
+                client.put_object_retention(
+                    Bucket=bucket_name, Key=key, VersionId=version_id, Retention={}, **self._bypass_header(bypass)
+                )
+                with pytest.raises(ClientError) as exc_info:
+                    client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+                assert exc_info.value.response["Error"]["Code"] == md.NO_SUCH_OBJECT_LOCK_CONFIGURATION
+            else:
+                with pytest.raises(ClientError) as exc_info:
+                    client.put_object_retention(
+                        Bucket=bucket_name, Key=key, VersionId=version_id, Retention={}, **self._bypass_header(bypass)
+                    )
+                self._assert_access_denied(exc_info.value)
+                response = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+                self.retention_compare(initial, response["Retention"])
+        finally:
+            self._delete_after_retention_expires(client, bucket_name, key, version_id, base)
+
+    def _compliance_delete_test(self, test_id: int, key: str, bypass: bool) -> None:
+        """COMPLIANCE 버전을 DeleteObject 로 지우면 bypass 여부와 상관없이 거부된다."""
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, test_id)
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))["VersionId"]
+
+        base = self._retention_base()
+        retention = self._retention_of(COMPLIANCE, base)
+        try:
+            client.put_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id, Retention=retention)
+
+            with pytest.raises(ClientError) as exc_info:
+                client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, **self._bypass_header(bypass))
+            self._assert_access_denied(exc_info.value)
+
+            response = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+            self.retention_compare(retention, response["Retention"])
+        finally:
+            self._delete_after_retention_expires(client, bucket_name, key, version_id, base)
+
+    def _compliance_delete_objects_test(self, test_id: int, key: str, bypass: bool) -> None:
+        """COMPLIANCE 버전을 DeleteObjects 로 지우면 요청은 200 이고 키별로 AccessDenied 가 돌아온다."""
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, test_id)
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=key.encode("utf-8"))["VersionId"]
+
+        base = self._retention_base()
+        retention = self._retention_of(COMPLIANCE, base)
+        try:
+            client.put_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id, Retention=retention)
+
+            response = client.delete_objects(
+                Bucket=bucket_name,
+                Delete={"Objects": [{"Key": key, "VersionId": version_id}]},
+                **self._bypass_header(bypass),
+            )
+            assert len(response.get("Deleted", [])) == 0
+            errors = response.get("Errors", [])
+            assert len(errors) == 1
+            assert errors[0]["Key"] == key
+            assert errors[0]["Code"] == md.ACCESS_DENIED
+
+            get = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+            self.retention_compare(retention, get["Retention"])
+        finally:
+            self._delete_after_retention_expires(client, bucket_name, key, version_id, base)
+
+    def _compliance_header_to_governance_test(self, test_id: int, key: str, bypass: bool) -> None:
+        """PutObject 헤더로 지정한 COMPLIANCE 도 PutObjectRetention 으로 건 것과 똑같이 GOVERNANCE 로 바꿀 수 없다."""
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, test_id)
+
+        base = self._retention_base()
+        compliance = self._retention_of(COMPLIANCE, base)
+        governance = self._retention_of(GOVERNANCE, base)
+        version_id = client.put_object(
+            Bucket=bucket_name,
+            Key=key,
+            Body=key.encode("utf-8"),
+            ContentMD5=utils.get_md5(key),
+            ObjectLockMode=COMPLIANCE,
+            ObjectLockRetainUntilDate=base,
+        )["VersionId"]
+        try:
+            head = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+            assert head["ObjectLockMode"] == COMPLIANCE
+            assert head["ObjectLockRetainUntilDate"] == base
+
+            with pytest.raises(ClientError) as exc_info:
+                client.put_object_retention(
+                    Bucket=bucket_name,
+                    Key=key,
+                    VersionId=version_id,
+                    Retention=governance,
+                    **self._bypass_header(bypass),
+                )
+            self._assert_access_denied(exc_info.value)
+
+            response = client.get_object_retention(Bucket=bucket_name, Key=key, VersionId=version_id)
+            self.retention_compare(compliance, response["Retention"])
+            self._assert_compliance_protected(client, bucket_name, key, version_id)
+        finally:
+            self._delete_after_retention_expires(client, bucket_name, key, version_id, base)
+
+    def _delete_after_retention_expires(
+        self, client, bucket_name: str, key: str, version_id: str, retain_until: datetime
+    ) -> None:
+        """COMPLIANCE 로 잠긴 버전은 만료 전에는 삭제할 수 없어 버킷 정리가 실패한다. 만료될 때까지 재시도하며 삭제한다.
+        GOVERNANCE 는 bypass 로 바로 지워진다. 서버와 클라이언트의 시계 차이를 고려해 넉넉히 기다린다."""
+        deadline = retain_until + timedelta(seconds=60)
+        while True:
+            try:
+                client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+                return
+            except ClientError as e:
+                if (
+                    e.response["ResponseMetadata"]["HTTPStatusCode"] != 403
+                    or datetime.now(timezone.utc) > deadline
+                ):
+                    raise
+                self.delay(1000)
+
+    # endregion
 
     PAST_DATE = datetime(2020, 1, 1, tzinfo=timezone.utc)
 

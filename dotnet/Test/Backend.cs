@@ -2167,6 +2167,635 @@ namespace s3tests.Test
 
 		#endregion
 
+		#region 복제기가 읽고 쓰는 백엔드 API 응답 (GW KsanGetObject·KsanHeadObject·KsanCreateMultipartUpload)
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "Backend GetObject·HeadObject 가 일반 GetObject·HeadObject(ChecksumMode ENABLED)와 같은 x-amz-checksum-<알고리즘>, x-amz-checksum-type(FULL_OBJECT) 응답 헤더를 돌려주는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendGetHeadObjectChecksumHeaders()
+		{
+			TestId = 58;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+
+			// 복제 원본과 같이 버저닝 활성화
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			var failures = new List<string>();
+			foreach (var checksum in ReplicationChecksums)
+			{
+				var key = $"checksum/{checksum.Value}";
+				var value = CheckSum.CalculateChecksum(checksum, key);
+				var versionId = client.PutObject(bucketName, key, body: key, checksumAlgorithm: checksum, checksumValue: value).VersionId;
+				var checksumHeader = $"x-amz-checksum-{checksum.Value.ToLowerInvariant()}";
+
+				// 대조군: 일반 GetObject·HeadObject(ChecksumMode ENABLED)
+				// .NET SDK 응답 객체에는 헤더 맵이 없어 S3Client 가 HTTP 계층에서 잡아 둔 마지막 응답 헤더를 읽는다
+				GetBody(client.GetObject(bucketName, key, versionId: versionId, checksumMode: ChecksumMode.ENABLED));
+				var getHeaders = GetChecksumHeaders(client.GetRawResponseHeaders());
+				client.HeadObject(bucketName, key, versionId: versionId, checksumMode: ChecksumMode.ENABLED);
+				var headHeaders = GetChecksumHeaders(client.GetRawResponseHeaders());
+				Assert.True(value == getHeaders.GetValueOrDefault(checksumHeader), $"{key} 일반 GetObject {checksumHeader}");
+				Assert.True(value == headHeaders.GetValueOrDefault(checksumHeader), $"{key} 일반 HeadObject {checksumHeader}");
+
+				// Backend GetObject·HeadObject 도 같은 체크섬 헤더를 돌려줘야 한다
+				GetBody(backendClient.GetObject(bucketName, key, versionId: versionId, checksumMode: ChecksumMode.ENABLED));
+				var backendGetHeaders = GetChecksumHeaders(backendClient.GetRawResponseHeaders());
+				backendClient.HeadObject(bucketName, key, versionId: versionId, checksumMode: ChecksumMode.ENABLED);
+				var backendHeadHeaders = GetChecksumHeaders(backendClient.GetRawResponseHeaders());
+				// 단일 PUT 체크섬은 FULL_OBJECT 다. 일반 GetObject 가 x-amz-checksum-type 을 빠뜨려도 Backend 에는 요구한다
+				var expected = DictText(new SortedDictionary<string, string>(StringComparer.Ordinal)
+				{
+					{ checksumHeader, value },
+					{ "x-amz-checksum-type", ChecksumType.FULL_OBJECT.Value },
+				});
+				if (expected != DictText(backendGetHeaders))
+					failures.Add($"{key} Backend GetObject(KsanGetObject): 기대 {expected}, 실제 {DictText(backendGetHeaders)} (일반 GetObject {DictText(getHeaders)})");
+				if (expected != DictText(backendHeadHeaders))
+					failures.Add($"{key} Backend HeadObject(KsanHeadObject): 기대 {expected}, 실제 {DictText(backendHeadHeaders)} (일반 HeadObject {DictText(headHeaders)})");
+			}
+
+			AssertNoFailures(failures, "Backend GetObject·HeadObject 의 x-amz-checksum-* 응답이 일반 요청과 다름"
+				+ " (GW KsanGetObject·KsanHeadObject 체크섬 헤더 누락, replication-usage TC11)");
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] 복제기와 같이 Backend PutObject(원본 GetObject 응답 헤더를 옮김)로 복제할 때 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendPutObjectEncryptionReplication()
+		{
+			TestId = 60;
+			CheckBackendEncryptionReplication("PutObject");
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] Backend CopyObject(원본 버전 ID 지정)로 복제할 때 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 일반 CopyObject 와 같은 암호화이고 내용이 맞는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendCopyObjectEncryptionReplication()
+		{
+			TestId = 61;
+			CheckBackendEncryptionReplication("CopyObject");
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] 복제기와 같이 Backend 멀티파트 업로드(원본 HeadObject 응답 헤더를 CreateMultipartUpload 에 옮김)로 복제할 때 원본(일반·SSE-S3 멀티파트) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendMultipartUploadEncryptionReplication()
+		{
+			TestId = 59;
+			CheckBackendEncryptionReplication("MultipartUpload");
+		}
+
+		/// <summary>응답 헤더 중 x-amz-checksum-* 만 이름을 소문자로 바꿔 모은다</summary>
+		static SortedDictionary<string, string> GetChecksumHeaders(IEnumerable<KeyValuePair<string, string>> headers)
+		{
+			var result = new SortedDictionary<string, string>(StringComparer.Ordinal);
+			foreach (var header in headers)
+			{
+				var lower = header.Key.ToLowerInvariant();
+				if (lower.StartsWith("x-amz-checksum-") && header.Value != null)
+					result[lower] = header.Value;
+			}
+			return result;
+		}
+
+		/// <summary>비교·출력용 "{이름=값, ...}" (Java Map.toString 과 같은 모양)</summary>
+		static string DictText(SortedDictionary<string, string> map)
+			=> "{" + string.Join(", ", map.Select(e => $"{e.Key}={e.Value}")) + "}";
+
+		/// <summary>모아 둔 실패를 마지막에 한 번에 단언한다 (Java assertEquals(List.of(), failures, message))</summary>
+		static void AssertNoFailures(List<string> failures, string message)
+			=> Assert.True(failures.Count == 0, $"{message}\n{string.Join("\n", failures)}");
+
+		/// <summary>SSE 표시를 비교용 문자열로. 암호화하지 않으면 null</summary>
+		static string SseText(ServerSideEncryptionMethod method)
+			=> string.IsNullOrEmpty(method?.Value) ? null : method.Value;
+
+		/// <summary>복제 암호화 행렬에서 원본·대상 한 칸</summary>
+		record EncryptionCase(string Label, bool Sse);
+
+		static readonly List<EncryptionCase> EncryptionCases = [new("일반", false), new("SSE", true)];
+
+		/// <summary>
+		/// 원본 버킷에 일반·SSE-S3 오브젝트를 하나씩 올리고, 일반 대상 버킷과 기본 암호화(SSE-S3) 대상 버킷에
+		/// operation(PutObject·CopyObject·MultipartUpload) 방식의 Backend 요청으로 복제해 4가지 결과를 한 번에 확인한다.
+		/// </summary>
+		void CheckBackendEncryptionReplication(string operation)
+		{
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var multipart = operation == "MultipartUpload";
+			var sourceBucketName = GetNewBucket();
+			var targetBucketNames = new Dictionary<bool, string>() { { false, GetNewBucket() }, { true, GetNewBucket() } };
+
+			// 버저닝 활성화, SSE 대상 버킷은 기본 암호화(SSE-S3)
+			CheckConfigureVersioningRetry(sourceBucketName, VersionStatus.Enabled);
+			foreach (var targetBucketName in targetBucketNames.Values)
+				CheckConfigureVersioningRetry(targetBucketName, VersionStatus.Enabled);
+			client.PutBucketEncryption(targetBucketNames[true], new ServerSideEncryptionConfiguration()
+			{
+				ServerSideEncryptionRules =
+				[
+					new()
+					{
+						ServerSideEncryptionByDefault = new ServerSideEncryptionByDefault()
+						{
+							ServerSideEncryptionAlgorithm = ServerSideEncryptionMethod.AES256
+						}
+					}
+				]
+			});
+
+			var failures = new List<string>();
+			foreach (var source in EncryptionCases)
+			{
+				// 일반 클라이언트로 원본 업로드 (멀티파트는 5MB + 1MB)
+				var sourceKey = $"source-{source.Label}";
+				var sse = source.Sse ? ServerSideEncryptionMethod.AES256 : null;
+				string body;
+				string versionId;
+				if (multipart)
+				{
+					var parts = new[] { S3Utils.RandomTextToLong(5 * MainData.MB), S3Utils.RandomTextToLong(MainData.MB) };
+					body = string.Concat(parts);
+					var uploadId = client.InitiateMultipartUpload(sourceBucketName, sourceKey, sseKey: sse).UploadId;
+					var uploadData = new MultipartUploadData();
+					foreach (var part in parts)
+					{
+						var partNumber = uploadData.NextPartNumber;
+						var partResponse = client.UploadPart(sourceBucketName, sourceKey, uploadId, part, partNumber);
+						uploadData.AddPart(partNumber, partResponse.ETag);
+					}
+					versionId = client.CompleteMultipartUpload(sourceBucketName, sourceKey, uploadId, uploadData.Parts).VersionId;
+				}
+				else
+				{
+					body = S3Utils.RandomTextToLong(10 * MainData.KB);
+					versionId = client.PutObject(sourceBucketName, sourceKey, body: body, sseKey: sse).VersionId;
+				}
+				// 대조군: 원본 암호화 상태
+				var sourceHead = client.HeadObject(sourceBucketName, sourceKey, versionId: versionId);
+				Assert.True(SseText(sse) == SseText(sourceHead.ServerSideEncryptionMethod),
+					$"{sourceKey} 원본 x-amz-server-side-encryption: 기대 {SseText(sse)}, 실제 {SseText(sourceHead.ServerSideEncryptionMethod)}");
+
+				foreach (var target in EncryptionCases)
+				{
+					var targetBucketName = targetBucketNames[target.Sse];
+					var targetKey = $"{source.Label}-to-{target.Label}";
+					var label = $"{source.Label}→{target.Label}({operation})";
+					try
+					{
+						switch (operation)
+						{
+							case "PutObject":
+								BackendPutObject(backendClient, sourceBucketName, sourceKey, targetBucketName, targetKey, versionId);
+								break;
+							case "CopyObject":
+								BackendCopyObject(backendClient, sourceBucketName, sourceKey, targetBucketName, targetKey, versionId, versionId);
+								break;
+							default:
+								BackendMultipartUpload(backendClient, sourceBucketName, sourceKey, targetBucketName, targetKey, versionId);
+								break;
+						}
+					}
+					catch (AggregateException e)
+					{
+						failures.Add($"{label}: Backend 요청 실패 {(int)GetStatus(e)} {GetErrorCode(e)}");
+						continue;
+					}
+
+					// 복제 PUT·멀티파트는 원본 헤더(SSE 포함)를 옮기므로 원본 SSE 또는 대상 기본 암호화를 따른다.
+					// 복제 CopyObject 는 일반 CopyObject 결과와 같아야 한다
+					string expected;
+					if (operation == "CopyObject")
+					{
+						var userKey = targetKey + "-user";
+						client.CopyObject(sourceBucketName, sourceKey, targetBucketName, userKey, versionId: versionId);
+						expected = SseText(client.HeadObject(targetBucketName, userKey).ServerSideEncryptionMethod);
+					}
+					else
+						expected = source.Sse || target.Sse ? ServerSideEncryptionMethod.AES256.Value : null;
+					var targetHead = client.HeadObject(targetBucketName, targetKey, versionId: versionId);
+					var actual = SseText(targetHead.ServerSideEncryptionMethod);
+					if (actual != expected)
+						failures.Add($"{label}: x-amz-server-side-encryption 기대 {expected ?? "null"}, 실제 {actual ?? "null"}");
+					var targetBody = GetBody(client.GetObject(targetBucketName, targetKey, versionId: versionId));
+					if (body != targetBody)
+						failures.Add($"{label}: 내용 기대 {body.Length}바이트 MD5 {S3Utils.GetMD5(body)}, 실제 {targetBody.Length}바이트 MD5 {S3Utils.GetMD5(targetBody)}");
+				}
+			}
+
+			AssertNoFailures(failures, $"Backend {operation} 복제의 암호화·내용이 기대와 다름"
+				+ " (PUT·멀티파트: 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 AES256, CopyObject: 일반 CopyObject 와 같아야 함."
+				+ " GW Ksan* 백엔드 API 문제)");
+		}
+
+		#endregion
+
+		#region 원본 파트 구성대로 복제 (Backend GetObjectAttributes)
+
+		/// <summary>원본 멀티파트 파트 크기. 복제기 PartSize(기본 1GB, 11.151 은 MultipartSize 5MB)와 다른 경계이고 마지막만 5MB 미만이다</summary>
+		static readonly List<int> LayoutPartSizes = [5 * MainData.MB, 7 * MainData.MB, 5 * MainData.MB + 1, MainData.MB - 17];
+
+		/// <summary>GetObjectAttributes ObjectParts 이어 받기를 보려고 한 번에 받을 파트 수를 일부러 작게 준다</summary>
+		const int LayoutMaxParts = 2;
+
+		/// <summary>원본 체크섬 조합. Algorithm 이 null 이면 체크섬 없이 올린다</summary>
+		record LayoutCase(ChecksumAlgorithm Algorithm, ChecksumType Type)
+		{
+			public string Label => Algorithm == null ? "none" : $"{Type.Value}/{Algorithm.Value}";
+		}
+
+		/// <summary>체크섬 없음 + COMPOSITE(CRC32·CRC32C·SHA1·SHA256) + FULL_OBJECT(CRC32·CRC32C·CRC64NVME)</summary>
+		static List<LayoutCase> LayoutCases()
+		{
+			var cases = new List<LayoutCase>() { new(null, null) };
+			foreach (var type in new[] { ChecksumType.COMPOSITE, ChecksumType.FULL_OBJECT })
+			{
+				var algorithms = type == ChecksumType.COMPOSITE ? CheckSum.CompositeAlgorithms : CheckSum.FullObjectAlgorithms;
+				foreach (var checksum in ReplicationChecksums)
+					if (algorithms.Contains(checksum))
+						cases.Add(new(checksum, type));
+			}
+			return cases;
+		}
+
+		/// <summary>일반 클라이언트로 LayoutPartSizes 대로 멀티파트 업로드하고 (versionId, 본문)을 돌려준다</summary>
+		static (string VersionId, string Body) UploadLayoutSource(S3Client client, string bucketName, string key, LayoutCase layout)
+		{
+			var uploadData = new MultipartUploadData();
+			uploadData.UploadId = client.InitiateMultipartUpload(bucketName, key, checksumAlgorithm: layout.Algorithm,
+				checksumType: layout.Type).UploadId;
+			foreach (var size in LayoutPartSizes)
+			{
+				var part = S3Utils.RandomTextToLong(size);
+				uploadData.AppendBody(part);
+				var partNumber = uploadData.NextPartNumber;
+				var partResponse = client.UploadPart(bucketName, key, uploadData.UploadId, part, partNumber,
+					checksumAlgorithm: layout.Algorithm);
+				if (layout.Algorithm == null)
+					uploadData.AddPart(partNumber, partResponse.ETag);
+				else
+					uploadData.AddPart(layout.Algorithm, partResponse);
+			}
+			var versionId = client.CompleteMultipartUpload(bucketName, key, uploadData.UploadId, uploadData.Parts,
+				checksumType: layout.Type).VersionId;
+			return (versionId, uploadData.Body);
+		}
+
+		static string ChecksumValue(ChecksumAlgorithm algorithm, string crc32, string crc32c, string crc64, string sha1, string sha256)
+		{
+			if (algorithm == ChecksumAlgorithm.CRC32) return crc32;
+			if (algorithm == ChecksumAlgorithm.CRC32C) return crc32c;
+			if (algorithm == ChecksumAlgorithm.CRC64NVME) return crc64;
+			if (algorithm == ChecksumAlgorithm.SHA1) return sha1;
+			if (algorithm == ChecksumAlgorithm.SHA256) return sha256;
+			throw new ArgumentException($"Unsupported: {algorithm}");
+		}
+
+		/// <summary>체크섬 값들을 "알고리즘=값" 으로 (Checksum·ObjectPart·HeadObject 응답 공용). 없으면 빈 문자열</summary>
+		static string ChecksumText(Func<ChecksumAlgorithm, string> getChecksum)
+		{
+			var values = new List<string>();
+			foreach (var algorithm in ReplicationChecksums)
+			{
+				var value = getChecksum(algorithm);
+				if (value != null)
+					values.Add($"{algorithm.Value}={value}");
+			}
+			return string.Join(",", values);
+		}
+
+		static string ChecksumText(Checksum checksum) => ChecksumText(a => ChecksumValue(a, checksum.ChecksumCRC32,
+			checksum.ChecksumCRC32C, checksum.ChecksumCRC64NVME, checksum.ChecksumSHA1, checksum.ChecksumSHA256));
+
+		static string ChecksumText(ObjectPart part) => ChecksumText(a => ChecksumValue(a, part.ChecksumCRC32,
+			part.ChecksumCRC32C, part.ChecksumCRC64NVME, part.ChecksumSHA1, part.ChecksumSHA256));
+
+		static string ChecksumText(GetObjectMetadataResponse response) => ChecksumText(a => CheckSum.GetChecksum(response, a));
+
+		/// <summary>
+		/// GetObjectAttributes(ETag·Checksum·ObjectParts·ObjectSize) 비교용 값.
+		/// Java 는 LinkedHashMap 으로 비교하지만, 여기서는 파트 목록 외의 값을 문자열 하나(Rest)로 만들어 비교한다
+		/// </summary>
+		sealed class LayoutAttributes
+		{
+			public string ETag;
+			public long? ObjectSize;
+			public string Checksum;
+			public string ChecksumType;
+			public int? TotalPartsCount;
+			public List<string> Parts = [];
+
+			static string Text(object value) => value?.ToString() ?? "null";
+			public string Rest => $"{{ETag={Text(ETag)}, ObjectSize={Text(ObjectSize)}, Checksum={Text(Checksum)}, ChecksumType={Text(ChecksumType)}, TotalPartsCount={Text(TotalPartsCount)}}}";
+			public string PartsText => "[" + string.Join(", ", Parts) + "]";
+			public override string ToString() => $"{Rest[..^1]}, Parts={PartsText}}}";
+		}
+
+		/// <summary>
+		/// GetObjectAttributes(ETag·Checksum·ObjectParts·ObjectSize)를 비교용으로 읽는다.
+		/// ObjectParts 는 maxParts 단위로 NextPartNumberMarker 를 따라 끝까지 이어 받고, 파트는 "번호:크기:체크섬" 이다
+		/// </summary>
+		static LayoutAttributes ObjectAttributesOf(S3Client client, string bucketName, string key, string versionId, int maxParts)
+		{
+			var result = new LayoutAttributes();
+			int? marker = null;
+			for (var page = 1; ; page++)
+			{
+				var response = client.GetObjectAttributes(bucketName, key,
+					[ObjectAttributes.ETag, ObjectAttributes.Checksum, ObjectAttributes.ObjectParts, ObjectAttributes.ObjectSize],
+					versionId: versionId, maxParts: maxParts, partNumberMarker: marker);
+				if (page == 1)
+				{
+					result.ETag = response.ETag?.Replace("\"", "");
+					result.ObjectSize = response.ObjectSize;
+					result.Checksum = response.Checksum == null ? null : ChecksumText(response.Checksum);
+					result.ChecksumType = response.Checksum?.ChecksumType?.Value;
+				}
+				var objectParts = response.ObjectParts;
+				if (objectParts == null)
+					break;
+				result.TotalPartsCount ??= objectParts.TotalPartsCount;
+				foreach (var part in objectParts.Parts ?? [])
+					result.Parts.Add($"{part.PartNumber}:{part.Size}:{ChecksumText(part)}");
+				if (objectParts.IsTruncated != true || objectParts.NextPartNumberMarker == null || page >= 100)
+					break;
+				marker = objectParts.NextPartNumberMarker;
+			}
+			return result;
+		}
+
+		/// <summary>HeadObject partNumber=1..N 의 "번호:Content-Length:x-amz-mp-parts-count". N 은 partNumber=1 의 파트 수</summary>
+		static List<string> PartHeads(S3Client client, string bucketName, string key, string versionId)
+		{
+			var heads = new List<string>();
+			var first = client.HeadObject(bucketName, key, versionId: versionId, partNumber: 1);
+			var count = first.PartsCount ?? 1;
+			heads.Add($"1:{first.ContentLength}:{first.PartsCount?.ToString() ?? "null"}");
+			for (var partNumber = 2; partNumber <= count; partNumber++)
+			{
+				var head = client.HeadObject(bucketName, key, versionId: versionId, partNumber: partNumber);
+				heads.Add($"{partNumber}:{head.ContentLength}:{head.PartsCount?.ToString() ?? "null"}");
+			}
+			return heads;
+		}
+
+		/// <summary>올린 본문과 LayoutPartSizes 로 만든 실제 파트 구성 "번호:크기:알고리즘=파트 체크섬" (체크섬 없음은 "번호:크기:")</summary>
+		static List<string> LayoutParts(string body, LayoutCase layout)
+		{
+			var parts = new List<string>();
+			var offset = 0;
+			for (var index = 0; index < LayoutPartSizes.Count; index++)
+			{
+				var size = LayoutPartSizes[index];
+				var part = body.Substring(offset, size);
+				offset += size;
+				parts.Add($"{index + 1}:{size}:" + (layout.Algorithm == null ? ""
+					: $"{layout.Algorithm.Value}={CheckSum.CalculateChecksum(layout.Algorithm, part)}"));
+			}
+			return parts;
+		}
+
+		static string ListText(List<string> list) => "[" + string.Join(", ", list) + "]";
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] 복제기가 원본 파트 구성을 읽을 Backend GetObjectAttributes 가 일반 요청과 같은 값을 돌려주는지 확인 (고르지 않은 파트, 체크섬 없음·COMPOSITE·FULL_OBJECT, max-parts 2 로 이어 받기)")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendGetObjectAttributesParts()
+		{
+			TestId = 62;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			var failures = new List<string>();
+			foreach (var layout in LayoutCases())
+			{
+				var key = $"source/{layout.Label}";
+				var (versionId, body) = UploadLayoutSource(client, bucketName, key, layout);
+				var actualParts = LayoutParts(body, layout);
+
+				// 대조군: 일반 GetObjectAttributes. COMPOSITE 는 실제 파트 구성을 그대로 준다
+				var expected = ObjectAttributesOf(client, bucketName, key, versionId, LayoutMaxParts);
+				Assert.True(LayoutPartSizes.Count == expected.TotalPartsCount, $"{key} 일반 TotalPartsCount: {expected.TotalPartsCount}");
+				if (layout.Type == ChecksumType.COMPOSITE)
+					Assert.True(ListText(actualParts) == expected.PartsText,
+						$"{key} 일반 ObjectParts: 기대 {ListText(actualParts)}, 실제 {expected.PartsText}");
+
+				LayoutAttributes got;
+				try
+				{
+					got = ObjectAttributesOf(backendClient, bucketName, key, versionId, LayoutMaxParts);
+				}
+				catch (AggregateException e)
+				{
+					failures.Add($"{key} Backend GetObjectAttributes 실패 {(int)GetStatus(e)} {GetErrorCode(e)}");
+					continue;
+				}
+				// 파트 목록 외에는 일반 요청과 같아야 한다
+				if (expected.Rest != got.Rest)
+					failures.Add($"{key} Backend GetObjectAttributes: 기대 {expected.Rest}, 실제 {got.Rest}");
+				if (got.PartsText != expected.PartsText && got.PartsText != ListText(actualParts))
+					failures.Add($"{key} Backend ObjectParts: 일반 {expected.PartsText} 또는 실제 구성 {ListText(actualParts)} 이어야 하는데 {got.PartsText}");
+			}
+
+			AssertNoFailures(failures, "Backend GetObjectAttributes 가 일반 요청과 다름 (복제기가 원본 파트 구성을 읽을 수 없음)");
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] Backend HeadObject 에 partNumber 를 주면 일반 HeadObject 와 같이 그 파트의 크기와 x-amz-mp-parts-count 를 돌려주는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendHeadObjectPartNumber()
+		{
+			TestId = 64;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			var failures = new List<string>();
+			foreach (var layout in new LayoutCase[] { new(null, null), new(ChecksumAlgorithm.CRC32, ChecksumType.COMPOSITE),
+				new(ChecksumAlgorithm.CRC32, ChecksumType.FULL_OBJECT) })
+			{
+				var key = $"source/{layout.Label}";
+				var versionId = UploadLayoutSource(client, bucketName, key, layout).VersionId;
+
+				// 대조군: 일반 HeadObject partNumber
+				var expected = PartHeads(client, bucketName, key, versionId);
+				Assert.True(LayoutPartSizes.Count == expected.Count, $"{key} 일반 HeadObject partNumber 수: {ListText(expected)}");
+				try
+				{
+					var got = PartHeads(backendClient, bucketName, key, versionId);
+					if (ListText(expected) != ListText(got))
+						failures.Add($"{key} Backend HeadObject partNumber: 기대 {ListText(expected)}, 실제 {ListText(got)}");
+				}
+				catch (AggregateException e)
+				{
+					failures.Add($"{key} Backend HeadObject partNumber 실패 {(int)GetStatus(e)} {GetErrorCode(e)}");
+				}
+			}
+
+			AssertNoFailures(failures, "Backend HeadObject partNumber 가 일반 HeadObject 와 다름"
+				+ " (\"번호:Content-Length:x-amz-mp-parts-count\", GW KsanHeadObject partNumber 무시)");
+		}
+
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제하면 복제본의 ETag·체크섬·파트 수·파트별 크기·체크섬·내용이 원본과 같은지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestBackendMultipartUploadLayoutReplication()
+		{
+			TestId = 63;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+
+			var failures = new List<string>();
+			foreach (var layout in LayoutCases())
+			{
+				var sourceKey = $"source/{layout.Label}";
+				var targetKey = $"target/{layout.Label}";
+				var (versionId, sourceBody) = UploadLayoutSource(client, bucketName, sourceKey, layout);
+
+				try
+				{
+					BackendLayoutMultipartUpload(client, backendClient, bucketName, sourceKey, bucketName, targetKey,
+						versionId, failures);
+				}
+				catch (AggregateException e)
+				{
+					failures.Add($"{targetKey} Backend 멀티파트 복제 실패 {(int)GetStatus(e)} {GetErrorCode(e)}");
+					continue;
+				}
+
+				// 일반 클라이언트로 원본·복제본 비교
+				var expected = ObjectAttributesOf(client, bucketName, sourceKey, versionId, LayoutMaxParts).ToString();
+				var got = ObjectAttributesOf(client, bucketName, targetKey, versionId, LayoutMaxParts).ToString();
+				if (expected != got)
+					failures.Add($"{targetKey} GetObjectAttributes: 원본 {expected}, 복제본 {got}");
+				var expectedHeads = ListText(PartHeads(client, bucketName, sourceKey, versionId));
+				var gotHeads = ListText(PartHeads(client, bucketName, targetKey, versionId));
+				if (expectedHeads != gotHeads)
+					failures.Add($"{targetKey} HeadObject partNumber: 원본 {expectedHeads}, 복제본 {gotHeads}");
+				var expectedChecksum = ChecksumText(client.HeadObject(bucketName, sourceKey, versionId: versionId,
+					checksumMode: ChecksumMode.ENABLED));
+				var gotChecksum = ChecksumText(client.HeadObject(bucketName, targetKey, versionId: versionId,
+					checksumMode: ChecksumMode.ENABLED));
+				if (expectedChecksum != gotChecksum)
+					failures.Add($"{targetKey} HeadObject 체크섬: 원본 {expectedChecksum}, 복제본 {gotChecksum}");
+				var body = GetBody(client.GetObject(bucketName, targetKey, versionId: versionId));
+				if (sourceBody != body)
+					failures.Add($"{targetKey} 내용: 기대 {sourceBody.Length}바이트 MD5 {S3Utils.GetMD5(sourceBody)}, 실제 {body.Length}바이트 MD5 {S3Utils.GetMD5(body)}");
+			}
+
+			AssertNoFailures(failures, "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름");
+		}
+
+		/// <summary>
+		/// 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
+		/// Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.
+		/// </summary>
+		static void BackendLayoutMultipartUpload(S3Client client, S3Client backendClient, string sourceBucketName,
+			string sourceKey, string targetBucketName, string targetKey, string versionId, List<string> failures)
+		{
+			LayoutAttributes attributes;
+			var layoutClient = backendClient; // 파트 구성을 읽는 클라이언트
+			try
+			{
+				attributes = ObjectAttributesOf(backendClient, sourceBucketName, sourceKey, versionId, 1000);
+			}
+			catch (AggregateException e)
+			{
+				failures.Add($"{sourceKey} Backend GetObjectAttributes 실패 {(int)GetStatus(e)} {GetErrorCode(e)} (일반 요청으로 구성을 읽어 계속)");
+				layoutClient = client;
+				attributes = ObjectAttributesOf(client, sourceBucketName, sourceKey, versionId, 1000);
+			}
+			// 체크섬 알고리즘·타입: "CRC32=값" 의 알고리즘과 ChecksumType
+			var checksumValue = attributes.Checksum;
+			var algorithm = string.IsNullOrEmpty(checksumValue) ? null
+				: ChecksumAlgorithm.FindValue(checksumValue[..checksumValue.IndexOf('=')]);
+			var type = attributes.ChecksumType == null ? null : ChecksumType.FindValue(attributes.ChecksumType);
+
+			// 파트 경계: ObjectParts 가 있으면 그 크기·체크섬, 없으면 HeadObject partNumber 크기
+			var sizes = new List<long>();
+			var partChecksums = new List<string>();
+			if (attributes.Parts.Count > 0)
+			{
+				foreach (var part in attributes.Parts)
+				{
+					var fields = part.Split(':', 3);
+					sizes.Add(long.Parse(fields[1]));
+					partChecksums.Add(fields[2].Length == 0 ? null : fields[2][(fields[2].IndexOf('=') + 1)..]);
+				}
+			}
+			else
+			{
+				foreach (var partHead in PartHeads(layoutClient, sourceBucketName, sourceKey, versionId))
+				{
+					sizes.Add(long.Parse(partHead.Split(':')[1]));
+					partChecksums.Add(null);
+				}
+			}
+
+			// 원본 HeadObject 헤더(메타데이터·체크섬 헤더 포함)를 옮기고 체크섬 알고리즘·타입을 지정해 시작
+			var head = backendClient.HeadObject(sourceBucketName, sourceKey, versionId: versionId);
+			var headHeaders = backendClient.GetRawResponseHeaders();
+			var uploadId = backendClient.InitiateMultipartUpload(targetBucketName, targetKey,
+				metadataList: CopyBackendMetadata(head.Metadata), headerList: CopyBackendHeaders(headHeaders),
+				checksumAlgorithm: algorithm, checksumType: algorithm == null ? null : type).UploadId;
+
+			var completedParts = new List<PartETag>();
+			long offset = 0;
+			for (var index = 0; index < sizes.Count; index++)
+			{
+				var partNumber = index + 1;
+				var range = new ByteRange(offset, offset + sizes[index] - 1);
+				offset += sizes[index];
+				var part = GetBody(backendClient.GetObject(sourceBucketName, sourceKey, versionId: versionId, range: range));
+				// 파트 체크섬: ObjectParts 값, 없으면(FULL_OBJECT) 파트 내용으로 계산
+				var partChecksum = algorithm == null ? null
+					: partChecksums[index] ?? CheckSum.CalculateChecksum(algorithm, part);
+				var partResponse = backendClient.UploadPart(targetBucketName, targetKey, uploadId, part, partNumber,
+					checksumAlgorithm: partChecksum == null ? null : algorithm, checksumValue: partChecksum);
+				var completed = new PartETag(partNumber, partResponse.ETag);
+				if (partChecksum != null)
+					CheckSum.SetChecksum(completed, algorithm, partChecksum);
+				completedParts.Add(completed);
+			}
+			backendClient.CompleteMultipartUpload(targetBucketName, targetKey, uploadId, completedParts, checksumType: type,
+				headerList: [
+					new(BackendHeaders.IFS_VERSION_ID, versionId),
+					new(BackendHeaders.KSAN_VERSION_ID, versionId),
+				]);
+		}
+
+		#endregion
+
 		/// <summary>내일까지의 보존 기한(초 단위)</summary>
 		static DateTime RetainUntilTomorrow()
 		{

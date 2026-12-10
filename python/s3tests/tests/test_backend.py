@@ -1754,6 +1754,613 @@ class TestBackend(S3TestBase):
 
     # endregion
 
+    # region 복제기가 읽고 쓰는 백엔드 API 응답 (GW KsanGetObject·KsanHeadObject·KsanCreateMultipartUpload)
+
+    @pytest.mark.tag("Replication")
+    def test_backend_get_head_object_checksum_headers(self):
+        """Backend GetObject·HeadObject 가 일반 GetObject·HeadObject(ChecksumMode ENABLED)와 같은
+        x-amz-checksum-<알고리즘>, x-amz-checksum-type 응답 헤더를 돌려주는지 확인.
+        수정 전 GW 의 KsanGetObject·KsanHeadObject 는 체크섬 헤더를 돌려주지 않아 복제본에 체크섬이 옮겨지지 않았다
+        (replication-usage TC11). 단일 PUT 체크섬이므로 Backend 응답에는 x-amz-checksum-type: FULL_OBJECT 도 요구한다
+        (일반 GetObject 의 x-amz-checksum-type 은 이 케이스에서 보지 않는다)."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 58)
+
+        # 복제 원본과 같이 버저닝 활성화
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        failures: list[str] = []
+        for algorithm in REPLICATION_CHECKSUMS:
+            key = f"checksum/{algorithm}"
+            value = checksum.calculate_checksum(algorithm, key)
+            put_params = {"Bucket": bucket_name, "Key": key, "Body": key.encode("utf-8")}
+            checksum.set_checksum(put_params, algorithm, value)
+            version_id = client.put_object(**put_params)["VersionId"]
+            checksum_header = f"x-amz-checksum-{algorithm.lower()}"
+            params = {"Bucket": bucket_name, "Key": key, "VersionId": version_id, "ChecksumMode": "ENABLED"}
+
+            # 대조군: 일반 GetObject·HeadObject(ChecksumMode ENABLED)
+            get_headers = self._get_checksum_headers(self._read_and_close(client.get_object(**params)))
+            head_headers = self._get_checksum_headers(client.head_object(**params))
+            assert get_headers.get(checksum_header) == value, f"{key} 일반 GetObject {checksum_header}"
+            assert head_headers.get(checksum_header) == value, f"{key} 일반 HeadObject {checksum_header}"
+
+            # Backend GetObject·HeadObject 도 같은 체크섬 헤더를 돌려줘야 한다
+            backend_get_headers = self._get_checksum_headers(
+                self._read_and_close(backend_client.get_object(**params))
+            )
+            backend_head_headers = self._get_checksum_headers(backend_client.head_object(**params))
+            # 단일 PUT 체크섬은 FULL_OBJECT 다. 일반 GetObject 가 x-amz-checksum-type 을 빠뜨려도 Backend 에는 요구한다
+            expected = {checksum_header: value, "x-amz-checksum-type": "FULL_OBJECT"}
+            if expected != backend_get_headers:
+                failures.append(
+                    f"{key} Backend GetObject(KsanGetObject): 기대 {dict(sorted(expected.items()))}, "
+                    f"실제 {backend_get_headers} (일반 GetObject {get_headers})"
+                )
+            if expected != backend_head_headers:
+                failures.append(
+                    f"{key} Backend HeadObject(KsanHeadObject): 기대 {dict(sorted(expected.items()))}, "
+                    f"실제 {backend_head_headers} (일반 HeadObject {head_headers})"
+                )
+
+        assert failures == [], (
+            "Backend GetObject·HeadObject 의 x-amz-checksum-* 응답이 일반 요청과 다름"
+            " (GW KsanGetObject·KsanHeadObject 체크섬 헤더 누락, replication-usage TC11)"
+        )
+
+    @staticmethod
+    def _get_checksum_headers(response: dict) -> dict:
+        """응답 헤더 중 x-amz-checksum-* 만 이름을 소문자로 바꿔 모은다(이름순)"""
+        headers = response["ResponseMetadata"]["HTTPHeaders"]
+        return dict(
+            sorted((name.lower(), value) for name, value in headers.items() if name.lower().startswith("x-amz-checksum-"))
+        )
+
+    @staticmethod
+    def _read_and_close(response: dict) -> dict:
+        """GetObject 본문을 다 읽고 닫는다(연결을 돌려주려고). 응답은 그대로 돌려준다"""
+        response["Body"].read()
+        response["Body"].close()
+        return response
+
+    @staticmethod
+    def _error_text(e: ClientError) -> str:
+        return f"{e.response['ResponseMetadata']['HTTPStatusCode']} {e.response.get('Error', {}).get('Code')}"
+
+    @pytest.mark.tag("Replication")
+    def test_backend_put_object_encryption_replication(self):
+        """[Replication] 복제기와 같이 Backend PutObject(원본 GetObject 응답 헤더를 옮김)로 복제할 때
+        원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+        원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다."""
+        self._check_backend_encryption_replication("PutObject", 60)
+
+    @pytest.mark.tag("Replication")
+    def test_backend_copy_object_encryption_replication(self):
+        """[Replication] Backend CopyObject(원본 버전 ID 지정)로 복제할 때
+        원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+        복제 CopyObject 는 일반 CopyObject 와 같이 동작해야 하므로, 같은 원본을 일반 클라이언트로 같은 대상 버킷에
+        복사한 결과의 암호화를 기대값으로 쓴다."""
+        self._check_backend_encryption_replication("CopyObject", 61)
+
+    @pytest.mark.tag("Replication")
+    def test_backend_multipart_upload_encryption_replication(self):
+        """[Replication] 복제기와 같이 Backend 멀티파트 업로드(원본 HeadObject 응답 헤더를 CreateMultipartUpload 에
+        옮김)로 복제할 때 원본(일반·SSE-S3 멀티파트) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이
+        맞는지 확인. 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+        replication-usage TC23(SSE 없는 멀티파트 → 기본 암호화 버킷)이 이 행렬의 일반→SSE 칸이다."""
+        self._check_backend_encryption_replication("MultipartUpload", 59)
+
+    # 복제 암호화 행렬에서 원본·대상 한 칸: (표시 이름, SSE 여부)
+    ENCRYPTION_CASES = (("일반", False), ("SSE", True))
+
+    def _check_backend_encryption_replication(self, operation: str, test_id: int) -> None:
+        """원본 버킷에 일반·SSE-S3 오브젝트를 하나씩 올리고, 일반 대상 버킷과 기본 암호화(SSE-S3) 대상 버킷에
+        operation(PutObject·CopyObject·MultipartUpload) 방식의 Backend 요청으로 복제해 4가지 결과를 한 번에 확인한다."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        multipart = operation == "MultipartUpload"
+        source_bucket_name = self.create_bucket(client, test_id)
+        target_bucket_names = {False: self.create_bucket(client, test_id), True: self.create_bucket(client, test_id)}
+
+        # 버저닝 활성화, SSE 대상 버킷은 기본 암호화(SSE-S3)
+        self.check_configure_versioning_retry(source_bucket_name, "Enabled")
+        for target_bucket_name in target_bucket_names.values():
+            self.check_configure_versioning_retry(target_bucket_name, "Enabled")
+        client.put_bucket_encryption(
+            Bucket=target_bucket_names[True],
+            ServerSideEncryptionConfiguration={
+                "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+            },
+        )
+
+        failures: list[str] = []
+        for source_label, source_sse in self.ENCRYPTION_CASES:
+            # 일반 클라이언트로 원본 업로드 (멀티파트는 5MB + 1MB)
+            source_key = f"source-{source_label}"
+            sse = "AES256" if source_sse else None
+            sse_params = {"ServerSideEncryption": sse} if sse else {}
+            if multipart:
+                parts = utils.generate_random_string(6 * md.MB, 5 * md.MB)
+                body = "".join(parts)
+                upload_id = client.create_multipart_upload(Bucket=source_bucket_name, Key=source_key, **sse_params)[
+                    "UploadId"
+                ]
+                upload_data = MultipartUploadV2Data()
+                for part in parts:
+                    part_number = upload_data.next_part_number()
+                    part_response = client.upload_part(
+                        Bucket=source_bucket_name,
+                        Key=source_key,
+                        UploadId=upload_id,
+                        PartNumber=part_number,
+                        Body=part.encode("utf-8"),
+                    )
+                    upload_data.add_part(part_response["ETag"], part_number)
+                version_id = client.complete_multipart_upload(
+                    Bucket=source_bucket_name,
+                    Key=source_key,
+                    UploadId=upload_id,
+                    MultipartUpload={"Parts": upload_data.parts},
+                )["VersionId"]
+            else:
+                body = utils.random_text_to_long(10 * md.KB)
+                version_id = client.put_object(
+                    Bucket=source_bucket_name, Key=source_key, Body=body.encode("utf-8"), **sse_params
+                )["VersionId"]
+            # 대조군: 원본 암호화 상태
+            source_head = client.head_object(Bucket=source_bucket_name, Key=source_key, VersionId=version_id)
+            assert source_head.get("ServerSideEncryption") == sse, f"{source_key} 원본 x-amz-server-side-encryption"
+
+            for target_label, target_sse in self.ENCRYPTION_CASES:
+                target_bucket_name = target_bucket_names[target_sse]
+                target_key = f"{source_label}-to-{target_label}"
+                label = f"{source_label}→{target_label}({operation})"
+                try:
+                    if operation == "PutObject":
+                        self.backend_put_object(
+                            backend_client, source_bucket_name, source_key, target_bucket_name, target_key, version_id
+                        )
+                    elif operation == "CopyObject":
+                        self.backend_copy_object(
+                            backend_client,
+                            source_bucket_name,
+                            source_key,
+                            target_bucket_name,
+                            target_key,
+                            version_id,
+                            version_id,
+                        )
+                    else:
+                        self.backend_multipart_upload(
+                            backend_client, source_bucket_name, source_key, target_bucket_name, target_key, version_id
+                        )
+                except ClientError as e:
+                    failures.append(f"{label}: Backend 요청 실패 {self._error_text(e)}")
+                    continue
+
+                # 복제 PUT·멀티파트는 원본 헤더(SSE 포함)를 옮기므로 원본 SSE 또는 대상 기본 암호화를 따른다.
+                # 복제 CopyObject 는 일반 CopyObject 결과와 같아야 한다
+                if operation == "CopyObject":
+                    user_key = f"{target_key}-user"
+                    client.copy_object(
+                        CopySource={"Bucket": source_bucket_name, "Key": source_key, "VersionId": version_id},
+                        Bucket=target_bucket_name,
+                        Key=user_key,
+                    )
+                    expected = client.head_object(Bucket=target_bucket_name, Key=user_key).get("ServerSideEncryption")
+                else:
+                    expected = "AES256" if source_sse or target_sse else None
+                target_head = client.head_object(Bucket=target_bucket_name, Key=target_key, VersionId=version_id)
+                if target_head.get("ServerSideEncryption") != expected:
+                    failures.append(
+                        f"{label}: x-amz-server-side-encryption 기대 {self._text(expected)}, "
+                        f"실제 {self._text(target_head.get('ServerSideEncryption'))}"
+                    )
+                target_body = self.get_body(
+                    client.get_object(Bucket=target_bucket_name, Key=target_key, VersionId=version_id)
+                )
+                if body != target_body:
+                    failures.append(
+                        f"{label}: 내용 기대 {len(body)}바이트 MD5 {utils.get_md5(body)}, "
+                        f"실제 {len(target_body)}바이트 MD5 {utils.get_md5(target_body)}"
+                    )
+
+        assert failures == [], (
+            f"Backend {operation} 복제의 암호화·내용이 기대와 다름"
+            " (PUT·멀티파트: 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 AES256,"
+            " CopyObject: 일반 CopyObject 와 같아야 함. GW Ksan* 백엔드 API 문제)"
+        )
+
+    # endregion
+
+    # region 원본 파트 구성대로 복제 (Backend GetObjectAttributes)
+
+    # 원본 멀티파트 파트 크기. 복제기 PartSize(기본 1GB, 11.151 은 MultipartSize 5MB)와 다른 경계이고 마지막만 5MB 미만이다
+    LAYOUT_PART_SIZES = (5 * md.MB, 7 * md.MB, 5 * md.MB + 1, md.MB - 17)
+
+    # GetObjectAttributes ObjectParts 이어 받기를 보려고 한 번에 받을 파트 수를 일부러 작게 준다
+    LAYOUT_MAX_PARTS = 2
+
+    @staticmethod
+    def _layout_label(layout: tuple) -> str:
+        """원본 체크섬 조합 (알고리즘, 타입) 의 표시 이름. 알고리즘이 None 이면 체크섬 없이 올린다"""
+        algorithm, checksum_type = layout
+        return "none" if algorithm is None else f"{checksum_type}/{algorithm}"
+
+    @staticmethod
+    def _layout_cases() -> list:
+        """체크섬 없음 + COMPOSITE(CRC32·CRC32C·SHA1·SHA256) + FULL_OBJECT(CRC32·CRC32C·CRC64NVME)"""
+        cases = [(None, None)]
+        for checksum_type in ("COMPOSITE", "FULL_OBJECT"):
+            algorithms = (
+                checksum.COMPOSITE_ALGORITHMS if checksum_type == "COMPOSITE" else checksum.FULL_OBJECT_ALGORITHMS
+            )
+            for algorithm in REPLICATION_CHECKSUMS:
+                if algorithm in algorithms:
+                    cases.append((algorithm, checksum_type))
+        return cases
+
+    @classmethod
+    def _upload_layout_source(cls, client, bucket_name: str, key: str, layout: tuple) -> tuple:
+        """일반 클라이언트로 LAYOUT_PART_SIZES 대로 멀티파트 업로드하고 (versionId, 본문)을 돌려준다"""
+        algorithm, checksum_type = layout
+        upload_data = MultipartUploadV2Data()
+        create_params = {"Bucket": bucket_name, "Key": key}
+        if algorithm is not None:
+            create_params.update(ChecksumType=checksum_type, ChecksumAlgorithm=algorithm)
+        upload_data.upload_id = client.create_multipart_upload(**create_params)["UploadId"]
+        for size in cls.LAYOUT_PART_SIZES:
+            part = utils.random_text_to_long(size)
+            upload_data.append_body(part)
+            part_params = {
+                "Bucket": bucket_name,
+                "Key": key,
+                "UploadId": upload_data.upload_id,
+                "PartNumber": upload_data.next_part_number(),
+                "Body": part.encode("utf-8"),
+            }
+            if algorithm is None:
+                upload_data.add_part(client.upload_part(**part_params)["ETag"])
+            else:
+                checksum.apply_put_checksum_params(part_params, algorithm, part)
+                upload_data.add_part_with_checksum(algorithm, client.upload_part(**part_params))
+        complete_params = {
+            "Bucket": bucket_name,
+            "Key": key,
+            "UploadId": upload_data.upload_id,
+            "MultipartUpload": {"Parts": upload_data.parts},
+        }
+        if checksum_type is not None:
+            complete_params["ChecksumType"] = checksum_type
+        version_id = client.complete_multipart_upload(**complete_params)["VersionId"]
+        return version_id, upload_data.get_body()
+
+    @staticmethod
+    def _text(value) -> str:
+        """Java 문자열 연결과 같게 None 을 null 로 적는다"""
+        return "null" if value is None else str(value)
+
+    @staticmethod
+    def _checksum_text(response: dict) -> str:
+        """체크섬 값들을 "알고리즘=값" 으로 (Checksum·ObjectPart·HeadObject 응답 공용). 없으면 빈 문자열"""
+        values = []
+        for algorithm in REPLICATION_CHECKSUMS:
+            value = checksum.get_checksum(response, algorithm)
+            if value is not None:
+                values.append(f"{algorithm}={value}")
+        return ",".join(values)
+
+    @classmethod
+    def _object_attributes(cls, client, bucket_name: str, key: str, version_id: str, max_parts: int) -> dict:
+        """GetObjectAttributes(ETag·Checksum·ObjectParts·ObjectSize)를 비교용 dict 로.
+        ObjectParts 는 max_parts 단위로 NextPartNumberMarker 를 따라 끝까지 이어 받고, 파트는 "번호:크기:체크섬" 이다"""
+        result: dict = {}
+        parts: list[str] = []
+        marker = None
+        page = 1
+        while True:
+            params = {
+                "Bucket": bucket_name,
+                "Key": key,
+                "VersionId": version_id,
+                "MaxParts": max_parts,
+                "ObjectAttributes": ["ETag", "Checksum", "ObjectParts", "ObjectSize"],
+            }
+            if marker is not None:
+                params["PartNumberMarker"] = marker
+            response = client.get_object_attributes(**params)
+            if page == 1:
+                etag = response.get("ETag")
+                result["ETag"] = None if etag is None else etag.replace('"', "")
+                result["ObjectSize"] = response.get("ObjectSize")
+                checksum_value = response.get("Checksum")
+                result["Checksum"] = None if checksum_value is None else cls._checksum_text(checksum_value)
+                result["ChecksumType"] = None if checksum_value is None else checksum_value.get("ChecksumType")
+            object_parts = response.get("ObjectParts")
+            if object_parts is None:
+                break
+            # Java putIfAbsent: 처음 받은 값(또는 null 이었으면 다음 값)을 쓴다
+            if result.get("TotalPartsCount") is None:
+                result["TotalPartsCount"] = object_parts.get("TotalPartsCount")
+            for part in object_parts.get("Parts", []):
+                parts.append(
+                    f"{cls._text(part.get('PartNumber'))}:{cls._text(part.get('Size'))}:{cls._checksum_text(part)}"
+                )
+            if (
+                object_parts.get("IsTruncated") is not True
+                or object_parts.get("NextPartNumberMarker") is None
+                or page >= 100
+            ):
+                break
+            marker = object_parts["NextPartNumberMarker"]
+            page += 1
+        result["Parts"] = parts
+        return result
+
+    @classmethod
+    def _part_heads(cls, client, bucket_name: str, key: str, version_id: str) -> list:
+        """HeadObject PartNumber=1..N 의 "번호:Content-Length:x-amz-mp-parts-count". N 은 PartNumber=1 의 파트 수"""
+        first = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id, PartNumber=1)
+        count = 1 if first.get("PartsCount") is None else first["PartsCount"]
+        heads = [f"1:{cls._text(first.get('ContentLength'))}:{cls._text(first.get('PartsCount'))}"]
+        for number in range(2, count + 1):
+            head = client.head_object(Bucket=bucket_name, Key=key, VersionId=version_id, PartNumber=number)
+            heads.append(f"{number}:{cls._text(head.get('ContentLength'))}:{cls._text(head.get('PartsCount'))}")
+        return heads
+
+    @classmethod
+    def _layout_parts(cls, body: str, layout: tuple) -> list:
+        """올린 본문과 LAYOUT_PART_SIZES 로 만든 실제 파트 구성 "번호:크기:알고리즘=파트 체크섬"
+        (체크섬 없음은 "번호:크기:")"""
+        algorithm = layout[0]
+        parts = []
+        offset = 0
+        for index, size in enumerate(cls.LAYOUT_PART_SIZES):
+            part = body[offset : offset + size]
+            offset += size
+            text = "" if algorithm is None else f"{algorithm}={checksum.calculate_checksum(algorithm, part)}"
+            parts.append(f"{index + 1}:{size}:{text}")
+        return parts
+
+    @pytest.mark.tag("Replication")
+    def test_backend_get_object_attributes_parts(self):
+        """[Replication] 복제기가 원본 파트 구성을 읽을 Backend GetObjectAttributes 가 일반 요청과 같은 값을 돌려주는지
+        확인. 원본은 파트 크기가 고르지 않은 멀티파트(5MB·7MB·5MB+1·1MB-17)를 체크섬 없음·COMPOSITE·FULL_OBJECT
+        조합마다 하나씩 올리고, ObjectParts 는 max-parts 2 로 이어 받아 비교한다.
+        파트 목록만은 일반 요청과 같거나 실제 올린 구성과 같으면 된다. 일반 요청(AWS 와 같음)은 COMPOSITE 에만 파트
+        목록을 주지만, 11.151 Backend 요청은 체크섬 없음·FULL_OBJECT 에도 실제 파트 크기·파트 체크섬을 준다."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 62)
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        failures: list[str] = []
+        for layout in self._layout_cases():
+            key = f"source/{self._layout_label(layout)}"
+            version_id, body = self._upload_layout_source(client, bucket_name, key, layout)
+            actual_parts = self._layout_parts(body, layout)
+
+            # 대조군: 일반 GetObjectAttributes. COMPOSITE 는 실제 파트 구성을 그대로 준다
+            expected = self._object_attributes(client, bucket_name, key, version_id, self.LAYOUT_MAX_PARTS)
+            assert expected.get("TotalPartsCount") == len(self.LAYOUT_PART_SIZES), f"{key} 일반 TotalPartsCount"
+            if layout[1] == "COMPOSITE":
+                assert expected["Parts"] == actual_parts, f"{key} 일반 ObjectParts"
+
+            try:
+                got = self._object_attributes(backend_client, bucket_name, key, version_id, self.LAYOUT_MAX_PARTS)
+            except ClientError as e:
+                failures.append(f"{key} Backend GetObjectAttributes 실패 {self._error_text(e)}")
+                continue
+            # 파트 목록 외에는 일반 요청과 같아야 한다
+            expected_rest = {name: value for name, value in expected.items() if name != "Parts"}
+            got_rest = {name: value for name, value in got.items() if name != "Parts"}
+            if expected_rest != got_rest:
+                failures.append(f"{key} Backend GetObjectAttributes: 기대 {expected_rest}, 실제 {got_rest}")
+            got_parts = got["Parts"]
+            if got_parts != expected["Parts"] and got_parts != actual_parts:
+                failures.append(
+                    f"{key} Backend ObjectParts: 일반 {expected['Parts']} 또는 실제 구성 {actual_parts} 이어야 하는데"
+                    f" {got_parts}"
+                )
+
+        assert failures == [], "Backend GetObjectAttributes 가 일반 요청과 다름 (복제기가 원본 파트 구성을 읽을 수 없음)"
+
+    @pytest.mark.tag("Replication")
+    def test_backend_head_object_part_number(self):
+        """[Replication] Backend HeadObject 에 PartNumber 를 주면 일반 HeadObject 와 같이 그 파트의 크기와
+        x-amz-mp-parts-count 를 돌려주는지 확인(원본은 test_backend_get_object_attributes_parts 와 같은 고르지 않은
+        파트)."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 64)
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        failures: list[str] = []
+        for layout in ((None, None), ("CRC32", "COMPOSITE"), ("CRC32", "FULL_OBJECT")):
+            key = f"source/{self._layout_label(layout)}"
+            version_id = self._upload_layout_source(client, bucket_name, key, layout)[0]
+
+            # 대조군: 일반 HeadObject PartNumber
+            expected = self._part_heads(client, bucket_name, key, version_id)
+            assert len(expected) == len(self.LAYOUT_PART_SIZES), f"{key} 일반 HeadObject partNumber 수"
+            try:
+                got = self._part_heads(backend_client, bucket_name, key, version_id)
+                if expected != got:
+                    failures.append(f"{key} Backend HeadObject partNumber: 기대 {expected}, 실제 {got}")
+            except ClientError as e:
+                failures.append(f"{key} Backend HeadObject partNumber 실패 {self._error_text(e)}")
+
+        assert failures == [], (
+            "Backend HeadObject partNumber 가 일반 HeadObject 와 다름"
+            ' ("번호:Content-Length:x-amz-mp-parts-count", GW KsanHeadObject partNumber 무시)'
+        )
+
+    @pytest.mark.tag("Replication")
+    def test_backend_multipart_upload_layout_replication(self):
+        """[Replication] 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제하면
+        복제본의 ETag·체크섬(알고리즘·값·ChecksumType)·파트 수·파트별 크기·체크섬·내용이 원본과 같은지 확인.
+        순서: 파트 경계·파트 체크섬을 Backend GetObjectAttributes ObjectParts(COMPOSITE)로, 파트 목록이 없으면
+        (FULL_OBJECT·체크섬 없음) Backend HeadObject PartNumber 로 정함 → Backend HeadObject 헤더를 옮기고 체크섬
+        알고리즘·타입을 지정해 CreateMultipartUpload → 파트마다 Backend 범위 GetObject → 파트 체크섬을 붙여 UploadPart
+        → 버전 ID 헤더로 Complete (replication-usage MP01 과 같은 기준)."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 63)
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+
+        failures: list[str] = []
+        for layout in self._layout_cases():
+            source_key = f"source/{self._layout_label(layout)}"
+            target_key = f"target/{self._layout_label(layout)}"
+            version_id, source_body = self._upload_layout_source(client, bucket_name, source_key, layout)
+
+            try:
+                self._backend_layout_multipart_upload(
+                    client, backend_client, bucket_name, source_key, bucket_name, target_key, version_id, failures
+                )
+            except ClientError as e:
+                failures.append(f"{target_key} Backend 멀티파트 복제 실패 {self._error_text(e)}")
+                continue
+
+            # 일반 클라이언트로 원본·복제본 비교
+            expected = self._object_attributes(client, bucket_name, source_key, version_id, self.LAYOUT_MAX_PARTS)
+            got = self._object_attributes(client, bucket_name, target_key, version_id, self.LAYOUT_MAX_PARTS)
+            if expected != got:
+                failures.append(f"{target_key} GetObjectAttributes: 원본 {expected}, 복제본 {got}")
+            expected_heads = self._part_heads(client, bucket_name, source_key, version_id)
+            got_heads = self._part_heads(client, bucket_name, target_key, version_id)
+            if expected_heads != got_heads:
+                failures.append(f"{target_key} HeadObject partNumber: 원본 {expected_heads}, 복제본 {got_heads}")
+            expected_checksum = self._checksum_text(
+                client.head_object(Bucket=bucket_name, Key=source_key, VersionId=version_id, ChecksumMode="ENABLED")
+            )
+            got_checksum = self._checksum_text(
+                client.head_object(Bucket=bucket_name, Key=target_key, VersionId=version_id, ChecksumMode="ENABLED")
+            )
+            if expected_checksum != got_checksum:
+                failures.append(f"{target_key} HeadObject 체크섬: 원본 {expected_checksum}, 복제본 {got_checksum}")
+            body = self.get_body(client.get_object(Bucket=bucket_name, Key=target_key, VersionId=version_id))
+            if source_body != body:
+                failures.append(
+                    f"{target_key} 내용: 기대 {len(source_body)}바이트 MD5 {utils.get_md5(source_body)}, "
+                    f"실제 {len(body)}바이트 MD5 {utils.get_md5(body)}"
+                )
+
+        assert failures == [], "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름"
+
+    def _backend_layout_multipart_upload(
+        self,
+        client,
+        backend_client,
+        source_bucket_name: str,
+        source_key: str,
+        target_bucket_name: str,
+        target_key: str,
+        version_id: str,
+        failures: list,
+    ) -> None:
+        """원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
+        Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다."""
+        layout_client = backend_client  # 파트 구성을 읽는 클라이언트
+        try:
+            attributes = self._object_attributes(backend_client, source_bucket_name, source_key, version_id, 1000)
+        except ClientError as e:
+            failures.append(
+                f"{source_key} Backend GetObjectAttributes 실패 {self._error_text(e)} (일반 요청으로 구성을 읽어 계속)"
+            )
+            layout_client = client
+            attributes = self._object_attributes(client, source_bucket_name, source_key, version_id, 1000)
+        # 체크섬 알고리즘·타입: "CRC32=값" 의 알고리즘과 ChecksumType
+        checksum_value = attributes.get("Checksum")
+        algorithm = None if not checksum_value else checksum_value[: checksum_value.index("=")]
+        checksum_type = attributes.get("ChecksumType")
+
+        # 파트 경계: ObjectParts 가 있으면 그 크기·체크섬, 없으면 HeadObject PartNumber 크기
+        sizes: list[int] = []
+        part_checksums: list = []
+        if attributes["Parts"]:
+            for part in attributes["Parts"]:
+                fields = part.split(":", 2)
+                sizes.append(int(fields[1]))
+                part_checksums.append(None if fields[2] == "" else fields[2][fields[2].index("=") + 1 :])
+        else:
+            for part_head in self._part_heads(layout_client, source_bucket_name, source_key, version_id):
+                sizes.append(int(part_head.split(":")[1]))
+                part_checksums.append(None)
+
+        # 원본 HeadObject 헤더(메타데이터·체크섬 헤더 포함)를 옮기고 체크섬 알고리즘·타입을 지정해 시작
+        head = backend_client.head_object(Bucket=source_bucket_name, Key=source_key, VersionId=version_id)
+        create_params = {"Bucket": target_bucket_name, "Key": target_key, "Metadata": head.get("Metadata") or {}}
+        if algorithm is not None:
+            create_params["ChecksumAlgorithm"] = algorithm
+            if checksum_type is not None:
+                create_params["ChecksumType"] = checksum_type
+        upload_id = self.backend_call_with_headers(
+            backend_client,
+            "CreateMultipartUpload",
+            self.backend_copy_headers(head),
+            lambda: backend_client.create_multipart_upload(**create_params),
+        )["UploadId"]
+
+        completed_parts = []
+        offset = 0
+        for index, size in enumerate(sizes):
+            part_number = index + 1
+            byte_range = f"bytes={offset}-{offset + size - 1}"
+            offset += size
+            part = self.get_body(
+                backend_client.get_object(
+                    Bucket=source_bucket_name, Key=source_key, VersionId=version_id, Range=byte_range
+                )
+            )
+            # 파트 체크섬: ObjectParts 값, 없으면(FULL_OBJECT) 파트 내용으로 계산
+            if algorithm is None:
+                part_checksum = None
+            elif part_checksums[index] is not None:
+                part_checksum = part_checksums[index]
+            else:
+                part_checksum = checksum.calculate_checksum(algorithm, part)
+            part_params = {
+                "Bucket": target_bucket_name,
+                "Key": target_key,
+                "UploadId": upload_id,
+                "PartNumber": part_number,
+                "Body": part.encode("utf-8"),
+            }
+            if part_checksum is not None:
+                checksum.set_checksum(part_params, algorithm, part_checksum)
+            part_response = backend_client.upload_part(**part_params)
+            completed = {"PartNumber": part_number, "ETag": part_response["ETag"]}
+            if part_checksum is not None:
+                checksum.set_checksum(completed, algorithm, part_checksum)
+            completed_parts.append(completed)
+
+        complete_params = {
+            "Bucket": target_bucket_name,
+            "Key": target_key,
+            "UploadId": upload_id,
+            "MultipartUpload": {"Parts": completed_parts},
+        }
+        if checksum_type is not None:
+            complete_params["ChecksumType"] = checksum_type
+        self.backend_call_with_headers(
+            backend_client,
+            "CompleteMultipartUpload",
+            {bh.IFS_VERSION_ID: version_id, bh.KSAN_VERSION_ID: version_id},
+            lambda: backend_client.complete_multipart_upload(**complete_params),
+        )
+
+    # endregion
+
     def _get_backend_client(self, headers: dict):
         """복제기가 아닌 송신기(수명주기·로그 전달)와 같은 헤더를 붙인 백엔드 클라이언트"""
         return self.create_client(self.config.is_secure, self.config.backend_user, True, extra_headers=headers)

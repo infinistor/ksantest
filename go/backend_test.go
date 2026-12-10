@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +21,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
@@ -1611,6 +1616,837 @@ func TestVersionIdHeaderIgnoredWithPolicy(t *testing.T) {
 // endregion
 
 // 송신기별 헤더 묶음에 쓰는 헤더 이름과 값
+// region 복제기가 읽고 쓰는 백엔드 API 응답 (GW KsanGetObject·KsanHeadObject·KsanCreateMultipartUpload)
+
+// Backend GetObject·HeadObject 가 일반 GetObject·HeadObject(ChecksumMode ENABLED)와 같은
+// x-amz-checksum-<알고리즘>, x-amz-checksum-type 응답 헤더를 돌려주는지 확인.
+// 수정 전 GW 의 KsanGetObject·KsanHeadObject 는 체크섬 헤더를 돌려주지 않아 복제본에 체크섬이 옮겨지지 않았다
+// (replication-usage TC11). 단일 PUT 체크섬이므로 Backend 응답에는 x-amz-checksum-type: FULL_OBJECT 도 요구한다
+// (일반 GetObject 의 x-amz-checksum-type 은 이 케이스에서 보지 않는다).
+func TestBackendGetHeadObjectChecksumHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	client := backendUserClient(s)
+	backend := newBackendClient(t, s)
+	ctx := context.Background()
+
+	// 복제 원본과 같이 버저닝 활성화
+	bucket := s.bucket(t, 58)
+	enableVersioning(t, s, bucket)
+
+	var failures []string
+	for _, algorithm := range replicationChecksums {
+		key := "checksum/" + string(algorithm)
+		value := checksumValue(algorithm, []byte(key))
+		input := &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: bytes.NewReader([]byte(key))}
+		setPutChecksum(input, algorithm, []byte(key), false)
+		created, err := client.PutObject(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		versionID := aws.ToString(created.VersionId)
+		checksumHeader := "x-amz-checksum-" + strings.ToLower(string(algorithm))
+
+		// 대조군: 일반 GetObject·HeadObject(ChecksumMode ENABLED)
+		getHeaders := getChecksumHeaders(t, client, bucket, key, versionID)
+		headHeaders := headChecksumHeaders(t, client, bucket, key, versionID)
+		if getHeaders[checksumHeader] != value || headHeaders[checksumHeader] != value {
+			t.Fatalf("%s 일반 GetObject %s=%q HeadObject %s=%q, want %q", key, checksumHeader, getHeaders[checksumHeader], checksumHeader, headHeaders[checksumHeader], value)
+		}
+
+		// Backend GetObject·HeadObject 도 같은 체크섬 헤더를 돌려줘야 한다
+		backendGetHeaders := getChecksumHeaders(t, backend, bucket, key, versionID)
+		backendHeadHeaders := headChecksumHeaders(t, backend, bucket, key, versionID)
+		// 단일 PUT 체크섬은 FULL_OBJECT 다. 일반 GetObject 가 x-amz-checksum-type 을 빠뜨려도 Backend 에는 요구한다
+		expected := map[string]string{checksumHeader: value, "x-amz-checksum-type": string(types.ChecksumTypeFullObject)}
+		if !maps.Equal(expected, backendGetHeaders) {
+			failures = append(failures, fmt.Sprintf("%s Backend GetObject(KsanGetObject): 기대 %v, 실제 %v (일반 GetObject %v)", key, expected, backendGetHeaders, getHeaders))
+		}
+		if !maps.Equal(expected, backendHeadHeaders) {
+			failures = append(failures, fmt.Sprintf("%s Backend HeadObject(KsanHeadObject): 기대 %v, 실제 %v (일반 HeadObject %v)", key, expected, backendHeadHeaders, headHeaders))
+		}
+	}
+
+	assertNoFailures(t, failures, "Backend GetObject·HeadObject 의 x-amz-checksum-* 응답이 일반 요청과 다름 (GW KsanGetObject·KsanHeadObject 체크섬 헤더 누락, replication-usage TC11)")
+}
+
+// [Replication] 복제기와 같이 Backend PutObject(원본 GetObject 응답 헤더를 옮김)로 복제할 때
+// 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+// 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+func TestBackendPutObjectEncryptionReplication(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	checkBackendEncryptionReplication(t, s, "PutObject", 60)
+}
+
+// [Replication] Backend CopyObject(원본 버전 ID 지정)로 복제할 때
+// 원본(일반·SSE-S3) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+// 복제 CopyObject 는 일반 CopyObject 와 같이 동작해야 하므로, 같은 원본을 일반 클라이언트로 같은 대상 버킷에
+// 복사한 결과의 암호화를 기대값으로 쓴다. CopyObject 는 원본 SSE 를 이어받지 않고 요청 헤더·대상 버킷 기본 암호화를 따른다.
+func TestBackendCopyObjectEncryptionReplication(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	checkBackendEncryptionReplication(t, s, "CopyObject", 61)
+}
+
+// [Replication] 복제기와 같이 Backend 멀티파트 업로드(원본 HeadObject 응답 헤더를 CreateMultipartUpload 에 옮김)로
+// 복제할 때 원본(일반·SSE-S3 멀티파트) × 대상 버킷(일반·기본 암호화 SSE-S3) 4가지 모두 암호화와 내용이 맞는지 확인.
+// 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 복제본은 AES256, 둘 다 아니면 암호화하지 않는다.
+// replication-usage TC23(SSE 없는 멀티파트 → 기본 암호화 버킷)이 이 행렬의 일반→SSE 칸이다.
+func TestBackendMultipartUploadEncryptionReplication(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	checkBackendEncryptionReplication(t, s, "MultipartUpload", 59)
+}
+
+// backendEncryptionCases 는 복제 암호화 행렬에서 원본·대상 한 칸이다.
+var backendEncryptionCases = []struct {
+	label string
+	sse   bool
+}{{"일반", false}, {"SSE", true}}
+
+// checkBackendEncryptionReplication 은 원본 버킷에 일반·SSE-S3 오브젝트를 하나씩 올리고, 일반 대상 버킷과 기본 암호화(SSE-S3)
+// 대상 버킷에 operation(PutObject·CopyObject·MultipartUpload) 방식의 Backend 요청으로 복제해 4가지 결과를 한 번에 확인한다.
+func checkBackendEncryptionReplication(t *testing.T, s *suite, operation string, id int) {
+	t.Helper()
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	client := backendUserClient(s)
+	backend := newBackendClient(t, s)
+	ctx := context.Background()
+	multipart := operation == "MultipartUpload"
+	sourceBucket := s.bucket(t, id)
+	targetBuckets := map[bool]string{false: s.bucket(t, id), true: s.bucket(t, id)}
+
+	// 버저닝 활성화, SSE 대상 버킷은 기본 암호화(SSE-S3)
+	enableVersioning(t, s, sourceBucket)
+	for _, targetBucket := range targetBuckets {
+		enableVersioning(t, s, targetBucket)
+	}
+	if _, err := client.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{Bucket: aws.String(targetBuckets[true]), ServerSideEncryptionConfiguration: &types.ServerSideEncryptionConfiguration{
+		Rules: []types.ServerSideEncryptionRule{{ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{SSEAlgorithm: types.ServerSideEncryptionAes256}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failures []string
+	for _, source := range backendEncryptionCases {
+		// 일반 클라이언트로 원본 업로드 (멀티파트는 5MB + 1MB)
+		sourceKey := "source-" + source.label
+		var sse types.ServerSideEncryption
+		if source.sse {
+			sse = types.ServerSideEncryptionAes256
+		}
+		var body []byte
+		var versionID string
+		if multipart {
+			created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), ServerSideEncryption: sse})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var parts []types.CompletedPart
+			for _, size := range []int{5 * backendMB, backendMB} {
+				part := randomTextToLong(size)
+				body = append(body, part...)
+				number := aws.Int32(int32(len(parts) + 1))
+				uploaded, err := client.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), UploadId: created.UploadId, PartNumber: number, Body: bytes.NewReader(part)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				parts = append(parts, types.CompletedPart{ETag: uploaded.ETag, PartNumber: number})
+			}
+			completed, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), UploadId: created.UploadId, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			versionID = aws.ToString(completed.VersionId)
+		} else {
+			body = randomTextToLong(10 * 1024)
+			created, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), Body: bytes.NewReader(body), ServerSideEncryption: sse})
+			if err != nil {
+				t.Fatal(err)
+			}
+			versionID = aws.ToString(created.VersionId)
+		}
+		// 대조군: 원본 암호화 상태
+		sourceHead, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), VersionId: aws.String(versionID)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sourceHead.ServerSideEncryption != sse {
+			t.Fatalf("%s 원본 x-amz-server-side-encryption=%q, want %q", sourceKey, sourceHead.ServerSideEncryption, sse)
+		}
+
+		for _, target := range backendEncryptionCases {
+			targetBucket := targetBuckets[target.sse]
+			targetKey := source.label + "-to-" + target.label
+			label := fmt.Sprintf("%s→%s(%s)", source.label, target.label, operation)
+			switch operation {
+			case "PutObject":
+				err = tryBackendReplicatePut(t, backend, sourceBucket, sourceKey, targetBucket, targetKey, versionID)
+			case "CopyObject":
+				_, err = backend.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), CopySource: aws.String(backendCopySource(sourceBucket, sourceKey, versionID))}, versionOption(versionID))
+			default:
+				err = tryBackendReplicateMultipart(t, backend, sourceBucket, sourceKey, targetBucket, targetKey, versionID)
+			}
+			if err != nil {
+				failures = append(failures, fmt.Sprintf("%s: Backend 요청 실패 %s", label, s3ErrorText(t, err)))
+				continue
+			}
+
+			// 복제 PUT·멀티파트는 원본 헤더(SSE 포함)를 옮기므로 원본 SSE 또는 대상 기본 암호화를 따른다.
+			// 복제 CopyObject 는 일반 CopyObject 결과와 같아야 한다
+			var expected types.ServerSideEncryption
+			if operation == "CopyObject" {
+				userKey := targetKey + "-user"
+				if _, err := client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(userKey), CopySource: aws.String(backendCopySource(sourceBucket, sourceKey, versionID))}); err != nil {
+					t.Fatal(err)
+				}
+				userHead, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(userKey)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				expected = userHead.ServerSideEncryption
+			} else if source.sse || target.sse {
+				expected = types.ServerSideEncryptionAes256
+			}
+			targetHead, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), VersionId: aws.String(versionID)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if targetHead.ServerSideEncryption != expected {
+				failures = append(failures, fmt.Sprintf("%s: x-amz-server-side-encryption 기대 %q, 실제 %q", label, expected, targetHead.ServerSideEncryption))
+			}
+			targetBody := readBackendBody(t, client, &s3.GetObjectInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), VersionId: aws.String(versionID)})
+			if !bytes.Equal(body, targetBody) {
+				failures = append(failures, fmt.Sprintf("%s: 내용 기대 %d바이트 MD5 %s, 실제 %d바이트 MD5 %s", label, len(body), md5Base64(string(body)), len(targetBody), md5Base64(string(targetBody))))
+			}
+		}
+	}
+
+	assertNoFailures(t, failures, fmt.Sprintf("Backend %s 복제의 암호화·내용이 기대와 다름 (PUT·멀티파트: 원본이 SSE 이거나 대상 버킷에 기본 암호화가 있으면 AES256, CopyObject: 일반 CopyObject 와 같아야 함. GW Ksan* 백엔드 API 문제)", operation))
+}
+
+// endregion
+
+// region 원본 파트 구성대로 복제 (Backend GetObjectAttributes)
+
+// layoutPartSizes 는 원본 멀티파트 파트 크기다. 복제기 PartSize(기본 1GB, 11.151 은 MultipartSize 5MB)와 다른 경계이고 마지막만 5MB 미만이다
+var layoutPartSizes = []int{5 * backendMB, 7 * backendMB, 5*backendMB + 1, backendMB - 17}
+
+// layoutMaxParts 는 GetObjectAttributes ObjectParts 이어 받기를 보려고 한 번에 받을 파트 수를 일부러 작게 준 값이다
+const layoutMaxParts = 2
+
+// layoutCase 는 원본 체크섬 조합이다. algorithm 이 비면 체크섬 없이 올린다
+type layoutCase struct {
+	algorithm    types.ChecksumAlgorithm
+	checksumType types.ChecksumType
+}
+
+func (l layoutCase) label() string {
+	if l.algorithm == "" {
+		return "none"
+	}
+	return string(l.checksumType) + "/" + string(l.algorithm)
+}
+
+// layoutCases 는 체크섬 없음 + COMPOSITE(CRC32·CRC32C·SHA1·SHA256) + FULL_OBJECT(CRC32·CRC32C·CRC64NVME) 이다.
+// replicationChecksums 가운데 각 타입이 지원하는 알고리즘만 고른다(Java CheckSum.COMPOSITE_ALGORITHMS·FULL_OBJECT_ALGORITHMS).
+func layoutCases() []layoutCase {
+	cases := []layoutCase{{}}
+	for _, checksumType := range []types.ChecksumType{types.ChecksumTypeComposite, types.ChecksumTypeFullObject} {
+		for _, algorithm := range replicationChecksums {
+			composite := algorithm != types.ChecksumAlgorithmCrc64nvme
+			fullObject := algorithm == types.ChecksumAlgorithmCrc32 || algorithm == types.ChecksumAlgorithmCrc32c || algorithm == types.ChecksumAlgorithmCrc64nvme
+			if (checksumType == types.ChecksumTypeComposite && composite) || (checksumType == types.ChecksumTypeFullObject && fullObject) {
+				cases = append(cases, layoutCase{algorithm, checksumType})
+			}
+		}
+	}
+	return cases
+}
+
+// uploadLayoutSource 는 일반 클라이언트로 layoutPartSizes 대로 멀티파트 업로드하고 버전 ID 와 본문을 돌려준다.
+func uploadLayoutSource(t *testing.T, client *s3.Client, bucket, key string, layout layoutCase) (string, []byte) {
+	t.Helper()
+	ctx := context.Background()
+	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), ChecksumAlgorithm: layout.algorithm, ChecksumType: layout.checksumType})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	var parts []types.CompletedPart
+	for _, size := range layoutPartSizes {
+		part := randomTextToLong(size)
+		body = append(body, part...)
+		number := aws.Int32(int32(len(parts) + 1))
+		uploaded, err := client.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId, PartNumber: number, Body: bytes.NewReader(part), ChecksumAlgorithm: layout.algorithm})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completed := types.CompletedPart{ETag: uploaded.ETag, PartNumber: number}
+		if layout.algorithm != "" {
+			value := checksumSet{uploaded.ChecksumCRC32, uploaded.ChecksumCRC32C, uploaded.ChecksumCRC64NVME, uploaded.ChecksumSHA1, uploaded.ChecksumSHA256}.get(layout.algorithm)
+			setCompletedPartChecksum(&completed, layout.algorithm, aws.ToString(value))
+		}
+		parts = append(parts, completed)
+	}
+	completed, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(key), UploadId: created.UploadId, ChecksumType: layout.checksumType, MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return aws.ToString(completed.VersionId), body
+}
+
+// checksumSet 은 체크섬 묶음(Checksum·ObjectPart·HeadObjectOutput·UploadPartOutput 공용)의 알고리즘별 값이다.
+type checksumSet struct {
+	crc32, crc32c, crc64nvme, sha1, sha256 *string
+}
+
+func (c checksumSet) get(algorithm types.ChecksumAlgorithm) *string {
+	switch algorithm {
+	case types.ChecksumAlgorithmCrc32:
+		return c.crc32
+	case types.ChecksumAlgorithmCrc32c:
+		return c.crc32c
+	case types.ChecksumAlgorithmCrc64nvme:
+		return c.crc64nvme
+	case types.ChecksumAlgorithmSha1:
+		return c.sha1
+	case types.ChecksumAlgorithmSha256:
+		return c.sha256
+	}
+	return nil
+}
+
+// text 는 체크섬 값들을 replicationChecksums 순서로 "알고리즘=값" 을 쉼표로 이어 돌려준다. 없으면 빈 문자열이다.
+func (c checksumSet) text() string {
+	var values []string
+	for _, algorithm := range replicationChecksums {
+		if value := c.get(algorithm); value != nil {
+			values = append(values, string(algorithm)+"="+*value)
+		}
+	}
+	return strings.Join(values, ",")
+}
+
+// setCompletedPartChecksum 은 CompletedPart 에 algorithm 의 체크섬 값을 넣는다.
+func setCompletedPartChecksum(part *types.CompletedPart, algorithm types.ChecksumAlgorithm, value string) {
+	switch algorithm {
+	case types.ChecksumAlgorithmCrc32:
+		part.ChecksumCRC32 = aws.String(value)
+	case types.ChecksumAlgorithmCrc32c:
+		part.ChecksumCRC32C = aws.String(value)
+	case types.ChecksumAlgorithmCrc64nvme:
+		part.ChecksumCRC64NVME = aws.String(value)
+	case types.ChecksumAlgorithmSha1:
+		part.ChecksumSHA1 = aws.String(value)
+	case types.ChecksumAlgorithmSha256:
+		part.ChecksumSHA256 = aws.String(value)
+	}
+}
+
+// setUploadPartChecksum 은 UploadPart 요청에 algorithm 의 체크섬 값을 넣는다.
+// 체크섬 헤더가 이미 있으면 SDK 는 WHEN_SUPPORTED 기본 CRC32 를 덧붙이지 않는다.
+func setUploadPartChecksum(input *s3.UploadPartInput, algorithm types.ChecksumAlgorithm, value string) {
+	switch algorithm {
+	case types.ChecksumAlgorithmCrc32:
+		input.ChecksumCRC32 = aws.String(value)
+	case types.ChecksumAlgorithmCrc32c:
+		input.ChecksumCRC32C = aws.String(value)
+	case types.ChecksumAlgorithmCrc64nvme:
+		input.ChecksumCRC64NVME = aws.String(value)
+	case types.ChecksumAlgorithmSha1:
+		input.ChecksumSHA1 = aws.String(value)
+	case types.ChecksumAlgorithmSha256:
+		input.ChecksumSHA256 = aws.String(value)
+	}
+}
+
+// layoutAttributes 는 GetObjectAttributes(ETag·Checksum·ObjectParts·ObjectSize)를 비교용으로 모은 값이다.
+// Java 의 맵과 같이 응답에 없는 값은 "null", ObjectParts 가 없으면 TotalPartsCount 는 빈 문자열(키 없음)이다.
+type layoutAttributes struct {
+	ETag, ObjectSize, Checksum, ChecksumType, TotalPartsCount string
+	// Parts 는 "번호:크기:체크섬" 이다
+	Parts []string
+}
+
+// sameExceptParts 는 파트 목록을 뺀 나머지가 같은지 본다.
+func (a layoutAttributes) sameExceptParts(b layoutAttributes) bool {
+	return a.ETag == b.ETag && a.ObjectSize == b.ObjectSize && a.Checksum == b.Checksum && a.ChecksumType == b.ChecksumType && a.TotalPartsCount == b.TotalPartsCount
+}
+
+func (a layoutAttributes) equal(b layoutAttributes) bool {
+	return a.sameExceptParts(b) && slices.Equal(a.Parts, b.Parts)
+}
+
+func (a layoutAttributes) String() string {
+	return fmt.Sprintf("{ETag=%s, ObjectSize=%s, Checksum=%s, ChecksumType=%s, TotalPartsCount=%s, Parts=%v}", a.ETag, a.ObjectSize, a.Checksum, a.ChecksumType, a.TotalPartsCount, a.Parts)
+}
+
+// restText 는 파트 목록을 뺀 나머지를 실패 메시지용으로 돌려준다.
+func (a layoutAttributes) restText() string {
+	return fmt.Sprintf("{ETag=%s, ObjectSize=%s, Checksum=%s, ChecksumType=%s, TotalPartsCount=%s}", a.ETag, a.ObjectSize, a.Checksum, a.ChecksumType, a.TotalPartsCount)
+}
+
+// nullText 는 Java 의 String.valueOf 와 같이 nil 을 "null" 로 바꾼다.
+func nullText[T any](value *T) string {
+	if value == nil {
+		return "null"
+	}
+	return fmt.Sprint(*value)
+}
+
+// objectAttributes 는 GetObjectAttributes 를 비교용 값으로 바꾼다.
+// ObjectParts 는 maxParts 단위로 NextPartNumberMarker 를 따라 끝까지 이어 받는다.
+func objectAttributes(client *s3.Client, bucket, key, versionID string, maxParts int32) (layoutAttributes, error) {
+	result := layoutAttributes{Parts: []string{}}
+	var marker *string
+	for page := 1; ; page++ {
+		out, err := client.GetObjectAttributes(context.Background(), &s3.GetObjectAttributesInput{
+			Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), MaxParts: aws.Int32(maxParts), PartNumberMarker: marker,
+			ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag, types.ObjectAttributesChecksum, types.ObjectAttributesObjectParts, types.ObjectAttributesObjectSize},
+		})
+		if err != nil {
+			return result, err
+		}
+		if page == 1 {
+			result.ETag = "null"
+			if out.ETag != nil {
+				result.ETag = strings.ReplaceAll(*out.ETag, `"`, "")
+			}
+			result.ObjectSize = nullText(out.ObjectSize)
+			result.Checksum, result.ChecksumType = "null", "null"
+			if out.Checksum != nil {
+				result.Checksum = checksumSet{out.Checksum.ChecksumCRC32, out.Checksum.ChecksumCRC32C, out.Checksum.ChecksumCRC64NVME, out.Checksum.ChecksumSHA1, out.Checksum.ChecksumSHA256}.text()
+				if out.Checksum.ChecksumType != "" {
+					result.ChecksumType = string(out.Checksum.ChecksumType)
+				}
+			}
+		}
+		objectParts := out.ObjectParts
+		if objectParts == nil {
+			break
+		}
+		if result.TotalPartsCount == "" {
+			result.TotalPartsCount = nullText(objectParts.TotalPartsCount)
+		}
+		for _, part := range objectParts.Parts {
+			result.Parts = append(result.Parts, fmt.Sprintf("%s:%s:%s", nullText(part.PartNumber), nullText(part.Size),
+				checksumSet{part.ChecksumCRC32, part.ChecksumCRC32C, part.ChecksumCRC64NVME, part.ChecksumSHA1, part.ChecksumSHA256}.text()))
+		}
+		if !aws.ToBool(objectParts.IsTruncated) || objectParts.NextPartNumberMarker == nil || page >= 100 {
+			break
+		}
+		marker = objectParts.NextPartNumberMarker
+	}
+	return result, nil
+}
+
+// partHeads 는 HeadObject partNumber=1..N 의 "번호:Content-Length:x-amz-mp-parts-count" 다. N 은 partNumber=1 의 파트 수다.
+func partHeads(client *s3.Client, bucket, key, versionID string) ([]string, error) {
+	ctx := context.Background()
+	first, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), PartNumber: aws.Int32(1)})
+	if err != nil {
+		return nil, err
+	}
+	count := int32(1)
+	if first.PartsCount != nil {
+		count = *first.PartsCount
+	}
+	heads := []string{fmt.Sprintf("1:%s:%s", nullText(first.ContentLength), nullText(first.PartsCount))}
+	for number := int32(2); number <= count; number++ {
+		head, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), PartNumber: aws.Int32(number)})
+		if err != nil {
+			return nil, err
+		}
+		heads = append(heads, fmt.Sprintf("%d:%s:%s", number, nullText(head.ContentLength), nullText(head.PartsCount)))
+	}
+	return heads, nil
+}
+
+// layoutParts 는 올린 본문과 layoutPartSizes 로 만든 실제 파트 구성 "번호:크기:알고리즘=파트 체크섬" 이다(체크섬 없음은 "번호:크기:").
+func layoutParts(body []byte, layout layoutCase) []string {
+	var parts []string
+	offset := 0
+	for index, size := range layoutPartSizes {
+		part := body[offset : offset+size]
+		offset += size
+		checksum := ""
+		if layout.algorithm != "" {
+			checksum = string(layout.algorithm) + "=" + checksumValue(layout.algorithm, part)
+		}
+		parts = append(parts, fmt.Sprintf("%d:%d:%s", index+1, size, checksum))
+	}
+	return parts
+}
+
+// [Replication] 복제기가 원본 파트 구성을 읽을 Backend GetObjectAttributes 가 일반 요청과 같은 값을 돌려주는지 확인.
+// 원본은 파트 크기가 고르지 않은 멀티파트(5MB·7MB·5MB+1·1MB-17)를 체크섬 없음·COMPOSITE·FULL_OBJECT 조합마다
+// 하나씩 올리고, ObjectParts 는 max-parts 2 로 이어 받아 비교한다.
+// 파트 목록만은 일반 요청과 같거나 실제 올린 구성과 같으면 된다. 일반 요청(AWS 와 같음)은 COMPOSITE 에만 파트 목록을
+// 주지만, 11.151 Backend 요청은 체크섬 없음·FULL_OBJECT 에도 실제 파트 크기·파트 체크섬을 준다.
+func TestBackendGetObjectAttributesParts(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	client := backendUserClient(s)
+	backend := newBackendClient(t, s)
+	bucket := s.bucket(t, 62)
+	enableVersioning(t, s, bucket)
+
+	var failures []string
+	for _, layout := range layoutCases() {
+		key := "source/" + layout.label()
+		versionID, body := uploadLayoutSource(t, client, bucket, key, layout)
+		actualParts := layoutParts(body, layout)
+
+		// 대조군: 일반 GetObjectAttributes. COMPOSITE 는 실제 파트 구성을 그대로 준다
+		expected, err := objectAttributes(client, bucket, key, versionID, layoutMaxParts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expected.TotalPartsCount != fmt.Sprint(len(layoutPartSizes)) {
+			t.Fatalf("%s 일반 TotalPartsCount=%s, want %d", key, expected.TotalPartsCount, len(layoutPartSizes))
+		}
+		if layout.checksumType == types.ChecksumTypeComposite && !slices.Equal(actualParts, expected.Parts) {
+			t.Fatalf("%s 일반 ObjectParts=%v, want %v", key, expected.Parts, actualParts)
+		}
+
+		got, err := objectAttributes(backend, bucket, key, versionID, layoutMaxParts)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s Backend GetObjectAttributes 실패 %s", key, s3ErrorText(t, err)))
+			continue
+		}
+		// 파트 목록 외에는 일반 요청과 같아야 한다
+		if !expected.sameExceptParts(got) {
+			failures = append(failures, fmt.Sprintf("%s Backend GetObjectAttributes: 기대 %s, 실제 %s", key, expected.restText(), got.restText()))
+		}
+		if !slices.Equal(got.Parts, expected.Parts) && !slices.Equal(got.Parts, actualParts) {
+			failures = append(failures, fmt.Sprintf("%s Backend ObjectParts: 일반 %v 또는 실제 구성 %v 이어야 하는데 %v", key, expected.Parts, actualParts, got.Parts))
+		}
+	}
+
+	assertNoFailures(t, failures, "Backend GetObjectAttributes 가 일반 요청과 다름 (복제기가 원본 파트 구성을 읽을 수 없음)")
+}
+
+// [Replication] Backend HeadObject 에 partNumber 를 주면 일반 HeadObject 와 같이 그 파트의 크기와
+// x-amz-mp-parts-count 를 돌려주는지 확인(원본은 TestBackendGetObjectAttributesParts 와 같은 고르지 않은 파트).
+// 2026-12-04 11.151: FAIL. KsanHeadObject 가 partNumber 를 무시하고 객체 전체 크기를 돌려주며 x-amz-mp-parts-count 가 없다.
+func TestBackendHeadObjectPartNumber(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	client := backendUserClient(s)
+	backend := newBackendClient(t, s)
+	bucket := s.bucket(t, 64)
+	enableVersioning(t, s, bucket)
+
+	var failures []string
+	for _, layout := range []layoutCase{{}, {types.ChecksumAlgorithmCrc32, types.ChecksumTypeComposite}, {types.ChecksumAlgorithmCrc32, types.ChecksumTypeFullObject}} {
+		key := "source/" + layout.label()
+		versionID, _ := uploadLayoutSource(t, client, bucket, key, layout)
+
+		// 대조군: 일반 HeadObject partNumber
+		expected, err := partHeads(client, bucket, key, versionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(expected) != len(layoutPartSizes) {
+			t.Fatalf("%s 일반 HeadObject partNumber 수=%d, want %d (%v)", key, len(expected), len(layoutPartSizes), expected)
+		}
+		got, err := partHeads(backend, bucket, key, versionID)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s Backend HeadObject partNumber 실패 %s", key, s3ErrorText(t, err)))
+		} else if !slices.Equal(expected, got) {
+			failures = append(failures, fmt.Sprintf("%s Backend HeadObject partNumber: 기대 %v, 실제 %v", key, expected, got))
+		}
+	}
+
+	assertNoFailures(t, failures, `Backend HeadObject partNumber 가 일반 HeadObject 와 다름 ("번호:Content-Length:x-amz-mp-parts-count", GW KsanHeadObject partNumber 무시)`)
+}
+
+// [Replication] 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제하면
+// 복제본의 ETag·체크섬(알고리즘·값·ChecksumType)·파트 수·파트별 크기·체크섬·내용이 원본과 같은지 확인.
+// 순서: 파트 경계·파트 체크섬을 Backend GetObjectAttributes ObjectParts(COMPOSITE)로, 파트 목록이 없으면
+// (FULL_OBJECT·체크섬 없음) Backend HeadObject partNumber 로 정함 → Backend HeadObject 헤더를 옮기고 체크섬
+// 알고리즘·타입을 지정해 CreateMultipartUpload → 파트마다 Backend 범위 GetObject → 파트 체크섬을 붙여 UploadPart
+// → 버전 ID 헤더로 Complete. Backend GetObjectAttributes 가 실패하면 실패로 적고, 업로드 쪽을 계속 보려고
+// 일반 GetObjectAttributes·HeadObject 로 구성을 읽는다(replication-usage MP01 과 같은 기준).
+func TestBackendMultipartUploadLayoutReplication(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	client := backendUserClient(s)
+	backend := newBackendClient(t, s)
+	bucket := s.bucket(t, 63)
+	enableVersioning(t, s, bucket)
+
+	var failures []string
+	for _, layout := range layoutCases() {
+		sourceKey := "source/" + layout.label()
+		targetKey := "target/" + layout.label()
+		versionID, sourceBody := uploadLayoutSource(t, client, bucket, sourceKey, layout)
+
+		if err := backendLayoutMultipartUpload(t, client, backend, bucket, sourceKey, bucket, targetKey, versionID, &failures); err != nil {
+			failures = append(failures, fmt.Sprintf("%s Backend 멀티파트 복제 실패 %s", targetKey, s3ErrorText(t, err)))
+			continue
+		}
+
+		// 일반 클라이언트로 원본·복제본 비교
+		expected, err := objectAttributes(client, bucket, sourceKey, versionID, layoutMaxParts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := objectAttributes(client, bucket, targetKey, versionID, layoutMaxParts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !expected.equal(got) {
+			failures = append(failures, fmt.Sprintf("%s GetObjectAttributes: 원본 %s, 복제본 %s", targetKey, expected, got))
+		}
+		expectedHeads, err := partHeads(client, bucket, sourceKey, versionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotHeads, err := partHeads(client, bucket, targetKey, versionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(expectedHeads, gotHeads) {
+			failures = append(failures, fmt.Sprintf("%s HeadObject partNumber: 원본 %v, 복제본 %v", targetKey, expectedHeads, gotHeads))
+		}
+		expectedChecksum := headChecksumText(t, client, bucket, sourceKey, versionID)
+		gotChecksum := headChecksumText(t, client, bucket, targetKey, versionID)
+		if expectedChecksum != gotChecksum {
+			failures = append(failures, fmt.Sprintf("%s HeadObject 체크섬: 원본 %s, 복제본 %s", targetKey, expectedChecksum, gotChecksum))
+		}
+		body := readBackendBody(t, client, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey), VersionId: aws.String(versionID)})
+		if !bytes.Equal(sourceBody, body) {
+			failures = append(failures, fmt.Sprintf("%s 내용: 기대 %d바이트 MD5 %s, 실제 %d바이트 MD5 %s", targetKey, len(sourceBody), md5Base64(string(sourceBody)), len(body), md5Base64(string(body))))
+		}
+	}
+
+	assertNoFailures(t, failures, "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름")
+}
+
+// backendLayoutMultipartUpload 는 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
+// Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.
+func backendLayoutMultipartUpload(t *testing.T, client, backend *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string, failures *[]string) error {
+	t.Helper()
+	ctx := context.Background()
+	layoutClient := backend // 파트 구성을 읽는 클라이언트
+	attributes, err := objectAttributes(backend, sourceBucket, sourceKey, versionID, 1000)
+	if err != nil {
+		*failures = append(*failures, fmt.Sprintf("%s Backend GetObjectAttributes 실패 %s (일반 요청으로 구성을 읽어 계속)", sourceKey, s3ErrorText(t, err)))
+		layoutClient = client
+		if attributes, err = objectAttributes(client, sourceBucket, sourceKey, versionID, 1000); err != nil {
+			return err
+		}
+	}
+	// 체크섬 알고리즘·타입: "CRC32=값" 의 알고리즘과 ChecksumType
+	var algorithm types.ChecksumAlgorithm
+	if attributes.Checksum != "null" && attributes.Checksum != "" {
+		algorithm = types.ChecksumAlgorithm(attributes.Checksum[:strings.Index(attributes.Checksum, "=")])
+	}
+	var checksumType types.ChecksumType
+	if attributes.ChecksumType != "null" {
+		checksumType = types.ChecksumType(attributes.ChecksumType)
+	}
+
+	// 파트 경계: ObjectParts 가 있으면 그 크기·체크섬, 없으면 HeadObject partNumber 크기
+	var sizes []int64
+	var partChecksums []string
+	if len(attributes.Parts) > 0 {
+		for _, part := range attributes.Parts {
+			fields := strings.SplitN(part, ":", 3)
+			size, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				t.Fatalf("part %q: %v", part, err)
+			}
+			sizes = append(sizes, size)
+			checksum := ""
+			if fields[2] != "" {
+				checksum = fields[2][strings.Index(fields[2], "=")+1:]
+			}
+			partChecksums = append(partChecksums, checksum)
+		}
+	} else {
+		heads, err := partHeads(layoutClient, sourceBucket, sourceKey, versionID)
+		if err != nil {
+			return err
+		}
+		for _, head := range heads {
+			size, err := strconv.ParseInt(strings.Split(head, ":")[1], 10, 64)
+			if err != nil {
+				t.Fatalf("part head %q: %v", head, err)
+			}
+			sizes = append(sizes, size)
+			partChecksums = append(partChecksums, "")
+		}
+	}
+
+	// 원본 HeadObject 헤더(메타데이터·체크섬 헤더 포함)를 옮기고 체크섬 알고리즘·타입을 지정해 시작
+	head, err := backend.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), VersionId: aws.String(versionID)})
+	if err != nil {
+		return err
+	}
+	created, err := backend.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Metadata: head.Metadata, ChecksumAlgorithm: algorithm, ChecksumType: checksumType},
+		headersOption("backend-layout-multipart-headers", backendCopyHeaders(t, head.ResultMetadata)))
+	if err != nil {
+		return err
+	}
+
+	var completedParts []types.CompletedPart
+	var offset int64
+	for index, size := range sizes {
+		number := aws.Int32(int32(index + 1))
+		source, err := backend.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), VersionId: aws.String(versionID), Range: aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))})
+		if err != nil {
+			return err
+		}
+		offset += size
+		part, readErr := io.ReadAll(source.Body)
+		closeErr := source.Body.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("read err=%v close err=%v", readErr, closeErr)
+		}
+		// 파트 체크섬: ObjectParts 값, 없으면(FULL_OBJECT) 파트 내용으로 계산
+		partChecksum := ""
+		if algorithm != "" {
+			partChecksum = partChecksums[index]
+			if partChecksum == "" {
+				partChecksum = checksumValue(algorithm, part)
+			}
+		}
+		input := &s3.UploadPartInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), UploadId: created.UploadId, PartNumber: number, Body: bytes.NewReader(part)}
+		if partChecksum != "" {
+			setUploadPartChecksum(input, algorithm, partChecksum)
+		}
+		uploaded, err := backend.UploadPart(ctx, input)
+		if err != nil {
+			return err
+		}
+		completed := types.CompletedPart{ETag: uploaded.ETag, PartNumber: number}
+		if partChecksum != "" {
+			setCompletedPartChecksum(&completed, algorithm, partChecksum)
+		}
+		completedParts = append(completedParts, completed)
+	}
+	_, err = backend.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(targetBucket), Key: aws.String(targetKey), UploadId: created.UploadId, ChecksumType: checksumType, MultipartUpload: &types.CompletedMultipartUpload{Parts: completedParts}},
+		versionOption(versionID))
+	return err
+}
+
+// backendUserClient 는 일반 클라이언트와 같되 Java getClient() 와 같이 체크섬 계산·검증을 WHEN_REQUIRED 로 둔다.
+// Go SDK 기본값(WHEN_SUPPORTED)은 체크섬을 지정하지 않은 업로드에도 CRC32 를 붙여 "체크섬 없음" 원본을 만들 수 없다.
+func backendUserClient(s *suite) *s3.Client {
+	return s3.New(s.client.Options(), func(options *s3.Options) {
+		options.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		options.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+}
+
+// checksumResponseHeaders 는 응답 헤더 중 x-amz-checksum-* 만 이름을 소문자로 바꿔 모은다.
+func checksumResponseHeaders(t *testing.T, metadata middleware.Metadata) map[string]string {
+	t.Helper()
+	raw, ok := awsmiddleware.GetRawResponse(metadata).(*smithyhttp.Response)
+	if !ok || raw == nil {
+		t.Fatal("응답의 HTTP 헤더를 얻지 못했다")
+	}
+	headers := map[string]string{}
+	for name, values := range raw.Header {
+		if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-checksum-") && len(values) > 0 {
+			headers[lower] = values[0]
+		}
+	}
+	return headers
+}
+
+// getChecksumHeaders 는 GetObject(ChecksumMode ENABLED) 응답의 x-amz-checksum-* 헤더다.
+// Java 는 본문을 읽지 않고 헤더만 보므로 본문은 읽어 버리고 SDK 체크섬 검증 오류도 보지 않는다.
+func getChecksumHeaders(t *testing.T, client *s3.Client, bucket, key, versionID string) map[string]string {
+	t.Helper()
+	out, err := client.GetObject(context.Background(), &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), ChecksumMode: types.ChecksumModeEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, out.Body)
+	_ = out.Body.Close()
+	return checksumResponseHeaders(t, out.ResultMetadata)
+}
+
+// headChecksumHeaders 는 HeadObject(ChecksumMode ENABLED) 응답의 x-amz-checksum-* 헤더다.
+func headChecksumHeaders(t *testing.T, client *s3.Client, bucket, key, versionID string) map[string]string {
+	t.Helper()
+	out, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), ChecksumMode: types.ChecksumModeEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checksumResponseHeaders(t, out.ResultMetadata)
+}
+
+// headChecksumText 는 HeadObject(ChecksumMode ENABLED) 체크섬 값들을 checksumSet.text 형식으로 돌려준다.
+func headChecksumText(t *testing.T, client *s3.Client, bucket, key, versionID string) string {
+	t.Helper()
+	out, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: aws.String(versionID), ChecksumMode: types.ChecksumModeEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checksumSet{out.ChecksumCRC32, out.ChecksumCRC32C, out.ChecksumCRC64NVME, out.ChecksumSHA1, out.ChecksumSHA256}.text()
+}
+
+// readBackendBody 는 GetObject 본문을 모두 읽는다.
+func readBackendBody(t *testing.T, client *s3.Client, input *s3.GetObjectInput) []byte {
+	t.Helper()
+	out, err := client.GetObject(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, readErr := io.ReadAll(out.Body)
+	closeErr := out.Body.Close()
+	if readErr != nil || closeErr != nil {
+		t.Fatalf("read err=%v close err=%v", readErr, closeErr)
+	}
+	return body
+}
+
+// s3ErrorText 는 S3 오류 응답을 Java 의 "상태코드 에러코드" 형식으로 바꾼다.
+// Java 는 AwsServiceException(서버 응답)만 실패 목록에 모으고 그 밖의 예외는 테스트를 멈추므로, 서버 응답이 아닌 오류는 t.Fatal 한다.
+func s3ErrorText(t *testing.T, err error) string {
+	t.Helper()
+	var responseErr *smithyhttp.ResponseError
+	if !errors.As(err, &responseErr) {
+		t.Fatal(err)
+	}
+	code := ""
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		code = apiErr.ErrorCode()
+	}
+	return fmt.Sprintf("%d %s", responseErr.HTTPStatusCode(), code)
+}
+
+// assertNoFailures 는 모아 둔 실패가 있으면 한 번에 실패시킨다.
+func assertNoFailures(t *testing.T, failures []string, message string) {
+	t.Helper()
+	if len(failures) > 0 {
+		t.Fatalf("%s:\n%s", message, strings.Join(failures, "\n"))
+	}
+}
+
+// endregion
+
 const (
 	backendHeaderData            = "NONE"
 	backendIFSHeader             = "x-ifs-backend"
@@ -1898,15 +2734,23 @@ func mustBackendPut(t *testing.T, client *s3.Client, bucket, key string, body []
 // backendReplicatePut은 복제기와 같은 방식으로 복제한다: Backend GetObject 응답 헤더를 통째로 옮겨 Backend PutObject 한 번으로 쓴다.
 func backendReplicatePut(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) {
 	t.Helper()
+	if err := tryBackendReplicatePut(t, client, sourceBucket, sourceKey, targetBucket, targetKey, versionID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tryBackendReplicatePut은 backendReplicatePut 과 같되 요청 실패를 돌려준다(실패를 모아 마지막에 단언하는 테스트용).
+func tryBackendReplicatePut(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) error {
+	t.Helper()
 	ctx := context.Background()
 	out, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), VersionId: aws.String(versionID)})
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	body, readErr := io.ReadAll(out.Body)
 	closeErr := out.Body.Close()
 	if readErr != nil || closeErr != nil {
-		t.Fatalf("read err=%v close err=%v", readErr, closeErr)
+		return fmt.Errorf("read err=%v close err=%v", readErr, closeErr)
 	}
 	headers := backendCopyHeaders(t, out.ResultMetadata)
 	headers[backendVersionHeader] = versionID
@@ -1915,9 +2759,8 @@ func backendReplicatePut(t *testing.T, client *s3.Client, sourceBucket, sourceKe
 	input := &s3.PutObjectInput{
 		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Body: bytes.NewReader(body), Metadata: out.Metadata,
 	}
-	if _, err := client.PutObject(ctx, input, headersOption("backend-replicate-put-headers", headers)); err != nil {
-		t.Fatal(err)
-	}
+	_, err = client.PutObject(ctx, input, headersOption("backend-replicate-put-headers", headers))
+	return err
 }
 
 func backendMultipart(t *testing.T, client *s3.Client, bucket, key string, body []byte, metadata map[string]string, tagging string) string {
@@ -1970,17 +2813,25 @@ func backendMultipart(t *testing.T, client *s3.Client, bucket, key string, body 
 // 완료 요청에 버전 ID 와 REPLICA 를 싣는다.
 func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) {
 	t.Helper()
+	if err := tryBackendReplicateMultipart(t, client, sourceBucket, sourceKey, targetBucket, targetKey, versionID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tryBackendReplicateMultipart는 backendReplicateMultipart 와 같되 요청 실패를 돌려준다(실패를 모아 마지막에 단언하는 테스트용).
+func tryBackendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string) error {
+	t.Helper()
 	ctx := context.Background()
 	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(sourceBucket), Key: aws.String(sourceKey), VersionId: aws.String(versionID)})
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	create := &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(targetBucket), Key: aws.String(targetKey), Metadata: head.Metadata,
 	}
 	created, err := client.CreateMultipartUpload(ctx, create, headersOption("backend-replicate-multipart-headers", backendCopyHeaders(t, head.ResultMetadata)))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	abortUpload := true
 	defer func() {
@@ -1998,19 +2849,19 @@ func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, so
 			Range: aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
 		})
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		body, readErr := io.ReadAll(source.Body)
 		closeErr := source.Body.Close()
 		if readErr != nil || closeErr != nil {
-			t.Fatalf("read err=%v close err=%v", readErr, closeErr)
+			return fmt.Errorf("read err=%v close err=%v", readErr, closeErr)
 		}
 		part, uploadErr := client.UploadPart(ctx, &s3.UploadPartInput{
 			Bucket: aws.String(targetBucket), Key: aws.String(targetKey), UploadId: created.UploadId,
 			PartNumber: aws.Int32(partNumber), Body: bytes.NewReader(body), ContentLength: aws.Int64(int64(len(body))),
 		})
 		if uploadErr != nil {
-			t.Fatal(uploadErr)
+			return uploadErr
 		}
 		parts = append(parts, types.CompletedPart{ETag: part.ETag, PartNumber: aws.Int32(partNumber)})
 	}
@@ -2022,9 +2873,10 @@ func backendReplicateMultipart(t *testing.T, client *s3.Client, sourceBucket, so
 		backendReplicationStatusHeader: string(types.ReplicationStatusReplica),
 	}))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	abortUpload = false
+	return nil
 }
 
 func backendPutTag(t *testing.T, client *s3.Client, bucket, key, versionID string) {

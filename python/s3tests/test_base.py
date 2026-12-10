@@ -1686,8 +1686,9 @@ class S3TestBase:
             ),
         )
 
-    @staticmethod
+    @classmethod
     def backend_copy_object(
+        cls,
         client: Any,
         source_bucket_name: str,
         source_key: str,
@@ -1696,15 +1697,18 @@ class S3TestBase:
         source_version_id: str,
         target_version_id: str,
     ) -> None:
-        def _inject(request, **kwargs):
-            request.headers[bh.IFS_VERSION_ID] = target_version_id
-            request.headers[bh.KSAN_VERSION_ID] = target_version_id
-
-        client.meta.events.register("before-sign.s3.CopyObject", _inject)
-        client.copy_object(
-            CopySource={"Bucket": source_bucket_name, "Key": source_key, "VersionId": source_version_id},
-            Bucket=target_bucket_name,
-            Key=target_key,
+        # 버전 ID 헤더는 이 요청 한 번에만 붙인다. 핸들러를 남겨 두면 같은 클라이언트로 다시 복사할 때
+        # 이전 버전 ID 헤더가 함께 실린다(Java overrideConfiguration 은 요청 단위).
+        headers = {bh.IFS_VERSION_ID: target_version_id, bh.KSAN_VERSION_ID: target_version_id}
+        cls.backend_call_with_headers(
+            client,
+            "CopyObject",
+            headers,
+            lambda: client.copy_object(
+                CopySource={"Bucket": source_bucket_name, "Key": source_key, "VersionId": source_version_id},
+                Bucket=target_bucket_name,
+                Key=target_key,
+            ),
         )
 
     @classmethod
