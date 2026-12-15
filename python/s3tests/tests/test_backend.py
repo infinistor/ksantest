@@ -2257,6 +2257,48 @@ class TestBackend(S3TestBase):
 
         assert failures == [], "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름"
 
+    @pytest.mark.tag("Replication")
+    def test_put_object_replication_last_modified_format(self):
+        """[Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인.
+        SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 원문을 비교하고, 실행 날짜와 상관없도록
+        x-ksan-lastmodified 로 수정 시각을 지정한다."""
+        self.skip_if_aws()
+        client = self.get_client()
+        backend_client = self.get_backend_client()
+        bucket_name = self.create_bucket(client, 65)
+        source_key = "source/test_put_object_replication_last_modified_format"
+        target_key = "target/test_put_object_replication_last_modified_format"
+        last_modified = datetime(2026, 11, 1, 0, 35, 33, tzinfo=timezone.utc)
+        expected = "Sun, 01 Nov 2026 00:35:33 GMT"
+
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        version_id = client.put_object(Bucket=bucket_name, Key=source_key, Body=b"test content")["VersionId"]
+
+        # 수정 시각을 1일로 지정해 복제
+        self.backend_call_with_headers(
+            backend_client,
+            "PutObject",
+            {
+                bh.IFS_VERSION_ID: version_id,
+                bh.KSAN_VERSION_ID: version_id,
+                bh.HEADER_REPLICATION_STATUS: bh.HEADER_REPLICATION_STATUS_REPLICA,
+                bh.KSAN_LAST_MODIFIED: f"{int(last_modified.timestamp())}000000000",
+            },
+            lambda: backend_client.put_object(Bucket=bucket_name, Key=target_key, Body=b"test content"),
+        )
+
+        failures: list[str] = []
+        for name, target in (("일반", client), ("Backend", backend_client)):
+            get_response = target.get_object(Bucket=bucket_name, Key=target_key)
+            self.get_body(get_response)
+            head_response = target.head_object(Bucket=bucket_name, Key=target_key)
+            for operation, response in (("GetObject", get_response), ("HeadObject", head_response)):
+                got = response["ResponseMetadata"]["HTTPHeaders"].get("last-modified")
+                if expected != got:
+                    failures.append(f"{name} {operation}: 기대 {expected}, 실제 {got}")
+
+        assert failures == [], "Last-Modified 헤더 원문이 HTTP 날짜 형식과 다름"
+
     def _backend_layout_multipart_upload(
         self,
         client,

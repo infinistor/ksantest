@@ -2240,6 +2240,71 @@ func TestBackendMultipartUploadLayoutReplication(t *testing.T) {
 	assertNoFailures(t, failures, "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름")
 }
 
+// [Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인.
+// SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 원문을 비교하고, 실행 날짜와 상관없도록
+// x-ksan-lastmodified 로 수정 시각을 지정한다.
+func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	if s.cfg.Endpoint() == "" {
+		t.Skip("Backend API is unavailable on AWS")
+	}
+	backend := newBackendClient(t, s)
+	ctx := context.Background()
+	bucket := s.bucket(t, 65)
+	sourceKey, targetKey := "source/TestPutObjectReplicationLastModifiedFormat", "target/TestPutObjectReplicationLastModifiedFormat"
+	lastModified := time.Date(2026, 11, 1, 0, 35, 33, 0, time.UTC)
+	const expected = "Sun, 01 Nov 2026 00:35:33 GMT"
+
+	enableVersioning(t, s, bucket)
+	source, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(sourceKey), Body: strings.NewReader("test content")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionID := aws.ToString(source.VersionId)
+	requireVersionID(t, versionID)
+
+	// 수정 시각을 1일로 지정해 복제
+	_, err = backend.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey), Body: strings.NewReader("test content")},
+		headersOption("backend-last-modified-headers", map[string]string{
+			backendVersionHeader: versionID, backendKSANVersionHeader: versionID,
+			backendReplicationStatusHeader: string(types.ReplicationStatusReplica),
+			backendKSANLastModified:        fmt.Sprint(lastModified.UnixNano()),
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var failures []string
+	check := func(name string, metadata middleware.Metadata) {
+		raw, ok := awsmiddleware.GetRawResponse(metadata).(*smithyhttp.Response)
+		if !ok || raw == nil {
+			t.Fatalf("%s 응답의 HTTP 헤더를 얻지 못했다", name)
+		}
+		if got := raw.Header.Get("Last-Modified"); got != expected {
+			failures = append(failures, fmt.Sprintf("%s: 기대 %s, 실제 %s", name, expected, got))
+		}
+	}
+	for _, target := range []struct {
+		name   string
+		client *s3.Client
+	}{{"일반", s.client}, {"Backend", backend}} {
+		got, err := target.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = got.Body.Close()
+		check(target.name+" GetObject", got.ResultMetadata)
+		head, err := target.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(targetKey)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(target.name+" HeadObject", head.ResultMetadata)
+	}
+
+	assertNoFailures(t, failures, "Last-Modified 헤더 원문이 HTTP 날짜 형식과 다름")
+}
+
 // backendLayoutMultipartUpload 는 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
 // Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.
 func backendLayoutMultipartUpload(t *testing.T, client, backend *s3.Client, sourceBucket, sourceKey, targetBucket, targetKey, versionID string, failures *[]string) error {
@@ -2456,6 +2521,7 @@ const (
 	backendKSANReplicationHeader = "x-ksan-replication"
 	backendKSANLifecycleHeader   = "x-ksan-lifecycle"
 	backendKSANLoggingHeader     = "x-ksan-logging"
+	backendKSANLastModified      = "x-ksan-lastmodified" // 복제본에 남길 원본 수정 시각 (epoch 나노초)
 	backendUserAgent             = "s3tests/1.1.0"
 )
 

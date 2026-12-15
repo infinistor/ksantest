@@ -50,6 +50,8 @@ namespace s3tests
 		public const string KSAN_ADMIN = "x-ksan-admin";
 		public const string KSAN_LIFECYCLE = "x-ksan-lifecycle";
 		public const string KSAN_LOGGING = "x-ksan-logging";
+		/// <summary>복제본에 남길 원본 수정 시각 (epoch 나노초)</summary>
+		public const string KSAN_LAST_MODIFIED = "x-ksan-lastmodified";
 
 		/// <summary>수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다)</summary>
 		public static readonly System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<string, string>> LIFECYCLE_HEADERS =
