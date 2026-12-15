@@ -623,3 +623,33 @@ class TestDeleteObjects(S3TestBase):
         assert response["DeleteMarker"] is True
         assert response["VersionId"] == marker_id
         assert client.get_object(Bucket=bucket_name, Key=key)["VersionId"] == version_id
+
+    @pytest.mark.tag("Version")
+    def test_delete_objects_remove_delete_marker(self):
+        removed, created = "removed", "created"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 34)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        version_id = client.put_object(Bucket=bucket_name, Key=removed, Body=b"content")["VersionId"]
+        client.put_object(Bucket=bucket_name, Key=created, Body=b"content")
+        marker_id = client.delete_object(Bucket=bucket_name, Key=removed)["VersionId"]
+
+        # 마커를 versionId 로 지우면 삭제(VersionId = DeleteMarkerVersionId = 마커 ID), versionId 없는 키는 새 마커 생성
+        response = client.delete_objects(
+            Bucket=bucket_name,
+            Delete={"Objects": [{"Key": removed, "VersionId": marker_id}, {"Key": created}]},
+        )
+        assert not response.get("Errors")
+        deleted = {item["Key"]: item for item in response["Deleted"]}
+        assert sorted(deleted) == [created, removed]
+        assert deleted[removed]["DeleteMarker"] is True
+        assert deleted[removed]["VersionId"] == marker_id
+        assert deleted[removed]["DeleteMarkerVersionId"] == marker_id
+        assert deleted[created]["DeleteMarker"] is True
+        assert deleted[created]["DeleteMarkerVersionId"]
+        assert "VersionId" not in deleted[created]
+
+        # 지운 마커 대신 이전 버전이 다시 보이고, 남은 마커는 새로 만든 하나뿐이다
+        assert client.get_object(Bucket=bucket_name, Key=removed)["VersionId"] == version_id
+        response = client.list_object_versions(Bucket=bucket_name)
+        assert [marker["Key"] for marker in response.get("DeleteMarkers", [])] == [created]

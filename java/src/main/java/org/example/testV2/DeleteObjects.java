@@ -801,4 +801,43 @@ public class DeleteObjects extends TestBase {
 		assertEquals(versionId, getResponse.response().versionId());
 		getBody(getResponse);
 	}
+
+	@Test
+	@Tag("Version")
+	public void testDeleteObjectsRemoveDeleteMarker() {
+		var removed = "removed";
+		var created = "created";
+		var client = getClient();
+		var bucketName = createBucket(client, 34);
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var versionId = client.putObject(p -> p.bucket(bucketName).key(removed), RequestBody.fromString("content"))
+				.versionId();
+		client.putObject(p -> p.bucket(bucketName).key(created), RequestBody.fromString("content"));
+		var markerId = client.deleteObject(d -> d.bucket(bucketName).key(removed)).versionId();
+
+		// 마커를 versionId 로 지우면 삭제(VersionId = DeleteMarkerVersionId = 마커 ID), versionId 없는 키는 새 마커 생성
+		var objects = List.of(ObjectIdentifier.builder().key(removed).versionId(markerId).build(),
+				ObjectIdentifier.builder().key(created).build());
+		var response = client.deleteObjects(d -> d.bucket(bucketName).delete(o -> o.objects(objects)));
+		assertEquals(2, response.deleted().size());
+		assertEquals(0, response.errors().size());
+		for (var deleted : response.deleted()) {
+			assertEquals(true, deleted.deleteMarker(), deleted.key());
+			if (removed.equals(deleted.key())) {
+				assertEquals(markerId, deleted.versionId());
+				assertEquals(markerId, deleted.deleteMarkerVersionId());
+			} else {
+				assertEquals(created, deleted.key());
+				assertNull(deleted.versionId());
+				assertNotNull(deleted.deleteMarkerVersionId());
+			}
+		}
+
+		// 지운 마커 대신 이전 버전이 다시 보이고, 남은 마커는 새로 만든 하나뿐이다
+		var getResponse = client.getObject(g -> g.bucket(bucketName).key(removed));
+		assertEquals(versionId, getResponse.response().versionId());
+		getBody(getResponse);
+		var listResponse = client.listObjectVersions(l -> l.bucket(bucketName));
+		assertEquals(List.of(created), listResponse.deleteMarkers().stream().map(marker -> marker.key()).toList());
+	}
 }

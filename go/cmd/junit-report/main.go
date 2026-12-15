@@ -61,6 +61,7 @@ var fileToClass = map[string]string{
 	"acl_test.go":                   "ACL",
 	"analytics_test.go":             "Analytics",
 	"backend_test.go":               "Backend",
+	"bucket_owner_test.go":          "BucketOwner",
 	"copy_object_test.go":           "CopyObject",
 	"cors_test.go":                  "Cors",
 	"cse_test.go":                   "CSE",
@@ -87,10 +88,12 @@ var fileToClass = map[string]string{
 	"put_bucket_test.go":            "PutBucket",
 	"put_object_test.go":            "PutObject",
 	"replication_test.go":           "Replication",
+	"s3_test.go":                    "Smoke",
 	"select_object_content_test.go": "SelectObjectContent",
 	"sse_c_test.go":                 "SSE_C",
 	"sse_s3_test.go":                "SSE_S3",
 	"taggings_test.go":              "Taggings",
+	"transfer_test.go":              "Transfer",
 	"versioning_test.go":            "Versioning",
 	"website_test.go":               "Website",
 }
@@ -102,7 +105,7 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	results := leafResults(readResults(), testClass)
+	results := leafResults(readResults())
 	suite := testSuite{Name: "go"}
 	var elapsed float64
 	for _, r := range results {
@@ -176,13 +179,11 @@ func readResults() map[string]*result {
 	return items
 }
 
-func leafResults(items map[string]*result, testClass map[string]string) []result {
+func leafResults(items map[string]*result) []result {
 	results := make([]result, 0, len(items))
 	for name, r := range items {
+		// 표에 없는 파일의 테스트도 버리지 않는다(클래스 없이 s3tests 로 남긴다).
 		if r.Status == "" || strings.Contains(name, "/") {
-			continue
-		}
-		if _, ok := testClass[name]; !ok {
 			continue
 		}
 		results = append(results, *r)

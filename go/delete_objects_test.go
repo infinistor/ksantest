@@ -701,3 +701,59 @@ func TestDeleteObjectRemoveDeleteMarker(t *testing.T) {
 		t.Fatalf("VersionId=%q want=%q", aws.ToString(got.VersionId), versionID)
 	}
 }
+
+// DeleteObjects 로 삭제 마커를 versionId 지정해 지우면 마커 생성이 아니라 삭제로 응답한다
+// (지운 마커: VersionId = DeleteMarkerVersionId = 마커 ID, DeleteMarker=true / versionId 없는 키: 새 마커 생성, VersionId 없음)
+func TestDeleteObjectsRemoveDeleteMarker(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b := s.bucket(t, 34)
+	enableVersioning(t, s, b)
+	removed, created := "removed", "created"
+	versionID := aws.ToString(put(t, s, b, removed, "content", nil).VersionId)
+	put(t, s, b, created, "content", nil)
+	marker, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(removed)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerID := aws.ToString(marker.VersionId)
+
+	out := deleteMany(t, s.client, b, []types.ObjectIdentifier{
+		{Key: aws.String(removed), VersionId: aws.String(markerID)},
+		{Key: aws.String(created)},
+	}, false)
+	if len(out.Deleted) != 2 || len(out.Errors) != 0 {
+		t.Fatalf("Deleted=%d Errors=%d", len(out.Deleted), len(out.Errors))
+	}
+	for _, d := range out.Deleted {
+		switch aws.ToString(d.Key) {
+		case removed:
+			if !aws.ToBool(d.DeleteMarker) || aws.ToString(d.VersionId) != markerID || aws.ToString(d.DeleteMarkerVersionId) != markerID {
+				t.Fatalf("removed: DeleteMarker=%v VersionId=%q DeleteMarkerVersionId=%q want=%q",
+					aws.ToBool(d.DeleteMarker), aws.ToString(d.VersionId), aws.ToString(d.DeleteMarkerVersionId), markerID)
+			}
+		case created:
+			if !aws.ToBool(d.DeleteMarker) || aws.ToString(d.DeleteMarkerVersionId) == "" || aws.ToString(d.VersionId) != "" {
+				t.Fatalf("created: DeleteMarker=%v VersionId=%q DeleteMarkerVersionId=%q",
+					aws.ToBool(d.DeleteMarker), aws.ToString(d.VersionId), aws.ToString(d.DeleteMarkerVersionId))
+			}
+		default:
+			t.Fatalf("unexpected key %q", aws.ToString(d.Key))
+		}
+	}
+
+	// 지운 마커 대신 이전 버전이 다시 보이고, 남은 마커는 새로 만든 하나뿐이다
+	got, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(removed)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Body.Close()
+	if aws.ToString(got.VersionId) != versionID {
+		t.Fatalf("VersionId=%q want=%q", aws.ToString(got.VersionId), versionID)
+	}
+	listed := listVersions(t, s.client, &s3.ListObjectVersionsInput{Bucket: aws.String(b)})
+	if len(listed.DeleteMarkers) != 1 || aws.ToString(listed.DeleteMarkers[0].Key) != created {
+		t.Fatalf("markers=%d", len(listed.DeleteMarkers))
+	}
+}

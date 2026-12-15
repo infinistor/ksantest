@@ -1190,15 +1190,16 @@ func TestCopyRevokeSseAlgorithm(t *testing.T) {
 }
 
 // UseChunkEncoding을 사용하는 오브젝트 복사 시 체크섬 계산 및 검증을 확인하는 테스트
+// 원본은 HTTPS + 체크섬 트레일러(aws-chunked)로 올리고, 실제로 그렇게 나갔는지 확인한다.
 func TestCopyObjectChecksumUseChunkEncoding(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
 	b := s.bucket(t, 61)
+	httpsClient := policyHTTPSClient(s)
 	for _, algorithm := range []types.ChecksumAlgorithm{types.ChecksumAlgorithmCrc32, types.ChecksumAlgorithmCrc32c, types.ChecksumAlgorithmSha1, types.ChecksumAlgorithmSha256} {
 		body := []byte(string(algorithm))
 		input := &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String("source-" + string(algorithm)), Body: bytes.NewReader(body), ChecksumAlgorithm: algorithm}
-		setPutChecksum(input, algorithm, body, false)
-		if _, err := s.client.PutObject(context.Background(), input); err != nil {
+		if _, err := httpsClient.PutObject(context.Background(), input, withChunkEncoding, requireAwsChunked(t)); err != nil {
 			t.Fatal(err)
 		}
 		out := copyCall(t, s.client, &s3.CopyObjectInput{Bucket: aws.String(b), Key: aws.String("target-" + string(algorithm)), CopySource: copySource(b, "source-"+string(algorithm), "")})

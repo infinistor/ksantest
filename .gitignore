@@ -11,3 +11,6 @@ ksantest.code-workspace
 *.ini
 bin/
 obj/
+reports/
+__pycache__/
+*.pyc

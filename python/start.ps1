@@ -73,22 +73,13 @@ if (-not (Test-Path $configPath)) {
 $python = Resolve-Python312
 
 $ResultsDir = Join-Path $PSScriptRoot "results"
-$XunitDir = Join-Path (Split-Path $PSScriptRoot -Parent) "xunit-to-html"
+$RepoRoot = Split-Path $PSScriptRoot -Parent
 $JunitXml = Join-Path $ResultsDir "junit.xml"
-$MergedXml = Join-Path $XunitDir "Result_python.xml"
-$ReportHtml = Join-Path $XunitDir "Result_python.html"
-$SaxonJar = Join-Path $XunitDir "saxon9he.jar"
-$XslFile = Join-Path $XunitDir "xunit_to_html.xsl"
-
-if (-not (Test-Path $SaxonJar)) {
-    throw "Saxon not found: $SaxonJar"
-}
-if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-    throw "Java not found. Java 8+ is required for HTML report generation."
-}
+$ReportScript = Join-Path $RepoRoot "scripts\junit_to_html.py"
+$ReportHtml = Join-Path $RepoRoot "reports\Result_python.html"
 
 New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
-Remove-Item "$ResultsDir\*.xml", $ReportHtml, $MergedXml -ErrorAction SilentlyContinue
+Remove-Item "$ResultsDir\*.xml", $ReportHtml -ErrorAction SilentlyContinue
 
 Write-Host "Python : $python"
 Write-Host "Config : $configPath"
@@ -102,18 +93,10 @@ if (-not (Test-Path $JunitXml)) {
     throw "pytest failed with exit code $pytestExit (no JUnit XML produced)"
 }
 
-Copy-Item $JunitXml $MergedXml -Force
-
 Write-Host "`n=== Generating HTML report ===" -ForegroundColor Cyan
-Push-Location $XunitDir
-try {
-    & java -jar $SaxonJar "-o:$ReportHtml" "-s:$MergedXml" "-xsl:$XslFile"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Saxon transformation failed with exit code $LASTEXITCODE"
-    }
-}
-finally {
-    Pop-Location
+& $python $ReportScript -o $ReportHtml --name python --known-failures known-failures.txt $JunitXml
+if ($LASTEXITCODE -ne 0) {
+    throw "HTML report generation failed with exit code $LASTEXITCODE"
 }
 
 Write-Host "`nReport: $ReportHtml" -ForegroundColor Green

@@ -862,5 +862,42 @@ namespace s3tests.Test
 			using var getResponse = client.GetObject(bucketName, key);
 			Assert.Equal(versionId, getResponse.VersionId);
 		}
+
+		[Fact]
+		[Trait(MainData.Major, "DeleteObjects")]
+		[Trait(MainData.Minor, "Version")]
+		[Trait(MainData.Explanation, "DeleteObjects 로 삭제 마커를 versionId 지정해 지우면 마커 생성이 아니라 삭제로 응답하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestDeleteObjectsRemoveDeleteMarker()
+		{
+			TestId = 34;
+			var removed = "removed";
+			var created = "created";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var versionId = client.PutObject(bucketName, removed, body: "content").VersionId;
+			client.PutObject(bucketName, created, body: "content");
+			var markerId = client.DeleteObject(bucketName, removed).VersionId;
+
+			// 마커를 versionId 로 지우면 삭제(VersionId = DeleteMarkerVersionId = 마커 ID), versionId 없는 키는 새 마커 생성
+			var response = client.DeleteObjects(bucketName,
+				[new KeyVersion() { Key = removed, VersionId = markerId }, new KeyVersion() { Key = created }]);
+			Assert.Equal(2, response.DeletedObjects.Count);
+			var removedResult = response.DeletedObjects.Single(d => d.Key == removed);
+			Assert.True(removedResult.DeleteMarker);
+			Assert.Equal(markerId, removedResult.VersionId);
+			Assert.Equal(markerId, removedResult.DeleteMarkerVersionId);
+			var createdResult = response.DeletedObjects.Single(d => d.Key == created);
+			Assert.True(createdResult.DeleteMarker);
+			Assert.False(string.IsNullOrEmpty(createdResult.DeleteMarkerVersionId));
+			Assert.True(string.IsNullOrEmpty(createdResult.VersionId));
+
+			// 지운 마커 대신 이전 버전이 다시 보이고, 남은 마커는 새로 만든 하나뿐이다
+			using var getResponse = client.GetObject(bucketName, removed);
+			Assert.Equal(versionId, getResponse.VersionId);
+			var markers = GetDeleteMarkers(client.ListVersions(bucketName).Versions);
+			Assert.Equal([created], markers.Select(m => m.Key).ToList());
+		}
 	}
 }

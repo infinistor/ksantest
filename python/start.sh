@@ -37,7 +37,8 @@ if [[ "${INI_FILE}" != *.ini ]]; then
   INI_FILE="${INI_FILE}.ini"
 fi
 mkdir -p results
-rm -f results/*.xml ../xunit-to-html/Result_python.html ../xunit-to-html/Result_python.xml
+REPORT_HTML=../reports/Result_python.html
+rm -f results/*.xml "${REPORT_HTML}"
 
 echo "Python : ${PYTHON}"
 echo "Config : ${INI_FILE}"
@@ -54,18 +55,12 @@ if [[ ! -f results/junit.xml ]]; then
   exit "${PYTEST_EXIT}"
 fi
 
-cp results/junit.xml ../xunit-to-html/Result_python.xml
-
-(
-  cd ../xunit-to-html
-  java -jar saxon9he.jar -o:Result_python.html -s:Result_python.xml -xsl:xunit_to_html.xsl
-  if command -v xdg-open >/dev/null 2>&1; then
-    xdg-open Result_python.html
-  elif command -v open >/dev/null 2>&1; then
-    open Result_python.html
-  else
-    echo "Report: $(pwd)/Result_python.html"
-  fi
-)
+"${PYTHON}" ../scripts/junit_to_html.py -o "${REPORT_HTML}" --name python \
+  --known-failures known-failures.txt results/junit.xml
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "${REPORT_HTML}" || true
+elif command -v open >/dev/null 2>&1; then
+  open "${REPORT_HTML}" || true
+fi
 
 exit "${PYTEST_EXIT}"

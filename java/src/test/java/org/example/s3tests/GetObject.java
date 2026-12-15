@@ -571,4 +571,194 @@ class GetObject {
 		test.testGetObjectPartNumberConditional();
 		testV2.testGetObjectPartNumberConditional();
 	}
+
+	/**
+	 * 단일 PUT 오브젝트를 체크섬 모드로 GET 하면 저장한 체크섬과 FULL_OBJECT 타입이 오고, 모드가 없으면 체크섬 헤더가 없는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumMode() {
+		testV2.testGetObjectChecksumMode();
+	}
+
+	/**
+	 * Range GET 에는 체크섬 모드를 켜도 오브젝트 체크섬이 오지 않는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumModeRange() {
+		testV2.testGetObjectChecksumModeRange();
+	}
+
+	/**
+	 * COMPOSITE 멀티파트는 GET 에 체크섬-파트수, partNumber GET 에 파트 체크섬이 오고, FULL_OBJECT 는 partNumber GET 에 체크섬이 없는지 확인
+	 * SDK V1은 flexible checksum(체크섬 모드)을 지원하지 않아 V2만 테스트한다.
+	 */
+	@Test
+	@Tag("checksum")
+	void testGetObjectChecksumModeMultipart() {
+		testV2.testGetObjectChecksumModeMultipart();
+	}
+
+	/**
+	 * Range 와 If-Match/If-None-Match/If-Modified-Since/If-Unmodified-Since 를 함께 주면 통과는 206, 실패는 412·304인지 확인
+	 */
+	@Test
+	@Tag("Range")
+	void testGetObjectRangeConditional() {
+		test.testGetObjectRangeConditional();
+		testV2.testGetObjectRangeConditional();
+	}
+
+	/**
+	 * 미래 날짜의 If-Modified-Since 와 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 는 무시하고 200인지 확인
+	 */
+	@Test
+	@Tag("IfModifiedSince")
+	void testGetObjectIfModifiedSinceIgnored() {
+		test.testGetObjectIfModifiedSinceIgnored();
+		testV2.testGetObjectIfModifiedSinceIgnored();
+	}
+
+	/**
+	 * GET 응답에 보존 모드·보존 기한·법적 보존 상태 헤더가 오고, 잠금이 없으면 헤더가 없는지 확인
+	 */
+	@Test
+	@Tag("Lock")
+	void testGetObjectObjectLockHeaders() {
+		test.testGetObjectObjectLockHeaders();
+		testV2.testGetObjectObjectLockHeaders();
+	}
+
+	/**
+	 * 최신 버전이 삭제 마커면 GET·HEAD 404, 마커 버전 지정은 405 이고 둘 다 x-amz-delete-marker 와 마커 버전 ID 가 붙는지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testGetObjectDeleteMarkerHeaders() {
+		test.testGetObjectDeleteMarkerHeaders();
+		testV2.testGetObjectDeleteMarkerHeaders();
+	}
+
+	/**
+	 * 올릴 때 지정한 Content-Type·Disposition·Cache-Control·Language·Expires·website-redirect 가 GET·HEAD 에 오고, response-* 가 저장된 값을 덮어쓰는지 확인
+	 */
+	@Test
+	@Tag("Header")
+	void testGetObjectStoredHeaders() {
+		test.testGetObjectStoredHeaders();
+		testV2.testGetObjectStoredHeaders();
+	}
+
+	/**
+	 * presigned GET URL 에는 response-* 를 쓸 수 있고, versionId 를 넣어 서명하면 그 버전을 받는지 확인
+	 */
+	@Test
+	@Tag("Presigned")
+	void testGetObjectPresignedResponseHeaders() {
+		test.testGetObjectPresignedResponseHeaders();
+		testV2.testGetObjectPresignedResponseHeaders();
+	}
+
+	/**
+	 * presigned GET URL 의 서명을 바꾸거나 다른 키에 쓰면 403 SignatureDoesNotMatch, 만료되면 403 AccessDenied인지 확인
+	 */
+	@Test
+	@Tag("Presigned")
+	void testGetObjectPresignedInvalid() {
+		test.testGetObjectPresignedInvalid();
+		testV2.testGetObjectPresignedInvalid();
+	}
+
+	/**
+	 * versionId 와 If-Match/If-None-Match 를 함께 주면 최신 버전이 아니라 그 버전의 ETag 와 비교하는지 확인
+	 */
+	@Test
+	@Tag("Versioning")
+	void testGetObjectConditionalVersionId() {
+		test.testGetObjectConditionalVersionId();
+		testV2.testGetObjectConditionalVersionId();
+	}
+
+	/**
+	 * 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 받고, 업로드만 있는 키는 404, 완료한 뒤에야 새 내용을 받는지 확인
+	 */
+	@Test
+	@Tag("Multipart")
+	void testGetObjectMultipartInProgress() {
+		test.testGetObjectMultipartInProgress();
+		testV2.testGetObjectMultipartInProgress();
+	}
+
+	/**
+	 * Content-Encoding: gzip 으로 올린 오브젝트는 GET·HEAD 에 헤더가 그대로 오고 본문도 압축된 그대로이며, response-content-encoding 이 헤더만 덮어쓰는지 확인
+	 */
+	@Test
+	@Tag("Header")
+	void testGetObjectStoredContentEncoding() throws java.io.IOException {
+		test.testGetObjectStoredContentEncoding();
+		testV2.testGetObjectStoredContentEncoding();
+	}
+
+	/**
+	 * 사용자 메타데이터가 GET·HEAD 에 오고 키가 소문자로 바뀌며, 없으면 비어 있는지 확인
+	 */
+	@Test
+	@Tag("metadata")
+	void testGetObjectUserMetadata() {
+		test.testGetObjectUserMetadata();
+		testV2.testGetObjectUserMetadata();
+	}
+
+	/**
+	 * GET·HEAD 에 x-amz-tagging-count 가 오고 태그를 바꾸면 따라 바뀌며, 태그가 없으면 헤더가 없는지 확인
+	 */
+	@Test
+	@Tag("Tagging")
+	void testGetObjectTagCount() {
+		test.testGetObjectTagCount();
+		testV2.testGetObjectTagCount();
+	}
+
+	/**
+	 * 멀티파트 오브젝트를 partNumber 없이 받으면 ETag 가 파트 MD5 로 만든 "MD5-3" 이고 x-amz-mp-parts-count 가 없는지 확인
+	 */
+	@Test
+	@Tag("Multipart")
+	void testGetObjectMultipartPartsCount() {
+		test.testGetObjectMultipartPartsCount();
+		testV2.testGetObjectMultipartPartsCount();
+	}
+
+	/**
+	 * If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)인지 확인
+	 */
+	@Test
+	@Tag("IfMatch")
+	void testGetObjectIfMatchETagList() {
+		test.testGetObjectIfMatchETagList();
+		testV2.testGetObjectIfMatchETagList();
+	}
+
+	/**
+	 * If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 보는지 확인
+	 */
+	@Test
+	@Tag("IfMatch")
+	void testGetObjectIfMatchETagFormat() {
+		test.testGetObjectIfMatchETagFormat();
+		testV2.testGetObjectIfMatchETagFormat();
+	}
+
+	/**
+	 * Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 인지 확인
+	 */
+	@Test
+	@Tag("Range")
+	void testGetObjectIfRange() {
+		test.testGetObjectIfRange();
+		testV2.testGetObjectIfRange();
+	}
 }

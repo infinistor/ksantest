@@ -54,14 +54,14 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
 
 $env:S3TESTS_INI = $configPath
 $JsonPath = Join-Path $PSScriptRoot "test-results.json"
-$XunitDir = Join-Path (Split-Path $PSScriptRoot -Parent) "xunit-to-html"
-$XmlPath = Join-Path $XunitDir "Result_go.xml"
-$ReportPath = Join-Path $XunitDir "Result_go.html"
-$SaxonJar = Join-Path $XunitDir "saxon9he.jar"
-$XslFile = Join-Path $XunitDir "xunit_to_html.xsl"
+$RepoRoot = Split-Path $PSScriptRoot -Parent
+$ReportsDir = Join-Path $RepoRoot "reports"
+$ReportScript = Join-Path $RepoRoot "scripts\junit_to_html.py"
+$XmlPath = Join-Path $ReportsDir "Result_go.xml"
+$ReportPath = Join-Path $ReportsDir "Result_go.html"
 
-if (-not (Test-Path $SaxonJar)) { throw "Saxon not found: $SaxonJar" }
-if (-not (Get-Command java -ErrorAction SilentlyContinue)) { throw "Java not found. Java 8+ is required for HTML report generation." }
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw "Python not found. Python 3 is required for HTML report generation." }
+New-Item -ItemType Directory -Force -Path $ReportsDir | Out-Null
 Remove-Item $JsonPath, $XmlPath, $ReportPath -ErrorAction SilentlyContinue
 
 Write-Host "Config : $configPath"
@@ -87,12 +87,8 @@ finally {
     Remove-Item $JsonPath -ErrorAction SilentlyContinue
 }
 
-Push-Location $XunitDir
-try {
-    & java -jar $SaxonJar "-o:$ReportPath" "-s:$XmlPath" "-xsl:$XslFile"
-    if ($LASTEXITCODE -ne 0) { throw "Saxon transformation failed with exit code $LASTEXITCODE" }
-}
-finally { Pop-Location }
+& python $ReportScript -o $ReportPath --name go --known-failures known-failures.txt $XmlPath
+if ($LASTEXITCODE -ne 0) { throw "HTML report generation failed with exit code $LASTEXITCODE" }
 
 Write-Host "`nReport: $ReportPath" -ForegroundColor Green
 if (-not $NoOpen -and (Test-Path $ReportPath -PathType Leaf)) {

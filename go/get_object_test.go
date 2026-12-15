@@ -2,15 +2,23 @@ package s3tests
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"net/http"
+	"reflect"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 // 버킷에 존재하지 않는 오브젝트 다운로드를 할 경우 실패 확인
@@ -1079,5 +1087,737 @@ func TestGetObjectPartNumberConditional(t *testing.T) {
 	assertS3Status(t, err, 304)
 	if _, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), PartNumber: aws.Int32(2), IfNoneMatch: partETag}); got != part2 {
 		t.Fatal("If-None-Match 파트 ETag: 본문이 2번 파트와 다름")
+	}
+}
+
+// getChecksumAlgorithms는 aws-sdk-go-v2 가 계산할 수 있는 체크섬 알고리즘이다.
+var getChecksumAlgorithms = []types.ChecksumAlgorithm{types.ChecksumAlgorithmCrc32, types.ChecksumAlgorithmCrc32c, types.ChecksumAlgorithmCrc64nvme, types.ChecksumAlgorithmSha1, types.ChecksumAlgorithmSha256}
+
+// getObjectChecksum은 GetObject 응답에서 algorithm 의 체크섬 값을 돌려준다.
+func getObjectChecksum(out *s3.GetObjectOutput, algorithm types.ChecksumAlgorithm) string {
+	switch algorithm {
+	case types.ChecksumAlgorithmCrc32:
+		return aws.ToString(out.ChecksumCRC32)
+	case types.ChecksumAlgorithmCrc32c:
+		return aws.ToString(out.ChecksumCRC32C)
+	case types.ChecksumAlgorithmCrc64nvme:
+		return aws.ToString(out.ChecksumCRC64NVME)
+	case types.ChecksumAlgorithmSha1:
+		return aws.ToString(out.ChecksumSHA1)
+	case types.ChecksumAlgorithmSha256:
+		return aws.ToString(out.ChecksumSHA256)
+	}
+	return ""
+}
+
+// noChecksumModeClient는 체크섬 모드를 자동으로 붙이지 않는 클라이언트다(Go SDK 기본값은 자동으로 붙인다).
+func noChecksumModeClient(s *suite) *s3.Client {
+	return s3.New(s.client.Options(), func(o *s3.Options) {
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+}
+
+// putChecksumObject는 algorithm 체크섬을 붙여 body 를 올린다.
+func putChecksumObject(t *testing.T, s *suite, bucket, key string, algorithm types.ChecksumAlgorithm, body string) {
+	t.Helper()
+	input := &s3.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), Body: strings.NewReader(body)}
+	setPutChecksum(input, algorithm, []byte(body), false)
+	if _, err := s.client.PutObject(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 단일 PUT 오브젝트를 체크섬 모드로 GET 하면 저장한 체크섬과 FULL_OBJECT 타입이 오고, 모드가 없으면 체크섬 헤더가 없다
+func TestGetObjectChecksumMode(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b := s.bucket(t, 55)
+	data := string(randomTextToLong(1024))
+	plainClient := noChecksumModeClient(s)
+
+	for _, algorithm := range getChecksumAlgorithms {
+		key := "TestGetObjectChecksumMode/" + string(algorithm)
+		putChecksumObject(t, s, b, key, algorithm, data)
+
+		out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), ChecksumMode: types.ChecksumModeEnabled})
+		if got, want := getObjectChecksum(out, algorithm), checksumValue(algorithm, []byte(data)); got != want || out.ChecksumType != types.ChecksumTypeFullObject {
+			t.Fatalf("%s: checksum=%q want=%q type=%q", algorithm, got, want, out.ChecksumType)
+		}
+		if body != data {
+			t.Fatalf("%s: 본문이 다름", algorithm)
+		}
+
+		out, body = getObjectBody(t, plainClient, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+		if got := getObjectChecksum(out, algorithm); got != "" || out.ChecksumType != "" {
+			t.Fatalf("%s: 체크섬 모드 없이 checksum=%q type=%q", algorithm, got, out.ChecksumType)
+		}
+		if body != data {
+			t.Fatalf("%s: 본문이 다름", algorithm)
+		}
+	}
+}
+
+// Range GET 에는 체크섬 모드를 켜도 오브젝트 체크섬이 오지 않는다
+func TestGetObjectChecksumModeRange(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b := s.bucket(t, 56)
+	data := string(randomTextToLong(1024))
+
+	for _, algorithm := range []types.ChecksumAlgorithm{types.ChecksumAlgorithmCrc32, types.ChecksumAlgorithmCrc64nvme, types.ChecksumAlgorithmSha256} {
+		key := "TestGetObjectChecksumModeRange/" + string(algorithm)
+		putChecksumObject(t, s, b, key, algorithm, data)
+
+		out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), Range: aws.String("bytes=0-99"), ChecksumMode: types.ChecksumModeEnabled})
+		if got := getObjectChecksum(out, algorithm); got != "" || out.ChecksumType != "" {
+			t.Fatalf("%s: Range 응답 checksum=%q type=%q", algorithm, got, out.ChecksumType)
+		}
+		if aws.ToString(out.ContentRange) != "bytes 0-99/1024" || body != data[:100] {
+			t.Fatalf("%s: Content-Range=%q 또는 본문이 다름", algorithm, aws.ToString(out.ContentRange))
+		}
+	}
+}
+
+// checksumPartsBody는 uploadChecksumParts 가 올린 본문(파트마다 'a'·'b'·'c' 반복)과 partNumber 번 파트의 본문을 돌려준다.
+func checksumPartsBody(partNumber int) (string, string) {
+	var whole, part []byte
+	for index, size := range attributesPartSizes {
+		chunk := bytes.Repeat([]byte{byte('a' + index)}, int(size))
+		whole = append(whole, chunk...)
+		if index+1 == partNumber {
+			part = chunk
+		}
+	}
+	return string(whole), string(part)
+}
+
+// COMPOSITE 멀티파트는 GET 에 "체크섬-파트수", partNumber GET 에 파트 체크섬이 오고, FULL_OBJECT 는 partNumber GET 에 체크섬이 없다
+func TestGetObjectChecksumModeMultipart(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	b := s.bucket(t, 57)
+
+	checksum, partChecksums := uploadChecksumParts(t, s, b, "composite", types.ChecksumTypeComposite)
+	whole, _ := checksumPartsBody(0)
+	out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("composite"), ChecksumMode: types.ChecksumModeEnabled})
+	suffix := fmt.Sprintf("-%d", len(attributesPartSizes))
+	if aws.ToString(out.ChecksumCRC32) != checksum || !strings.HasSuffix(checksum, suffix) || out.ChecksumType != types.ChecksumTypeComposite {
+		t.Fatalf("COMPOSITE GET: checksum=%q want=%q type=%q", aws.ToString(out.ChecksumCRC32), checksum, out.ChecksumType)
+	}
+	if body != whole {
+		t.Fatal("COMPOSITE GET: 본문이 다름")
+	}
+	for partNumber := 1; partNumber <= len(attributesPartSizes); partNumber++ {
+		_, partBody := checksumPartsBody(partNumber)
+		out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("composite"), PartNumber: aws.Int32(int32(partNumber)), ChecksumMode: types.ChecksumModeEnabled})
+		if aws.ToString(out.ChecksumCRC32) != partChecksums[partNumber-1] || out.ChecksumType != types.ChecksumTypeComposite {
+			t.Fatalf("part %d: checksum=%q want=%q type=%q", partNumber, aws.ToString(out.ChecksumCRC32), partChecksums[partNumber-1], out.ChecksumType)
+		}
+		if body != partBody {
+			t.Fatalf("part %d: 본문이 다름", partNumber)
+		}
+	}
+
+	checksum, _ = uploadChecksumParts(t, s, b, "full-object", types.ChecksumTypeFullObject)
+	out, body = getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("full-object"), ChecksumMode: types.ChecksumModeEnabled})
+	if aws.ToString(out.ChecksumCRC64NVME) != checksum || out.ChecksumType != types.ChecksumTypeFullObject {
+		t.Fatalf("FULL_OBJECT GET: checksum=%q want=%q type=%q", aws.ToString(out.ChecksumCRC64NVME), checksum, out.ChecksumType)
+	}
+	if body != whole {
+		t.Fatal("FULL_OBJECT GET: 본문이 다름")
+	}
+	_, part2 := checksumPartsBody(2)
+	out, body = getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("full-object"), PartNumber: aws.Int32(2), ChecksumMode: types.ChecksumModeEnabled})
+	if out.ChecksumCRC64NVME != nil || body != part2 {
+		t.Fatalf("FULL_OBJECT part 2: checksum=%q 또는 본문이 다름", aws.ToString(out.ChecksumCRC64NVME))
+	}
+}
+
+// Range 와 If-Match/If-None-Match/If-Modified-Since/If-Unmodified-Since 를 함께 주면 통과는 206, 실패는 412·304 다
+func TestGetObjectRangeConditional(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectRangeConditional"
+	b := putDigits(t, s, 58, key)
+	head := headObject(t, s.client, b, key)
+	lastModified := aws.ToTime(head.LastModified)
+	before := lastModified.Add(-24 * time.Hour)
+	input := func(set func(*s3.GetObjectInput)) *s3.GetObjectInput {
+		in := &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), Range: aws.String("bytes=0-4")}
+		set(in)
+		return in
+	}
+
+	matched := map[string]*s3.GetObjectInput{
+		"If-Match":            input(func(in *s3.GetObjectInput) { in.IfMatch = head.ETag }),
+		"If-None-Match":       input(func(in *s3.GetObjectInput) { in.IfNoneMatch = aws.String(`"wrong"`) }),
+		"If-Modified-Since":   input(func(in *s3.GetObjectInput) { in.IfModifiedSince = aws.Time(before) }),
+		"If-Unmodified-Since": input(func(in *s3.GetObjectInput) { in.IfUnmodifiedSince = aws.Time(lastModified) }),
+	}
+	for name, in := range matched {
+		out, body := getObjectBody(t, s.client, in)
+		if aws.ToString(out.ContentRange) != "bytes 0-4/10" || body != "01234" {
+			t.Fatalf("%s: Content-Range=%q body=%q", name, aws.ToString(out.ContentRange), body)
+		}
+	}
+
+	_, err := s.client.GetObject(ctx, input(func(in *s3.GetObjectInput) { in.IfMatch = aws.String(`"wrong"`) }))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	_, err = s.client.GetObject(ctx, input(func(in *s3.GetObjectInput) { in.IfUnmodifiedSince = aws.Time(before) }))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	_, err = s.client.GetObject(ctx, input(func(in *s3.GetObjectInput) { in.IfNoneMatch = head.ETag }))
+	assertS3Status(t, err, 304)
+	_, err = s.client.GetObject(ctx, input(func(in *s3.GetObjectInput) { in.IfModifiedSince = aws.Time(lastModified) }))
+	assertS3Status(t, err, 304)
+}
+
+// 미래 날짜의 If-Modified-Since 와 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 는 무시하고 200 이다
+func TestGetObjectIfModifiedSinceIgnored(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfModifiedSinceIgnored"
+	b := putDigits(t, s, 59, key)
+	future := time.Now().Add(24 * time.Hour)
+
+	if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfModifiedSince: aws.Time(future)}); body != "0123456789" {
+		t.Fatalf("미래 If-Modified-Since: body=%q", body)
+	}
+	if _, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfModifiedSince: aws.Time(future)}); err != nil {
+		t.Fatalf("미래 If-Modified-Since HEAD: %v", err)
+	}
+
+	for _, header := range []string{"If-Modified-Since", "If-Unmodified-Since"} {
+		out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}, func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, smithyhttp.AddHeaderValue(header, "invalid-date"))
+		})
+		if err != nil {
+			t.Fatalf("%s 형식 오류: %v", header, err)
+		}
+		body, _ := io.ReadAll(out.Body)
+		out.Body.Close()
+		if string(body) != "0123456789" {
+			t.Fatalf("%s 형식 오류: body=%q", header, body)
+		}
+	}
+}
+
+// GET 응답에 보존 모드·보존 기한·법적 보존 상태 헤더가 오고, 잠금이 없으면 헤더가 없다
+func TestGetObjectObjectLockHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectObjectLockHeaders"
+	b := lockBucket(t, s, 60)
+	versionID := put(t, s, b, key, "0123456789", nil).VersionId
+
+	out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if out.ObjectLockMode != "" || out.ObjectLockRetainUntilDate != nil || out.ObjectLockLegalHoldStatus != "" || body != "0123456789" {
+		t.Fatalf("잠금 전: mode=%q until=%v hold=%q", out.ObjectLockMode, out.ObjectLockRetainUntilDate, out.ObjectLockLegalHoldStatus)
+	}
+
+	retainUntil := time.Date(2030, 2, 1, 0, 0, 0, 0, time.UTC)
+	defer func() {
+		_, _ = s.client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{Bucket: aws.String(b), Key: aws.String(key), LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOff}})
+		_, _ = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, BypassGovernanceRetention: aws.Bool(true)})
+	}()
+	if _, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), Retention: &types.ObjectLockRetention{Mode: types.ObjectLockRetentionModeGovernance, RetainUntilDate: aws.Time(retainUntil)}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.client.PutObjectLegalHold(ctx, &s3.PutObjectLegalHoldInput{Bucket: aws.String(b), Key: aws.String(key), LegalHold: &types.ObjectLockLegalHold{Status: types.ObjectLockLegalHoldStatusOn}}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, body = getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if out.ObjectLockMode != types.ObjectLockModeGovernance || !aws.ToTime(out.ObjectLockRetainUntilDate).Equal(retainUntil) || out.ObjectLockLegalHoldStatus != types.ObjectLockLegalHoldStatusOn {
+		t.Fatalf("잠금 후: mode=%q until=%v hold=%q", out.ObjectLockMode, out.ObjectLockRetainUntilDate, out.ObjectLockLegalHoldStatus)
+	}
+	if body != "0123456789" {
+		t.Fatalf("body=%q", body)
+	}
+}
+
+// assertDeleteMarkerError는 err 가 status·code 이고 x-amz-delete-marker: true 와 마커의 버전 ID 가 붙었는지 확인한다.
+// code 가 비면 상태 코드만 본다(HEAD).
+func assertDeleteMarkerError(t *testing.T, err error, status int, code, markerID string) {
+	t.Helper()
+	if code == "" {
+		assertS3Status(t, err, status)
+	} else {
+		assertS3Error(t, err, status, code)
+	}
+	if marker, version := errorHeader(t, err, "x-amz-delete-marker"), errorHeader(t, err, "x-amz-version-id"); marker != "true" || version != markerID {
+		t.Fatalf("x-amz-delete-marker=%q x-amz-version-id=%q want true, %q", marker, version, markerID)
+	}
+}
+
+// 최신 버전이 삭제 마커면 GET·HEAD 404, 마커 버전 지정은 405 이고 둘 다 x-amz-delete-marker 와 마커 버전 ID 가 붙는다
+func TestGetObjectDeleteMarkerHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectDeleteMarkerHeaders"
+	b := s.bucket(t, 61)
+	enableVersioning(t, s, b)
+	versionID := put(t, s, b, key, "0123456789", nil).VersionId
+	deleted, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	markerID := aws.ToString(deleted.VersionId)
+
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	assertDeleteMarkerError(t, err, 404, "NoSuchKey", markerID)
+	_, err = s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	assertDeleteMarkerError(t, err, 404, "", markerID)
+
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(markerID)})
+	assertDeleteMarkerError(t, err, 405, "MethodNotAllowed", markerID)
+	_, err = s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: aws.String(markerID)})
+	assertDeleteMarkerError(t, err, 405, "", markerID)
+
+	out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if aws.ToString(out.VersionId) != aws.ToString(versionID) || out.DeleteMarker != nil || body != "0123456789" {
+		t.Fatalf("이전 버전: VersionId=%q DeleteMarker=%v body=%q", aws.ToString(out.VersionId), out.DeleteMarker, body)
+	}
+}
+
+// 올릴 때 지정한 Content-Type·Disposition·Cache-Control·Language·Expires·website-redirect 가 GET·HEAD 에 오고, response-* 가 저장된 값을 덮어쓴다
+func TestGetObjectStoredHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectStoredHeaders"
+	b := s.bucket(t, 62)
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader("0123456789"),
+		ContentType: aws.String("text/plain"), ContentDisposition: aws.String(`attachment; filename="digits.txt"`), CacheControl: aws.String("no-cache"),
+		ContentLanguage: aws.String("ko"), Expires: aws.Time(time.Date(2037, 1, 1, 0, 0, 0, 0, time.UTC)), WebsiteRedirectLocation: aws.String("/redirect")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type stored struct{ contentType, disposition, cacheControl, language, expires, redirect string }
+	want := stored{"text/plain", `attachment; filename="digits.txt"`, "no-cache", "ko", "Thu, 01 Jan 2037 00:00:00 GMT", "/redirect"}
+
+	out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if got := (stored{aws.ToString(out.ContentType), aws.ToString(out.ContentDisposition), aws.ToString(out.CacheControl), aws.ToString(out.ContentLanguage), aws.ToString(out.ExpiresString), aws.ToString(out.WebsiteRedirectLocation)}); got != want || body != "0123456789" {
+		t.Fatalf("GET: %+v want %+v", got, want)
+	}
+	head := headObject(t, s.client, b, key)
+	if got := (stored{aws.ToString(head.ContentType), aws.ToString(head.ContentDisposition), aws.ToString(head.CacheControl), aws.ToString(head.ContentLanguage), aws.ToString(head.ExpiresString), aws.ToString(head.WebsiteRedirectLocation)}); got != want {
+		t.Fatalf("HEAD: %+v want %+v", got, want)
+	}
+
+	out, body = getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key),
+		ResponseContentType: aws.String("application/json"), ResponseContentDisposition: aws.String("inline"), ResponseCacheControl: aws.String("max-age=60"),
+		ResponseContentLanguage: aws.String("en"), ResponseExpires: aws.Time(time.Date(2038, 1, 1, 0, 0, 0, 0, time.UTC))})
+	want = stored{"application/json", "inline", "max-age=60", "en", "Fri, 01 Jan 2038 00:00:00 GMT", "/redirect"}
+	if got := (stored{aws.ToString(out.ContentType), aws.ToString(out.ContentDisposition), aws.ToString(out.CacheControl), aws.ToString(out.ContentLanguage), aws.ToString(out.ExpiresString), aws.ToString(out.WebsiteRedirectLocation)}); got != want || body != "0123456789" {
+		t.Fatalf("response-*: %+v want %+v", got, want)
+	}
+}
+
+// getPresignedURL은 URL 을 그대로 GET 해 상태 코드·헤더·본문을 돌려준다(presigned URL 확인용).
+func getPresignedURL(t *testing.T, url string) (int, http.Header, string) {
+	t.Helper()
+	resp, err := insecureHTTPClient().Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, resp.Header, string(body)
+}
+
+// xmlErrorCode는 오류 응답 본문의 <Code> 를 돌려준다.
+func xmlErrorCode(body string) string {
+	if match := regexp.MustCompile(`<Code>(.*?)</Code>`).FindStringSubmatch(body); match != nil {
+		return match[1]
+	}
+	return ""
+}
+
+// presigned GET URL 에는 response-* 를 쓸 수 있고, versionId 를 넣어 서명하면 그 버전을 받는다
+func TestGetObjectPresignedResponseHeaders(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPresignedResponseHeaders"
+	b := s.bucket(t, 63)
+	enableVersioning(t, s, b)
+	oldVersionID := put(t, s, b, key, "old", nil).VersionId
+	put(t, s, b, key, "0123456789", nil)
+	presign := s3.NewPresignClient(s.client)
+
+	signed, err := presign.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key),
+		ResponseContentType: aws.String("text/html"), ResponseContentDisposition: aws.String("inline")}, s3.WithPresignExpires(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, header, body := getPresignedURL(t, signed.URL)
+	if status != 200 || header.Get("Content-Type") != "text/html" || header.Get("Content-Disposition") != "inline" || body != "0123456789" {
+		t.Fatalf("response-*: status=%d Content-Type=%q Content-Disposition=%q body=%q", status, header.Get("Content-Type"), header.Get("Content-Disposition"), body)
+	}
+
+	signed, err = presign.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: oldVersionID,
+		ResponseContentType: aws.String("text/html")}, s3.WithPresignExpires(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, header, body = getPresignedURL(t, signed.URL)
+	if status != 200 || header.Get("x-amz-version-id") != aws.ToString(oldVersionID) || header.Get("Content-Type") != "text/html" || body != "old" {
+		t.Fatalf("versionId: status=%d version=%q Content-Type=%q body=%q", status, header.Get("x-amz-version-id"), header.Get("Content-Type"), body)
+	}
+}
+
+// presigned GET URL 의 서명을 바꾸거나 다른 키에 쓰면 403 SignatureDoesNotMatch, 만료되면 403 AccessDenied
+func TestGetObjectPresignedInvalid(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectPresignedInvalid"
+	b := putDigits(t, s, 64, key)
+	put(t, s, b, "other", "0123456789", nil)
+	presign := s3.NewPresignClient(s.client)
+	signed, err := presign.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}, s3.WithPresignExpires(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := signed.URL
+	if _, _, body := getPresignedURL(t, url); body != "0123456789" {
+		t.Fatalf("정상 URL: body=%q", body)
+	}
+
+	signature := regexp.MustCompile(`X-Amz-Signature=([0-9a-f]+)`).FindStringSubmatch(url)[1]
+	last := "0"
+	if strings.HasSuffix(signature, "0") {
+		last = "1"
+	}
+	cases := map[string]string{
+		"서명 변경": strings.Replace(url, signature, signature[:len(signature)-1]+last, 1),
+		"다른 키":  strings.Replace(url, "/"+key+"?", "/other?", 1),
+	}
+	for name, target := range cases {
+		if status, _, body := getPresignedURL(t, target); status != 403 || xmlErrorCode(body) != "SignatureDoesNotMatch" {
+			t.Fatalf("%s: status=%d body=%s", name, status, body)
+		}
+	}
+
+	expired, err := presign.PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}, s3.WithPresignExpires(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * time.Second)
+	if status, _, body := getPresignedURL(t, expired.URL); status != 403 || xmlErrorCode(body) != "AccessDenied" {
+		t.Fatalf("만료: status=%d body=%s", status, body)
+	}
+}
+
+// versionId 와 If-Match/If-None-Match 를 함께 주면 최신 버전이 아니라 그 버전의 ETag 와 비교한다
+func TestGetObjectConditionalVersionId(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectConditionalVersionId"
+	b := s.bucket(t, 65)
+	enableVersioning(t, s, b)
+	old := put(t, s, b, key, "old", nil)
+	latestETag := put(t, s, b, key, "0123456789", nil).ETag
+	input := func(versionID, ifMatch, ifNoneMatch *string) *s3.GetObjectInput {
+		return &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, IfMatch: ifMatch, IfNoneMatch: ifNoneMatch}
+	}
+
+	if _, body := getObjectBody(t, s.client, input(old.VersionId, old.ETag, nil)); body != "old" {
+		t.Fatalf("이전 버전 If-Match: body=%q", body)
+	}
+	_, err := s.client.GetObject(ctx, input(old.VersionId, latestETag, nil))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	_, err = s.client.GetObject(ctx, input(old.VersionId, nil, old.ETag))
+	assertS3Status(t, err, 304)
+	if _, body := getObjectBody(t, s.client, input(old.VersionId, nil, latestETag)); body != "old" {
+		t.Fatalf("이전 버전 If-None-Match: body=%q", body)
+	}
+
+	_, err = s.client.GetObject(ctx, input(nil, old.ETag, nil))
+	assertS3Error(t, err, 412, "PreconditionFailed")
+	if _, body := getObjectBody(t, s.client, input(nil, latestETag, nil)); body != "0123456789" {
+		t.Fatalf("최신 버전 If-Match: body=%q", body)
+	}
+}
+
+// 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 받고, 업로드만 있는 키는 404, 완료한 뒤에야 새 내용을 받는다
+func TestGetObjectMultipartInProgress(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectMultipartInProgress"
+	b := putDigits(t, s, 66, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+	part := string(randomTextToLong(5 * 1024 * 1024))
+	startUpload := func(k string) (*string, *string) {
+		created, err := s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(b), Key: aws.String(k)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		uploaded, err := s.client.UploadPart(ctx, &s3.UploadPartInput{Bucket: aws.String(b), Key: aws.String(k), UploadId: created.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader(part)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created.UploadId, uploaded.ETag
+	}
+
+	uploadID, _ := startUpload(key)
+	if out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}); aws.ToString(out.ETag) != eTag || body != "0123456789" {
+		t.Fatalf("업로드 중: ETag=%q want=%q body=%q", aws.ToString(out.ETag), eTag, body)
+	}
+
+	pendingID, pendingETag := startUpload("pending")
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("pending")})
+	assertS3Error(t, err, 404, "NoSuchKey")
+	_, err = s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String("pending")})
+	assertS3Status(t, err, 404)
+
+	if _, err := s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(b), Key: aws.String(key), UploadId: uploadID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, s, b, key); got != "0123456789" {
+		t.Fatalf("중단 뒤: body=%q", got)
+	}
+	_, err = s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: aws.String(b), Key: aws.String("pending"), UploadId: pendingID,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: pendingETag}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, s, b, "pending"); got != part {
+		t.Fatal("완료 뒤: 본문이 파트와 다름")
+	}
+}
+
+// Content-Encoding: gzip 으로 올린 오브젝트는 GET·HEAD 에 헤더가 그대로 오고 본문도 압축된 그대로이며, response-content-encoding 은 헤더만 덮어쓴다
+func TestGetObjectStoredContentEncoding(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectStoredContentEncoding"
+	b := s.bucket(t, 67)
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	writer.Write([]byte("0123456789"))
+	writer.Close()
+	body := compressed.String()
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader(body),
+		ContentEncoding: aws.String("gzip"), ContentType: aws.String("text/plain")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if aws.ToString(out.ContentEncoding) != "gzip" || aws.ToInt64(out.ContentLength) != int64(len(body)) || got != body {
+		t.Fatalf("GET: Content-Encoding=%q Content-Length=%d 본문 같음=%v", aws.ToString(out.ContentEncoding), aws.ToInt64(out.ContentLength), got == body)
+	}
+	if encoding := aws.ToString(headObject(t, s.client, b, key).ContentEncoding); encoding != "gzip" {
+		t.Fatalf("HEAD: Content-Encoding=%q", encoding)
+	}
+
+	out, got = getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), ResponseContentEncoding: aws.String("identity")})
+	if aws.ToString(out.ContentEncoding) != "identity" || got != body {
+		t.Fatalf("response-content-encoding: Content-Encoding=%q 본문 같음=%v", aws.ToString(out.ContentEncoding), got == body)
+	}
+}
+
+// 사용자 메타데이터가 GET·HEAD 에 오고 키가 소문자로 바뀌며, 없으면 비어 있다
+func TestGetObjectUserMetadata(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	key := "TestGetObjectUserMetadata"
+	b := s.bucket(t, 68)
+	put(t, s, b, key, "0123456789", map[string]string{"meta1": "my", "Mixed-Case": "Value Two"})
+	put(t, s, b, "plain", "0123456789", nil)
+
+	want := map[string]string{"meta1": "my", "mixed-case": "Value Two"}
+	out, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if !reflect.DeepEqual(out.Metadata, want) || body != "0123456789" {
+		t.Fatalf("GET: metadata=%v want %v", out.Metadata, want)
+	}
+	if got := headObject(t, s.client, b, key).Metadata; !reflect.DeepEqual(got, want) {
+		t.Fatalf("HEAD: metadata=%v want %v", got, want)
+	}
+	if out, _ := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String("plain")}); len(out.Metadata) != 0 {
+		t.Fatalf("메타데이터 없음: %v", out.Metadata)
+	}
+}
+
+// GET·HEAD 에 x-amz-tagging-count 가 오고 태그를 바꾸면 따라 바뀌며, 태그가 없으면 헤더가 없다
+func TestGetObjectTagCount(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectTagCount"
+	b := s.bucket(t, 69)
+	if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: strings.NewReader("0123456789"), Tagging: aws.String("a=1&b=2")}); err != nil {
+		t.Fatal(err)
+	}
+	put(t, s, b, "plain", "0123456789", nil)
+	tagCount := func(k string) *int32 {
+		out, _ := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(k)})
+		return out.TagCount
+	}
+
+	if got := tagCount(key); aws.ToInt32(got) != 2 {
+		t.Fatalf("GET TagCount=%v want 2", got)
+	}
+	if got := headObject(t, s.client, b, key).TagCount; aws.ToInt32(got) != 2 {
+		t.Fatalf("HEAD TagCount=%v want 2", got)
+	}
+
+	_, err := s.client.PutObjectTagging(ctx, &s3.PutObjectTaggingInput{Bucket: aws.String(b), Key: aws.String(key), Tagging: &types.Tagging{TagSet: []types.Tag{
+		{Key: aws.String("a"), Value: aws.String("1")}, {Key: aws.String("b"), Value: aws.String("2")}, {Key: aws.String("c"), Value: aws.String("3")}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tagCount(key); aws.ToInt32(got) != 3 {
+		t.Fatalf("태그 변경 뒤 TagCount=%v want 3", got)
+	}
+	if _, err := s.client.DeleteObjectTagging(ctx, &s3.DeleteObjectTaggingInput{Bucket: aws.String(b), Key: aws.String(key)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tagCount(key); got != nil {
+		t.Fatalf("태그 삭제 뒤 TagCount=%d want 없음", *got)
+	}
+	if got := tagCount("plain"); got != nil {
+		t.Fatalf("태그 없는 오브젝트 TagCount=%d want 없음", *got)
+	}
+}
+
+// multipartETag는 파트 ETag 들로 멀티파트 오브젝트의 ETag("파트 MD5 를 이은 값의 MD5-파트수")를 만든다.
+func multipartETag(t *testing.T, parts []types.CompletedPart) string {
+	t.Helper()
+	hash := md5.New()
+	for _, part := range parts {
+		sum, err := hex.DecodeString(strings.Trim(aws.ToString(part.ETag), `"`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash.Write(sum)
+	}
+	return fmt.Sprintf(`"%s-%d"`, hex.EncodeToString(hash.Sum(nil)), len(parts))
+}
+
+// 멀티파트 오브젝트를 partNumber 없이 받으면 ETag 가 파트 MD5 로 만든 "MD5-3" 이고 x-amz-mp-parts-count 가 없다
+func TestGetObjectMultipartPartsCount(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	key := "TestGetObjectMultipartPartsCount"
+	b := s.bucket(t, 70)
+	body, parts := uploadPartNumberObject(t, s.client, b, key)
+	eTag := multipartETag(t, parts)
+
+	out, got := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	if aws.ToString(out.ETag) != eTag || aws.ToInt64(out.ContentLength) != partNumberTotal || out.PartsCount != nil || got != string(body) {
+		t.Fatalf("GET: ETag=%q want=%q Content-Length=%d PartsCount=%v", aws.ToString(out.ETag), eTag, aws.ToInt64(out.ContentLength), out.PartsCount)
+	}
+	head := headObject(t, s.client, b, key)
+	if aws.ToString(head.ETag) != eTag || aws.ToInt64(head.ContentLength) != partNumberTotal || head.PartsCount != nil {
+		t.Fatalf("HEAD: ETag=%q want=%q Content-Length=%d PartsCount=%v", aws.ToString(head.ETag), eTag, aws.ToInt64(head.ContentLength), head.PartsCount)
+	}
+}
+
+// If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)다
+func TestGetObjectIfMatchETagList(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfMatchETagList"
+	b := putDigits(t, s, 71, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+	hit := `"wrong", ` + eTag
+	miss := `"wrong1", "wrong2"`
+
+	for _, value := range []string{hit, `"wrong", *`} {
+		if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(value)}); body != "0123456789" {
+			t.Fatalf("If-Match %s: body=%q", value, body)
+		}
+	}
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(miss)})
+	assertS3Error(t, err, 412, "PreconditionFailed")
+
+	_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(hit)})
+	assertS3Status(t, err, 304)
+	if _, body := getObjectBody(t, s.client, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(miss)}); body != "0123456789" {
+		t.Fatalf("If-None-Match %s: body=%q", miss, body)
+	}
+}
+
+// If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 본다
+func TestGetObjectIfMatchETagFormat(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfMatchETagFormat"
+	b := putDigits(t, s, 72, key)
+	eTag := aws.ToString(headObject(t, s.client, b, key).ETag)
+
+	for _, value := range []string{strings.Trim(eTag, `"`), "W/" + eTag} {
+		out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfMatch: aws.String(value)})
+		if err != nil {
+			t.Fatalf("If-Match %s: %v", value, err)
+		}
+		out.Body.Close()
+		_, err = s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key), IfNoneMatch: aws.String(value)})
+		assertS3Status(t, err, 304)
+	}
+}
+
+// Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 이다
+func TestGetObjectIfRange(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	key := "TestGetObjectIfRange"
+	b := putDigits(t, s, 73, key)
+	head := headObject(t, s.client, b, key)
+	eTag := aws.ToString(head.ETag)
+	lastModified := aws.ToTime(head.LastModified).UTC()
+	httpDate := func(value time.Time) string { return value.UTC().Format(http.TimeFormat) }
+	get := func(value string, ranged bool) (*s3.GetObjectOutput, string) {
+		t.Helper()
+		in := &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)}
+		if ranged {
+			in.Range = aws.String("bytes=0-4")
+		}
+		out, err := s.client.GetObject(ctx, in, withRequestHeader("If-Range", value))
+		if err != nil {
+			t.Fatalf("If-Range %s: %v", value, err)
+		}
+		defer out.Body.Close()
+		body, err := io.ReadAll(out.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, string(body)
+	}
+
+	// ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+	for _, value := range []string{eTag, "W/" + eTag, httpDate(lastModified)} {
+		out, body := get(value, true)
+		if aws.ToString(out.ContentRange) != "bytes 0-4/10" || body != "01234" {
+			t.Fatalf("If-Range %s: Content-Range=%q body=%q", value, aws.ToString(out.ContentRange), body)
+		}
+	}
+
+	// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+	for _, value := range []string{`"wrong"`, httpDate(lastModified.Add(-24 * time.Hour)), httpDate(lastModified.Add(24 * time.Hour))} {
+		out, body := get(value, true)
+		if out.ContentRange != nil || body != "0123456789" {
+			t.Fatalf("If-Range %s: Content-Range=%q body=%q", value, aws.ToString(out.ContentRange), body)
+		}
+	}
+
+	// Range 가 없으면 If-Range 와 상관없이 전체다
+	if _, body := get(eTag, false); body != "0123456789" {
+		t.Fatalf("Range 없음: body=%q", body)
 	}
 }

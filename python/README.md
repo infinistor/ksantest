@@ -180,7 +180,7 @@ pytest -v -m "tag('PUT')" s3tests/tests
 
 ## HTML 리포트
 
-Java와 동일한 xunit-to-html 파이프라인을 사용합니다.
+Java 와 같은 `scripts/junit_to_html.py` 로 `../reports/Result_python.html` 을 만듭니다.
 
 ```powershell
 .\start.ps1
@@ -192,21 +192,12 @@ Java와 동일한 xunit-to-html 파이프라인을 사용합니다.
 
 ```powershell
 pytest -v --s3tests-ini=config.ini --junitxml=results/junit.xml s3tests/tests
-copy results\junit.xml ..\xunit-to-html\Result_python.xml
-cd ..\xunit-to-html
-java -jar saxon9he.jar -o:Result_python.html -s:Result_python.xml -xsl:xunit_to_html.xsl
+python ..\scripts\junit_to_html.py -o ..\reports\Result_python.html --name python results\junit.xml
 ```
 
-**사전 준비**
-
-- [xunit-to-html](https://github.com/Zir0-93/xunit-to-html)은 저장소 루트의 Git submodule입니다. 일반 `git pull`만으로는 내용이 받아지지 않습니다.
-
-  ```powershell
-  git submodule update --init --recursive
-  ```
-
-  pull 때 함께 받으려면 `git pull --recurse-submodules`, 또는 pull 후 위 명령을 다시 실행합니다.
-- `xunit-to-html/saxon9he.jar` 필요
+- 생성기: `scripts/junit_to_html.py` (Python 3 표준 라이브러리만 사용)
+- CSS·JS 가 HTML 안에 들어 있어 외부 네트워크 없이도 그대로 열립니다.
+- 알려진 실패: 이 폴더에 `known-failures.txt` 를 두면(한 줄에 테스트 하나, `#` 주석 가능) 해당 실패는 "Known failure" 로 따로 표시됩니다. 파일이 없으면 무시합니다.
 
 ## 프로젝트 구조
 
@@ -232,5 +223,5 @@ python/
 
 동일한 `config.ini`로 Java와 Python 테스트를 각각 실행한 뒤 HTML 리포트를 비교합니다.
 
-- Java: `java/start.ps1` → `xunit-to-html/Result_java.html`
-- Python: `python/start.ps1` → `xunit-to-html/Result_python.html`
+- Java: `java/start.ps1` → `reports/Result_java.html`
+- Python: `python/start.ps1` → `reports/Result_python.html`

@@ -102,6 +102,10 @@ namespace s3tests.Utils
 			=> GetChecksumValue(response.ChecksumCRC32, response.ChecksumCRC32C, response.ChecksumCRC64NVME,
 				response.ChecksumSHA1, response.ChecksumSHA256, algorithm);
 
+		public static string GetChecksum(GetObjectResponse response, ChecksumAlgorithm algorithm)
+			=> GetChecksumValue(response.ChecksumCRC32, response.ChecksumCRC32C, response.ChecksumCRC64NVME,
+				response.ChecksumSHA1, response.ChecksumSHA256, algorithm);
+
 		public static string GetChecksum(PutObjectResponse response, ChecksumAlgorithm algorithm)
 			=> GetChecksumValue(response.ChecksumCRC32, response.ChecksumCRC32C, response.ChecksumCRC64NVME,
 				response.ChecksumSHA1, response.ChecksumSHA256, algorithm);

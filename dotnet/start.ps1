@@ -39,23 +39,17 @@ if (-not (Test-Path $ConfigPath)) {
 }
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
-$XunitDir = Join-Path $RepoRoot "xunit-to-html"
 $ResultsDir = Join-Path $PSScriptRoot "TestResults"
 $JunitXml = Join-Path $ResultsDir "junit.xml"
-$MergedXml = Join-Path $XunitDir "Result_dotnet.xml"
-$ReportHtml = Join-Path $XunitDir "Result_dotnet.html"
-$SaxonJar = Join-Path $XunitDir "saxon9he.jar"
-$XslFile = Join-Path $XunitDir "xunit_to_html.xsl"
+$ReportScript = Join-Path $RepoRoot "scripts\junit_to_html.py"
+$ReportHtml = Join-Path $RepoRoot "reports\Result_dotnet.html"
 
-if (-not (Test-Path $SaxonJar)) {
-    throw "Saxon not found: $SaxonJar"
-}
-if (-not (Get-Command java -ErrorAction SilentlyContinue)) {
-    throw "Java not found. Java 8+ is required for HTML report generation."
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    throw "Python not found. Python 3 is required for HTML report generation."
 }
 
 New-Item -ItemType Directory -Force -Path $ResultsDir | Out-Null
-Remove-Item $JunitXml, $MergedXml, $ReportHtml -ErrorAction SilentlyContinue
+Remove-Item $JunitXml, $ReportHtml -ErrorAction SilentlyContinue
 
 $env:S3TESTS_INI = $ConfigPath
 
@@ -77,18 +71,10 @@ if (-not (Test-Path $JunitXml)) {
     throw "dotnet test produced no JUnit XML (exit code $testExit)"
 }
 
-Copy-Item $JunitXml $MergedXml -Force
-
 Write-Host "`n=== Generating HTML report ===" -ForegroundColor Cyan
-Push-Location $XunitDir
-try {
-    & java -jar $SaxonJar "-o:$ReportHtml" "-s:$MergedXml" "-xsl:$XslFile"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Saxon transformation failed with exit code $LASTEXITCODE"
-    }
-}
-finally {
-    Pop-Location
+& python $ReportScript -o $ReportHtml --name dotnet --known-failures known-failures.txt $JunitXml
+if ($LASTEXITCODE -ne 0) {
+    throw "HTML report generation failed with exit code $LASTEXITCODE"
 }
 
 Write-Host "`nReport: $ReportHtml" -ForegroundColor Green

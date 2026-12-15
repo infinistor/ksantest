@@ -175,4 +175,13 @@ class ListBuckets {
 		test.testListBucketsAltUser();
 		testV2.testListBucketsAltUser();
 	}
+
+	/**
+	 * HeadBucket 응답 헤더로 버킷 객체 수·사용량을 돌려주는지 확인 (KSAN 확장)
+	 */
+	@Test
+	@Tag("Metadata")
+	void testHeadBucketUsage() {
+		testV2.testHeadBucketUsage();
+	}
 }

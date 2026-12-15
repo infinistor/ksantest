@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import re
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -797,3 +803,637 @@ class TestGetObject(S3TestBase):
         )
         response = client.get_object(Bucket=bucket_name, Key=key, PartNumber=2, IfNoneMatch=part_etag)
         assert self.get_body(response) == part2
+
+    @pytest.mark.tag("checksum")
+    def test_get_object_checksum_mode(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 55)
+        data = utils.random_text_to_long(md.KB)
+
+        for algorithm in checksum.ALL_ALGORITHMS:
+            key = f"test_get_object_checksum_mode/{algorithm}"
+            client.put_object(
+                **checksum.apply_put_checksum_params(
+                    {"Bucket": bucket_name, "Key": key, "Body": data.encode("utf-8")}, algorithm, data
+                )
+            )
+
+            # 체크섬 모드를 켜면 저장한 체크섬과 FULL_OBJECT 타입이 온다
+            response = client.get_object(Bucket=bucket_name, Key=key, ChecksumMode="ENABLED")
+            assert checksum.get_checksum(response, algorithm) == checksum.calculate_checksum(algorithm, data), algorithm
+            assert response.get("ChecksumType") == "FULL_OBJECT", algorithm
+            assert self.get_body(response) == data
+
+            # 체크섬 모드가 없으면 체크섬 헤더가 오지 않는다
+            plain = client.get_object(Bucket=bucket_name, Key=key)
+            assert checksum.get_checksum(plain, algorithm) is None, algorithm
+            assert plain.get("ChecksumType") is None, algorithm
+            assert self.get_body(plain) == data
+
+    @pytest.mark.tag("checksum")
+    def test_get_object_checksum_mode_range(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 56)
+        data = utils.random_text_to_long(md.KB)
+
+        for algorithm in ("CRC32", "CRC64NVME", "SHA256"):
+            key = f"test_get_object_checksum_mode_range/{algorithm}"
+            client.put_object(
+                **checksum.apply_put_checksum_params(
+                    {"Bucket": bucket_name, "Key": key, "Body": data.encode("utf-8")}, algorithm, data
+                )
+            )
+
+            # Range 로 일부만 받으면 체크섬 모드를 켜도 오브젝트 체크섬을 주지 않는다
+            response = client.get_object(Bucket=bucket_name, Key=key, Range="bytes=0-99", ChecksumMode="ENABLED")
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 206
+            assert checksum.get_checksum(response, algorithm) is None, algorithm
+            assert response.get("ChecksumType") is None, algorithm
+            assert self.get_body(response) == data[:100]
+
+    def _upload_checksum_parts(self, client, bucket_name, key, checksum_type):
+        """PART_SIZES 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.
+
+        본문, 완료 응답의 객체 체크섬, UploadPart 응답의 파트 체크섬을 돌려준다.
+        """
+        composite = checksum_type == "COMPOSITE"
+        algorithm = "CRC32" if composite else "CRC64NVME"
+        field = "ChecksumCRC32" if composite else "ChecksumCRC64NVME"
+        upload_id = client.create_multipart_upload(
+            Bucket=bucket_name, Key=key, ChecksumAlgorithm=algorithm, ChecksumType=checksum_type
+        )["UploadId"]
+        body = ""
+        parts = []
+        part_checksums = []
+        for index, size in enumerate(self.PART_SIZES):
+            part_number = index + 1
+            content = utils.random_text_to_long(size)
+            body += content
+            params = checksum.apply_put_checksum_params(
+                {
+                    "Bucket": bucket_name,
+                    "Key": key,
+                    "UploadId": upload_id,
+                    "PartNumber": part_number,
+                    "Body": content.encode("utf-8"),
+                },
+                algorithm,
+                content,
+            )
+            response = client.upload_part(**params)
+            part_checksums.append(response[field])
+            part = {"PartNumber": part_number, "ETag": response["ETag"]}
+            if composite:
+                part[field] = response[field]
+            parts.append(part)
+        complete = client.complete_multipart_upload(
+            Bucket=bucket_name,
+            Key=key,
+            UploadId=upload_id,
+            ChecksumType=checksum_type,
+            MultipartUpload={"Parts": parts},
+        )
+        return body, complete[field], part_checksums
+
+    @pytest.mark.tag("checksum")
+    def test_get_object_checksum_mode_multipart(self):
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 57)
+
+        # COMPOSITE 는 전체 GET 에 "체크섬-파트수", partNumber GET 에 그 파트의 체크섬이 온다
+        body, object_checksum, part_checksums = self._upload_checksum_parts(
+            client, bucket_name, "composite", "COMPOSITE"
+        )
+        response = client.get_object(Bucket=bucket_name, Key="composite", ChecksumMode="ENABLED")
+        assert response.get("ChecksumCRC32") == object_checksum
+        assert object_checksum.endswith(f"-{len(self.PART_SIZES)}")
+        assert response.get("ChecksumType") == "COMPOSITE"
+        assert self.get_body(response) == body
+        for part_number in range(1, len(self.PART_SIZES) + 1):
+            part = client.get_object(
+                Bucket=bucket_name, Key="composite", PartNumber=part_number, ChecksumMode="ENABLED"
+            )
+            assert part.get("ChecksumCRC32") == part_checksums[part_number - 1], part_number
+            assert part.get("ChecksumType") == "COMPOSITE", part_number
+            assert self.get_body(part) == self._part_body(body, part_number)
+
+        # FULL_OBJECT 는 전체 GET 에 결합한 체크섬이 오고, partNumber GET 에는 체크섬이 없다
+        body, object_checksum, _ = self._upload_checksum_parts(client, bucket_name, "full-object", "FULL_OBJECT")
+        response = client.get_object(Bucket=bucket_name, Key="full-object", ChecksumMode="ENABLED")
+        assert response.get("ChecksumCRC64NVME") == object_checksum
+        assert response.get("ChecksumType") == "FULL_OBJECT"
+        assert self.get_body(response) == body
+        part = client.get_object(Bucket=bucket_name, Key="full-object", PartNumber=2, ChecksumMode="ENABLED")
+        assert part.get("ChecksumCRC64NVME") is None
+        assert self.get_body(part) == self._part_body(body, 2)
+
+    @pytest.mark.tag("Range")
+    def test_get_object_range_conditional(self):
+        key = "test_get_object_range_conditional"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 58, key)
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        etag = head["ETag"]
+        last_modified = head["LastModified"]
+        before = last_modified - timedelta(days=1)
+
+        # 조건을 통과하면 Range 대로 206 이다
+        for condition in (
+            {"IfMatch": etag},
+            {"IfNoneMatch": '"wrong"'},
+            {"IfModifiedSince": before},
+            {"IfUnmodifiedSince": last_modified},
+        ):
+            response = client.get_object(Bucket=bucket_name, Key=key, Range="bytes=0-4", **condition)
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 206, condition
+            assert response["ContentRange"] == "bytes 0-4/10", condition
+            assert self.get_body(response) == "01234", condition
+
+        # 조건에 걸리면 Range 와 상관없이 412·304 다
+        for condition, status, code in (
+            ({"IfMatch": '"wrong"'}, 412, md.PRECONDITION_FAILED),
+            ({"IfUnmodifiedSince": before}, 412, md.PRECONDITION_FAILED),
+            ({"IfNoneMatch": etag}, 304, "304"),
+            ({"IfModifiedSince": last_modified}, 304, "304"),
+        ):
+            self.assert_client_error(
+                lambda: client.get_object(Bucket=bucket_name, Key=key, Range="bytes=0-4", **condition), status, code
+            )
+
+    @pytest.mark.tag("IfModifiedSince")
+    def test_get_object_if_modified_since_ignored(self):
+        key = "test_get_object_if_modified_since_ignored"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 59, key)
+        future = datetime.now(timezone.utc) + timedelta(days=1)
+
+        # 미래 날짜의 If-Modified-Since 는 무시하고 200 으로 준다
+        response = client.get_object(Bucket=bucket_name, Key=key, IfModifiedSince=future)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert self.get_body(response) == "0123456789"
+        head = client.head_object(Bucket=bucket_name, Key=key, IfModifiedSince=future)
+        assert head["ResponseMetadata"]["HTTPStatusCode"] == 200
+
+        # 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 도 무시한다
+        for header in ("If-Modified-Since", "If-Unmodified-Since"):
+            header_client = self.get_client()
+
+            def _inject(request, header=header, **_):
+                request.headers[header] = "invalid-date"
+
+            header_client.meta.events.register("before-sign.s3.GetObject", _inject)
+            response = header_client.get_object(Bucket=bucket_name, Key=key)
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 200, header
+            assert self.get_body(response) == "0123456789", header
+
+    @pytest.mark.tag("Lock")
+    def test_get_object_object_lock_headers(self):
+        key = "test_get_object_object_lock_headers"
+        client = self.get_client()
+        bucket_name = self.create_bucket_object_lock(client, 60)
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789")["VersionId"]
+
+        # 잠금을 걸지 않은 오브젝트는 잠금 헤더가 없다
+        plain = client.get_object(Bucket=bucket_name, Key=key)
+        assert "ObjectLockMode" not in plain
+        assert "ObjectLockRetainUntilDate" not in plain
+        assert "ObjectLockLegalHoldStatus" not in plain
+        assert self.get_body(plain) == "0123456789"
+
+        retain_until = datetime(2030, 2, 1, tzinfo=timezone.utc)
+        try:
+            client.put_object_retention(
+                Bucket=bucket_name, Key=key, Retention={"Mode": "GOVERNANCE", "RetainUntilDate": retain_until}
+            )
+            client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={"Status": "ON"})
+
+            # GET 응답에 보존 모드·보존 기한·법적 보존 상태가 온다
+            response = client.get_object(Bucket=bucket_name, Key=key)
+            assert response["ObjectLockMode"] == "GOVERNANCE"
+            assert response["ObjectLockRetainUntilDate"] == retain_until
+            assert response["ObjectLockLegalHoldStatus"] == "ON"
+            assert self.get_body(response) == "0123456789"
+        finally:
+            client.put_object_legal_hold(Bucket=bucket_name, Key=key, LegalHold={"Status": "OFF"})
+            client.delete_object(Bucket=bucket_name, Key=key, VersionId=version_id, BypassGovernanceRetention=True)
+
+    @staticmethod
+    def _assert_delete_marker_error(func, status: int, code: str, marker_id: str) -> None:
+        """오류 응답이 status·code 이고 x-amz-delete-marker: true 와 마커의 버전 ID 가 붙었는지 확인한다."""
+        with pytest.raises(ClientError) as exc_info:
+            func()
+        response = exc_info.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == status
+        assert response["Error"]["Code"] in (code, str(status))
+        headers = response["ResponseMetadata"]["HTTPHeaders"]
+        assert headers.get("x-amz-delete-marker") == "true"
+        assert headers.get("x-amz-version-id") == marker_id
+
+    @pytest.mark.tag("Versioning")
+    def test_get_object_delete_marker_headers(self):
+        key = "test_get_object_delete_marker_headers"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 61)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789")["VersionId"]
+        marker_id = client.delete_object(Bucket=bucket_name, Key=key)["VersionId"]
+
+        # 최신 버전이 삭제 마커면 404 에 x-amz-delete-marker: true 와 마커의 버전 ID 가 붙는다
+        self._assert_delete_marker_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key), 404, md.NO_SUCH_KEY, marker_id
+        )
+        self._assert_delete_marker_error(lambda: client.head_object(Bucket=bucket_name, Key=key), 404, "404", marker_id)
+
+        # 삭제 마커의 버전 ID 를 지정하면 405 에 같은 헤더가 붙는다
+        self._assert_delete_marker_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, VersionId=marker_id),
+            405,
+            md.METHOD_NOT_ALLOWED,
+            marker_id,
+        )
+        self._assert_delete_marker_error(
+            lambda: client.head_object(Bucket=bucket_name, Key=key, VersionId=marker_id), 405, "405", marker_id
+        )
+
+        # 이전 버전은 버전 ID 로 그대로 받고 삭제 마커 헤더가 없다
+        response = client.get_object(Bucket=bucket_name, Key=key, VersionId=version_id)
+        assert response["VersionId"] == version_id
+        assert "DeleteMarker" not in response
+        assert self.get_body(response) == "0123456789"
+
+    @pytest.mark.tag("Header")
+    def test_get_object_stored_headers(self):
+        key = "test_get_object_stored_headers"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 62)
+        client.put_object(
+            Bucket=bucket_name,
+            Key=key,
+            Body=b"0123456789",
+            ContentType="text/plain",
+            ContentDisposition='attachment; filename="digits.txt"',
+            CacheControl="no-cache",
+            ContentLanguage="ko",
+            Expires=datetime(2037, 1, 1, tzinfo=timezone.utc),
+            WebsiteRedirectLocation="/redirect",
+        )
+
+        # 올릴 때 지정한 헤더가 GET·HEAD 에 그대로 온다
+        for response in (
+            client.get_object(Bucket=bucket_name, Key=key),
+            client.head_object(Bucket=bucket_name, Key=key),
+        ):
+            assert response["ContentType"] == "text/plain"
+            assert response["ContentDisposition"] == 'attachment; filename="digits.txt"'
+            assert response["CacheControl"] == "no-cache"
+            assert response["ContentLanguage"] == "ko"
+            assert response["ExpiresString"] == "Thu, 01 Jan 2037 00:00:00 GMT"
+            assert response["WebsiteRedirectLocation"] == "/redirect"
+            if "Body" in response:
+                assert self.get_body(response) == "0123456789"
+
+        # response-* 는 저장된 값을 덮어쓰고, 나머지 저장된 헤더는 그대로 온다
+        response = client.get_object(
+            Bucket=bucket_name,
+            Key=key,
+            ResponseContentType="application/json",
+            ResponseContentDisposition="inline",
+            ResponseCacheControl="max-age=60",
+            ResponseContentLanguage="en",
+            ResponseExpires=datetime(2038, 1, 1, tzinfo=timezone.utc),
+        )
+        assert response["ContentType"] == "application/json"
+        assert response["ContentDisposition"] == "inline"
+        assert response["CacheControl"] == "max-age=60"
+        assert response["ContentLanguage"] == "en"
+        assert response["ExpiresString"] == "Fri, 01 Jan 2038 00:00:00 GMT"
+        assert response["WebsiteRedirectLocation"] == "/redirect"
+        assert self.get_body(response) == "0123456789"
+
+    @staticmethod
+    def _http_get(url: str):
+        """URL 을 그대로 GET 해 (상태 코드, 헤더, 본문) 을 돌려준다(presigned URL 확인용)."""
+        try:
+            with urllib.request.urlopen(url) as response:
+                return response.status, response.headers, response.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read().decode("utf-8")
+
+    @staticmethod
+    def _error_code(body: str):
+        match = re.search(r"<Code>(.*?)</Code>", body)
+        return match.group(1) if match else None
+
+    @pytest.mark.tag("Presigned")
+    def test_get_object_presigned_response_headers(self):
+        key = "test_get_object_presigned_response_headers"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 63)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        old_version_id = client.put_object(Bucket=bucket_name, Key=key, Body=b"old")["VersionId"]
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789")
+
+        # 서명한 URL 에는 response-* 를 쓸 수 있다(익명 요청은 400)
+        url = client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": bucket_name,
+                "Key": key,
+                "ResponseContentType": "text/html",
+                "ResponseContentDisposition": "inline",
+            },
+            ExpiresIn=600,
+        )
+        status, headers, body = self._http_get(url)
+        assert status == 200, body
+        assert headers.get("Content-Type") == "text/html"
+        assert headers.get("Content-Disposition") == "inline"
+        assert body == "0123456789"
+
+        # versionId 를 넣어 서명하면 그 버전을 받는다
+        url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket_name, "Key": key, "VersionId": old_version_id, "ResponseContentType": "text/html"},
+            ExpiresIn=600,
+        )
+        status, headers, body = self._http_get(url)
+        assert status == 200, body
+        assert headers.get("x-amz-version-id") == old_version_id
+        assert headers.get("Content-Type") == "text/html"
+        assert body == "old"
+
+    @pytest.mark.tag("Presigned")
+    def test_get_object_presigned_invalid(self):
+        key = "test_get_object_presigned_invalid"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 64, key)
+        client.put_object(Bucket=bucket_name, Key="other", Body=b"0123456789")
+        url = client.generate_presigned_url("get_object", Params={"Bucket": bucket_name, "Key": key}, ExpiresIn=600)
+        assert self._http_get(url)[2] == "0123456789"
+
+        # 서명을 바꾸면 403 SignatureDoesNotMatch
+        signature = re.search(r"X-Amz-Signature=([0-9a-f]+)", url).group(1)
+        tampered = signature[:-1] + ("1" if signature.endswith("0") else "0")
+        status, _, body = self._http_get(url.replace(signature, tampered))
+        assert status == 403, body
+        assert self._error_code(body) == md.SIGNATURE_DOES_NOT_MATCH
+
+        # 같은 서명으로 다른 키를 받으면 403 SignatureDoesNotMatch
+        status, _, body = self._http_get(url.replace(f"/{key}?", "/other?"))
+        assert status == 403, body
+        assert self._error_code(body) == md.SIGNATURE_DOES_NOT_MATCH
+
+        # 만료된 URL 은 403 AccessDenied
+        expired = client.generate_presigned_url("get_object", Params={"Bucket": bucket_name, "Key": key}, ExpiresIn=1)
+        time.sleep(3)
+        status, _, body = self._http_get(expired)
+        assert status == 403, body
+        assert self._error_code(body) == md.ACCESS_DENIED
+
+    @pytest.mark.tag("Versioning")
+    def test_get_object_conditional_version_id(self):
+        key = "test_get_object_conditional_version_id"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 65)
+        self.check_configure_versioning_retry(bucket_name, "Enabled")
+        old = client.put_object(Bucket=bucket_name, Key=key, Body=b"old")
+        latest_etag = client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789")["ETag"]
+        old_version_id = old["VersionId"]
+
+        # versionId 를 주면 그 버전의 ETag 와 비교한다
+        response = client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, IfMatch=old["ETag"])
+        assert self.get_body(response) == "old"
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, IfMatch=latest_etag),
+            412,
+            md.PRECONDITION_FAILED,
+        )
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, IfNoneMatch=old["ETag"]),
+            304,
+            "304",
+        )
+        response = client.get_object(Bucket=bucket_name, Key=key, VersionId=old_version_id, IfNoneMatch=latest_etag)
+        assert self.get_body(response) == "old"
+
+        # versionId 가 없으면 최신 버전의 ETag 와 비교한다
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, IfMatch=old["ETag"]), 412, md.PRECONDITION_FAILED
+        )
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key, IfMatch=latest_etag)) == "0123456789"
+
+    @pytest.mark.tag("Multipart")
+    def test_get_object_multipart_in_progress(self):
+        key = "test_get_object_multipart_in_progress"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 66, key)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+        part = utils.random_text_to_long(5 * md.MB)
+
+        # 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 그대로 받는다
+        upload_id = client.create_multipart_upload(Bucket=bucket_name, Key=key)["UploadId"]
+        client.upload_part(Bucket=bucket_name, Key=key, UploadId=upload_id, PartNumber=1, Body=part.encode("utf-8"))
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["ETag"] == etag
+        assert self.get_body(response) == "0123456789"
+
+        # 업로드만 있고 오브젝트가 없는 키는 404 다
+        pending_id = client.create_multipart_upload(Bucket=bucket_name, Key="pending")["UploadId"]
+        pending_part = client.upload_part(
+            Bucket=bucket_name, Key="pending", UploadId=pending_id, PartNumber=1, Body=part.encode("utf-8")
+        )
+        self.assert_client_error(lambda: client.get_object(Bucket=bucket_name, Key="pending"), 404, md.NO_SUCH_KEY)
+        self.assert_client_error(lambda: client.head_object(Bucket=bucket_name, Key="pending"), 404, "404")
+
+        # 중단하면 기존 오브젝트가 그대로이고, 완료하면 그때부터 새 내용을 받는다
+        client.abort_multipart_upload(Bucket=bucket_name, Key=key, UploadId=upload_id)
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == "0123456789"
+        client.complete_multipart_upload(
+            Bucket=bucket_name,
+            Key="pending",
+            UploadId=pending_id,
+            MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": pending_part["ETag"]}]},
+        )
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key="pending")) == part
+
+    @pytest.mark.tag("Header")
+    def test_get_object_stored_content_encoding(self):
+        key = "test_get_object_stored_content_encoding"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 67)
+        body = gzip.compress(b"0123456789")
+        client.put_object(Bucket=bucket_name, Key=key, Body=body, ContentEncoding="gzip", ContentType="text/plain")
+
+        # 저장한 Content-Encoding 이 GET·HEAD 에 그대로 오고, 본문은 압축된 바이트 그대로다
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["ContentEncoding"] == "gzip"
+        assert response["ContentLength"] == len(body)
+        assert response["Body"].read() == body
+        assert client.head_object(Bucket=bucket_name, Key=key)["ContentEncoding"] == "gzip"
+
+        # response-content-encoding 은 헤더만 덮어쓰고 본문은 바꾸지 않는다
+        response = client.get_object(Bucket=bucket_name, Key=key, ResponseContentEncoding="identity")
+        assert response["ContentEncoding"] == "identity"
+        assert response["Body"].read() == body
+
+    @pytest.mark.tag("metadata")
+    def test_get_object_user_metadata(self):
+        key = "test_get_object_user_metadata"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 68)
+        client.put_object(
+            Bucket=bucket_name, Key=key, Body=b"0123456789", Metadata={"meta1": "my", "Mixed-Case": "Value Two"}
+        )
+        client.put_object(Bucket=bucket_name, Key="plain", Body=b"0123456789")
+
+        # 사용자 메타데이터가 GET·HEAD 에 오고, 키는 소문자로 바뀐다
+        expected = {"meta1": "my", "mixed-case": "Value Two"}
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["Metadata"] == expected
+        assert self.get_body(response) == "0123456789"
+        assert client.head_object(Bucket=bucket_name, Key=key)["Metadata"] == expected
+
+        # 메타데이터 없이 올린 오브젝트는 비어 있다
+        plain = client.get_object(Bucket=bucket_name, Key="plain")
+        assert plain["Metadata"] == {}
+        self.get_body(plain)
+
+    @pytest.mark.tag("Tagging")
+    def test_get_object_tag_count(self):
+        key = "test_get_object_tag_count"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 69)
+        client.put_object(Bucket=bucket_name, Key=key, Body=b"0123456789", Tagging="a=1&b=2")
+        client.put_object(Bucket=bucket_name, Key="plain", Body=b"0123456789")
+
+        # 태그 수가 GET·HEAD 에 x-amz-tagging-count 로 온다
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["TagCount"] == 2
+        self.get_body(response)
+        assert client.head_object(Bucket=bucket_name, Key=key)["TagCount"] == 2
+
+        # 태그를 바꾸면 수가 따라 바뀌고, 지우면 헤더가 없다
+        client.put_object_tagging(
+            Bucket=bucket_name,
+            Key=key,
+            Tagging={"TagSet": [{"Key": "a", "Value": "1"}, {"Key": "b", "Value": "2"}, {"Key": "c", "Value": "3"}]},
+        )
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["TagCount"] == 3
+        self.get_body(response)
+        client.delete_object_tagging(Bucket=bucket_name, Key=key)
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert "TagCount" not in response
+        self.get_body(response)
+
+        # 태그 없이 올린 오브젝트도 헤더가 없다
+        plain = client.get_object(Bucket=bucket_name, Key="plain")
+        assert "TagCount" not in plain
+        self.get_body(plain)
+
+    @staticmethod
+    def _multipart_etag(part_etags) -> str:
+        """파트 ETag 들로 멀티파트 오브젝트의 ETag("파트 MD5 를 이은 값의 MD5-파트수")를 만든다."""
+        digest = hashlib.md5(b"".join(bytes.fromhex(etag.strip('"')) for etag in part_etags)).hexdigest()
+        return f'"{digest}-{len(part_etags)}"'
+
+    @pytest.mark.tag("Multipart")
+    def test_get_object_multipart_parts_count(self):
+        key = "test_get_object_multipart_parts_count"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 70)
+        upload_data = self.complete_multipart_upload_data(client, bucket_name, key, self.PART_TOTAL, 5 * md.MB)
+        etag = self._multipart_etag([part["ETag"] for part in upload_data.parts])
+
+        # partNumber 없이 받으면 전체가 200 으로 오고, ETag 는 "MD5-3" 이며 파트 수 헤더는 없다
+        response = client.get_object(Bucket=bucket_name, Key=key)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert response["ETag"] == etag
+        assert response["ContentLength"] == self.PART_TOTAL
+        assert "PartsCount" not in response
+        assert self.get_body(response) == upload_data.get_body()
+
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        assert head["ETag"] == etag
+        assert head["ContentLength"] == self.PART_TOTAL
+        assert "PartsCount" not in head
+
+    def _get_with_header(self, bucket_name: str, key: str, header: str, value: str, **kwargs):
+        """헤더 하나를 서명 전에 넣어 GetObject 를 보낸다."""
+        client = self.get_client()
+
+        def _inject(request, **_):
+            request.headers[header] = value
+
+        client.meta.events.register("before-sign.s3.GetObject", _inject)
+        return client.get_object(Bucket=bucket_name, Key=key, **kwargs)
+
+    @pytest.mark.tag("IfMatch")
+    def test_get_object_if_match_etag_list(self):
+        key = "test_get_object_if_match_etag_list"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 71, key)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+        hit = f'"wrong", {etag}'
+        miss = '"wrong1", "wrong2"'
+
+        # If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+        for value in (hit, '"wrong", *'):
+            assert self.get_body(client.get_object(Bucket=bucket_name, Key=key, IfMatch=value)) == "0123456789", value
+        self.assert_client_error(
+            lambda: client.get_object(Bucket=bucket_name, Key=key, IfMatch=miss), 412, md.PRECONDITION_FAILED
+        )
+
+        # If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+        self.assert_client_error(lambda: client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=hit), 304, "304")
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=miss)) == "0123456789"
+
+    @pytest.mark.tag("IfMatch")
+    def test_get_object_if_match_etag_format(self):
+        key = "test_get_object_if_match_etag_format"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 72, key)
+        etag = client.head_object(Bucket=bucket_name, Key=key)["ETag"]
+
+        # 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+        for value in (etag.strip('"'), f"W/{etag}"):
+            response = client.get_object(Bucket=bucket_name, Key=key, IfMatch=value)
+            assert self.get_body(response) == "0123456789", value
+            self.assert_client_error(
+                lambda: client.get_object(Bucket=bucket_name, Key=key, IfNoneMatch=value), 304, "304"
+            )
+
+    @pytest.mark.tag("Range")
+    def test_get_object_if_range(self):
+        key = "test_get_object_if_range"
+        client = self.get_client()
+        bucket_name = self._put_digits(client, 73, key)
+        head = client.head_object(Bucket=bucket_name, Key=key)
+        etag = head["ETag"]
+        last_modified = head["LastModified"]
+
+        def http_date(value):
+            return value.astimezone(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+        # If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+        for value in (etag, f"W/{etag}", http_date(last_modified)):
+            response = self._get_with_header(bucket_name, key, "If-Range", value, Range="bytes=0-4")
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 206, value
+            assert response["ContentRange"] == "bytes 0-4/10", value
+            assert self.get_body(response) == "01234", value
+
+        # 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+        for value in (
+            '"wrong"',
+            http_date(last_modified - timedelta(days=1)),
+            http_date(last_modified + timedelta(days=1)),
+        ):
+            response = self._get_with_header(bucket_name, key, "If-Range", value, Range="bytes=0-4")
+            assert response["ResponseMetadata"]["HTTPStatusCode"] == 200, value
+            assert "ContentRange" not in response, value
+            assert self.get_body(response) == "0123456789", value
+
+        # Range 가 없으면 If-Range 와 상관없이 전체다
+        response = self._get_with_header(bucket_name, key, "If-Range", etag)
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
+        assert self.get_body(response) == "0123456789"

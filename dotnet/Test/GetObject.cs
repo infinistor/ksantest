@@ -13,6 +13,7 @@ using Amazon.S3.Model;
 using s3tests.Utils;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using Xunit;
 
@@ -1153,6 +1154,711 @@ namespace s3tests.Test
 			AssertS3Error(HttpStatusCode.NotModified, null,
 				() => client.GetObject(bucketName, key, ifNoneMatch: eTag, partNumber: 2));
 			Assert.Equal(part2, GetBody(client.GetObject(bucketName, key, ifNoneMatch: partETag, partNumber: 2)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "checksum")]
+		[Trait(MainData.Explanation, "단일 PUT 오브젝트를 체크섬 모드로 GET 하면 저장한 체크섬과 FULL_OBJECT 타입이 오고, 모드가 없으면 체크섬 헤더가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectChecksumMode()
+		{
+			TestId = 55;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var data = S3Utils.RandomTextToLong(MainData.KB);
+
+			foreach (var checksum in CheckSum.AllAlgorithms)
+			{
+				var key = $"TestGetObjectChecksumMode/{checksum.Value}";
+				client.PutObject(bucketName, key, body: data, checksumAlgorithm: checksum);
+
+				// 체크섬 모드를 켜면 저장한 체크섬과 FULL_OBJECT 타입이 온다
+				var response = client.GetObject(bucketName, key, checksumMode: ChecksumMode.ENABLED);
+				Assert.Equal(CheckSum.CalculateChecksum(checksum, data), CheckSum.GetChecksum(response, checksum));
+				Assert.Equal(ChecksumType.FULL_OBJECT, response.ChecksumType);
+				Assert.Equal(data, GetBody(response));
+
+				// 체크섬 모드가 없으면 체크섬 헤더가 오지 않는다
+				var plain = client.GetObject(bucketName, key);
+				Assert.Null(CheckSum.GetChecksum(plain, checksum));
+				Assert.Null(plain.ChecksumType);
+				Assert.Equal(data, GetBody(plain));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "checksum")]
+		[Trait(MainData.Explanation, "Range GET 에는 체크섬 모드를 켜도 오브젝트 체크섬이 오지 않는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectChecksumModeRange()
+		{
+			TestId = 56;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var data = S3Utils.RandomTextToLong(MainData.KB);
+
+			foreach (var checksum in new[] { ChecksumAlgorithm.CRC32, ChecksumAlgorithm.CRC64NVME, ChecksumAlgorithm.SHA256 })
+			{
+				var key = $"TestGetObjectChecksumModeRange/{checksum.Value}";
+				client.PutObject(bucketName, key, body: data, checksumAlgorithm: checksum);
+
+				// Range 로 일부만 받으면 체크섬 모드를 켜도 오브젝트 체크섬을 주지 않는다
+				var response = client.GetObject(bucketName, key, range: new ByteRange(0, 99), checksumMode: ChecksumMode.ENABLED);
+				Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+				Assert.Null(CheckSum.GetChecksum(response, checksum));
+				Assert.Null(response.ChecksumType);
+				Assert.Equal(data[..100], GetBody(response));
+			}
+		}
+
+		/// <summary>PartSizes 3파트를 CRC32 COMPOSITE 또는 CRC64NVME FULL_OBJECT 로 올리고 완료한다.</summary>
+		private static (string Body, string Checksum, List<string> PartChecksums) UploadChecksumParts(S3Client client,
+			string bucketName, string key, ChecksumType checksumType)
+		{
+			var composite = checksumType == ChecksumType.COMPOSITE;
+			var algorithm = composite ? ChecksumAlgorithm.CRC32 : ChecksumAlgorithm.CRC64NVME;
+			var uploadId = client.InitiateMultipartUpload(bucketName, key, checksumAlgorithm: algorithm, checksumType: checksumType).UploadId;
+			var body = new System.Text.StringBuilder();
+			var parts = new List<PartETag>();
+			var partChecksums = new List<string>();
+			for (var index = 0; index < PartSizes.Length; index++)
+			{
+				var partNumber = index + 1;
+				var data = S3Utils.RandomTextToLong(PartSizes[index]);
+				body.Append(data);
+				var response = client.UploadPart(bucketName, key, uploadId, data, partNumber, checksumAlgorithm: algorithm);
+				var partChecksum = composite ? response.ChecksumCRC32 : response.ChecksumCRC64NVME;
+				partChecksums.Add(partChecksum);
+				var part = new PartETag(partNumber, response.ETag);
+				if (composite) part.ChecksumCRC32 = partChecksum;
+				parts.Add(part);
+			}
+			var complete = client.CompleteMultipartUpload(bucketName, key, uploadId, parts, checksumType: checksumType);
+			return (body.ToString(), composite ? complete.ChecksumCRC32 : complete.ChecksumCRC64NVME, partChecksums);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "checksum")]
+		[Trait(MainData.Explanation, "COMPOSITE 멀티파트는 GET 에 체크섬-파트수, partNumber GET 에 파트 체크섬이 오고, FULL_OBJECT 는 partNumber GET 에 체크섬이 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectChecksumModeMultipart()
+		{
+			TestId = 57;
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+
+			// COMPOSITE 는 전체 GET 에 "체크섬-파트수", partNumber GET 에 그 파트의 체크섬이 온다
+			var composite = UploadChecksumParts(client, bucketName, "composite", ChecksumType.COMPOSITE);
+			var response = client.GetObject(bucketName, "composite", checksumMode: ChecksumMode.ENABLED);
+			Assert.Equal(composite.Checksum, response.ChecksumCRC32);
+			Assert.EndsWith($"-{PartSizes.Length}", composite.Checksum);
+			Assert.Equal(ChecksumType.COMPOSITE, response.ChecksumType);
+			Assert.Equal(composite.Body, GetBody(response));
+			for (var partNumber = 1; partNumber <= PartSizes.Length; partNumber++)
+			{
+				var part = client.GetObject(bucketName, "composite", partNumber: partNumber, checksumMode: ChecksumMode.ENABLED);
+				Assert.Equal(composite.PartChecksums[partNumber - 1], part.ChecksumCRC32);
+				Assert.Equal(ChecksumType.COMPOSITE, part.ChecksumType);
+				Assert.Equal(PartBody(composite.Body, partNumber), GetBody(part));
+			}
+
+			// FULL_OBJECT 는 전체 GET 에 결합한 체크섬이 오고, partNumber GET 에는 체크섬이 없다
+			var fullObject = UploadChecksumParts(client, bucketName, "full-object", ChecksumType.FULL_OBJECT);
+			response = client.GetObject(bucketName, "full-object", checksumMode: ChecksumMode.ENABLED);
+			Assert.Equal(fullObject.Checksum, response.ChecksumCRC64NVME);
+			Assert.Equal(ChecksumType.FULL_OBJECT, response.ChecksumType);
+			Assert.Equal(fullObject.Body, GetBody(response));
+			var part2 = client.GetObject(bucketName, "full-object", partNumber: 2, checksumMode: ChecksumMode.ENABLED);
+			Assert.Null(part2.ChecksumCRC64NVME);
+			Assert.Equal(PartBody(fullObject.Body, 2), GetBody(part2));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Range")]
+		[Trait(MainData.Explanation, "Range 와 If-Match/If-None-Match/If-Modified-Since/If-Unmodified-Since 를 함께 주면 통과는 206, 실패는 412·304인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectRangeConditional()
+		{
+			TestId = 58;
+			var key = "TestGetObjectRangeConditional";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits);
+			var head = client.HeadObject(bucketName, key);
+			var eTag = head.ETag;
+			var lastModified = head.LastModified.Value.ToUniversalTime();
+			var before = lastModified.AddDays(-1);
+			var range = new ByteRange(0, 4);
+
+			// 조건을 통과하면 Range 대로 206 이다
+			foreach (var response in new[]
+			{
+				client.GetObject(bucketName, key, range: range, ifMatch: eTag),
+				client.GetObject(bucketName, key, range: range, ifNoneMatch: "\"wrong\""),
+				client.GetObject(bucketName, key, range: range, ifModifiedSinceDateTime: before),
+				client.GetObject(bucketName, key, range: range, ifUnmodifiedSinceDateTime: lastModified),
+			})
+			{
+				Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+				Assert.Equal("bytes 0-4/10", response.ContentRange);
+				Assert.Equal("01234", GetBody(response));
+			}
+
+			// 조건에 걸리면 Range 와 상관없이 412·304 다
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, range: range, ifMatch: "\"wrong\""));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, range: range, ifUnmodifiedSinceDateTime: before));
+			AssertS3Error(HttpStatusCode.NotModified, null,
+				() => client.GetObject(bucketName, key, range: range, ifNoneMatch: eTag));
+			AssertS3Error(HttpStatusCode.NotModified, null,
+				() => client.GetObject(bucketName, key, range: range, ifModifiedSinceDateTime: lastModified));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "IfModifiedSince")]
+		[Trait(MainData.Explanation, "미래 날짜의 If-Modified-Since 와 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 는 무시하고 200인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfModifiedSinceIgnored()
+		{
+			TestId = 59;
+			var key = "TestGetObjectIfModifiedSinceIgnored";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits);
+			var future = DateTime.UtcNow.AddDays(1);
+
+			// 미래 날짜의 If-Modified-Since 는 무시하고 200 으로 준다
+			var response = client.GetObject(bucketName, key, ifModifiedSinceDateTime: future);
+			Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
+			Assert.Equal(Digits, GetBody(response));
+			var head = client.HeadObject(bucketName, key, ifModifiedSinceDateTime: future);
+			Assert.Equal(HttpStatusCode.OK, head.HttpStatusCode);
+
+			// 날짜 형식이 아닌 If-Modified-Since·If-Unmodified-Since 도 무시한다
+			foreach (var header in new[] { "If-Modified-Since", "If-Unmodified-Since" })
+			{
+				response = client.GetObject(bucketName, key, headerList: [new(header, "invalid-date")]);
+				Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
+				Assert.Equal(Digits, GetBody(response));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Lock")]
+		[Trait(MainData.Explanation, "GET 응답에 보존 모드·보존 기한·법적 보존 상태 헤더가 오고, 잠금이 없으면 헤더가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectObjectLockHeaders()
+		{
+			TestId = 60;
+			var key = "TestGetObjectObjectLockHeaders";
+			var client = GetClient();
+			var bucketName = GetNewBucketName();
+			client.PutBucket(bucketName, objectLockEnabledForBucket: true);
+			var versionId = client.PutObject(bucketName, key, body: Digits).VersionId;
+
+			// 잠금을 걸지 않은 오브젝트는 잠금 헤더가 없다
+			var plain = client.GetObject(bucketName, key);
+			Assert.Null(plain.ObjectLockMode);
+			Assert.Null(plain.ObjectLockRetainUntilDate);
+			Assert.Null(plain.ObjectLockLegalHoldStatus);
+			Assert.Equal(Digits, GetBody(plain));
+
+			var retainUntil = new DateTime(2030, 2, 1, 0, 0, 0, DateTimeKind.Utc);
+			try
+			{
+				client.PutObjectRetention(bucketName, key,
+					new ObjectLockRetention() { Mode = ObjectLockRetentionMode.Governance, RetainUntilDate = retainUntil });
+				client.PutObjectLegalHold(bucketName, key, new ObjectLockLegalHold() { Status = ObjectLockLegalHoldStatus.On });
+
+				// GET 응답에 보존 모드·보존 기한·법적 보존 상태가 온다
+				var response = client.GetObject(bucketName, key);
+				Assert.Equal(ObjectLockMode.Governance, response.ObjectLockMode);
+				Assert.Equal(retainUntil, response.ObjectLockRetainUntilDate.Value.ToUniversalTime());
+				Assert.Equal(ObjectLockLegalHoldStatus.On, response.ObjectLockLegalHoldStatus);
+				Assert.Equal(Digits, GetBody(response));
+			}
+			finally
+			{
+				client.PutObjectLegalHold(bucketName, key, new ObjectLockLegalHold() { Status = ObjectLockLegalHoldStatus.Off });
+				client.DeleteObject(bucketName, key, versionId: versionId, bypassGovernanceRetention: true);
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Versioning")]
+		[Trait(MainData.Explanation, "최신 버전이 삭제 마커면 GET·HEAD 404, 마커 버전 지정은 405 이고, 이전 버전은 그대로 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectDeleteMarkerHeaders()
+		{
+			TestId = 61;
+			var key = "TestGetObjectDeleteMarkerHeaders";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var versionId = client.PutObject(bucketName, key, body: Digits).VersionId;
+			var markerId = client.DeleteObject(bucketName, key).VersionId;
+			Assert.NotNull(markerId);
+
+			// .NET SDK 는 오류 응답의 헤더를 주지 않아 x-amz-delete-marker·x-amz-version-id 는 확인하지 않는다
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY, () => client.GetObject(bucketName, key));
+			AssertS3Error(HttpStatusCode.NotFound, null, () => client.HeadObject(bucketName, key));
+			AssertS3Error(HttpStatusCode.MethodNotAllowed, MainData.METHOD_NOT_ALLOWED,
+				() => client.GetObject(bucketName, key, versionId: markerId));
+			AssertS3Error(HttpStatusCode.MethodNotAllowed, null, () => client.HeadObject(bucketName, key, versionId: markerId));
+
+			// 이전 버전은 버전 ID 로 그대로 받고 삭제 마커 헤더가 없다
+			var response = client.GetObject(bucketName, key, versionId: versionId);
+			Assert.Equal(versionId, response.VersionId);
+			Assert.NotEqual("true", response.DeleteMarker);
+			Assert.Equal(Digits, GetBody(response));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Header")]
+		[Trait(MainData.Explanation, "올릴 때 지정한 Content-Type·Disposition·Cache-Control·Language·Expires·website-redirect 가 GET·HEAD 에 오고, response-* 가 저장된 값을 덮어쓰는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectStoredHeaders()
+		{
+			TestId = 62;
+			var key = "TestGetObjectStoredHeaders";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits, contentType: "text/plain", websiteRedirectLocation: "/redirect",
+				headerList:
+				[
+					new("Content-Disposition", "attachment; filename=\"digits.txt\""),
+					new("Cache-Control", "no-cache"),
+					new("Content-Language", "ko"),
+					new("Expires", "Thu, 01 Jan 2037 00:00:00 GMT"),
+				]);
+
+			// 올릴 때 지정한 헤더가 GET·HEAD 에 그대로 온다
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal("text/plain", response.Headers.ContentType);
+			Assert.Equal("attachment; filename=\"digits.txt\"", response.Headers.ContentDisposition);
+			Assert.Equal("no-cache", response.Headers.CacheControl);
+			Assert.Equal("ko", response.ContentLanguage);
+			Assert.Equal("Thu, 01 Jan 2037 00:00:00 GMT", response.ExpiresString);
+			Assert.Equal("/redirect", response.WebsiteRedirectLocation);
+			Assert.Equal(Digits, GetBody(response));
+
+			var head = client.HeadObject(bucketName, key);
+			Assert.Equal("text/plain", head.Headers.ContentType);
+			Assert.Equal("attachment; filename=\"digits.txt\"", head.Headers.ContentDisposition);
+			Assert.Equal("no-cache", head.Headers.CacheControl);
+			Assert.Equal("ko", head.ContentLanguage);
+			Assert.Equal("Thu, 01 Jan 2037 00:00:00 GMT", head.ExpiresString);
+			Assert.Equal("/redirect", head.WebsiteRedirectLocation);
+
+			// response-* 는 저장된 값을 덮어쓰고, 나머지 저장된 헤더는 그대로 온다
+			var overridden = client.GetObject(bucketName, key, responseContentType: "application/json",
+				responseContentDisposition: "inline", responseCacheControl: "max-age=60", responseContentLanguage: "en",
+				responseExpires: "Fri, 01 Jan 2038 00:00:00 GMT");
+			Assert.Equal("application/json", overridden.Headers.ContentType);
+			Assert.Equal("inline", overridden.Headers.ContentDisposition);
+			Assert.Equal("max-age=60", overridden.Headers.CacheControl);
+			Assert.Equal("en", overridden.ContentLanguage);
+			Assert.Equal("Fri, 01 Jan 2038 00:00:00 GMT", overridden.ExpiresString);
+			Assert.Equal("/redirect", overridden.WebsiteRedirectLocation);
+			Assert.Equal(Digits, GetBody(overridden));
+		}
+
+		private static string HeaderValue(System.Net.Http.HttpResponseMessage response, string name)
+			=> response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values)
+				? string.Join(",", values) : null;
+
+		private static string ErrorCode(string body)
+		{
+			var match = System.Text.RegularExpressions.Regex.Match(body, "<Code>(.*?)</Code>");
+			return match.Success ? match.Groups[1].Value : null;
+		}
+
+		private static string ReadString(System.Net.Http.HttpResponseMessage response)
+			=> response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Presigned")]
+		[Trait(MainData.Explanation, "presigned GET URL 에는 response-* 를 쓸 수 있고, versionId 를 넣어 서명하면 그 버전을 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPresignedResponseHeaders()
+		{
+			TestId = 63;
+			var key = "TestGetObjectPresignedResponseHeaders";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var oldVersionId = client.PutObject(bucketName, key, body: "old").VersionId;
+			client.PutObject(bucketName, key, body: Digits);
+			var expires = DateTime.UtcNow.AddMinutes(10);
+
+			// 서명한 URL 에는 response-* 를 쓸 수 있다(익명 요청은 400)
+			var url = client.GeneratePresignedURL(bucketName, key, expires, HttpVerb.GET,
+				responseHeaders: new ResponseHeaderOverrides() { ContentType = "text/html", ContentDisposition = "inline" });
+			using (var response = GetObject(url))
+			{
+				var body = ReadString(response);
+				Assert.True(HttpStatusCode.OK == response.StatusCode, body);
+				Assert.Equal("text/html", HeaderValue(response, "Content-Type"));
+				Assert.Equal("inline", HeaderValue(response, "Content-Disposition"));
+				Assert.Equal(Digits, body);
+			}
+
+			// versionId 를 넣어 서명하면 그 버전을 받는다
+			url = client.GeneratePresignedURL(bucketName, key, expires, HttpVerb.GET, versionId: oldVersionId,
+				responseHeaders: new ResponseHeaderOverrides() { ContentType = "text/html" });
+			using (var response = GetObject(url))
+			{
+				var body = ReadString(response);
+				Assert.True(HttpStatusCode.OK == response.StatusCode, body);
+				Assert.Equal(oldVersionId, HeaderValue(response, "x-amz-version-id"));
+				Assert.Equal("text/html", HeaderValue(response, "Content-Type"));
+				Assert.Equal("old", body);
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Presigned")]
+		[Trait(MainData.Explanation, "presigned GET URL 의 서명을 바꾸거나 다른 키에 쓰면 403 SignatureDoesNotMatch, 만료되면 403 AccessDenied인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectPresignedInvalid()
+		{
+			TestId = 64;
+			var key = "TestGetObjectPresignedInvalid";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits);
+			client.PutObject(bucketName, "other", body: Digits);
+			var url = client.GeneratePresignedURL(bucketName, key, DateTime.UtcNow.AddMinutes(10), HttpVerb.GET);
+			using (var response = GetObject(url)) Assert.Equal(Digits, ReadString(response));
+
+			// 서명을 바꾸면 403 SignatureDoesNotMatch, 같은 서명으로 다른 키를 받아도 403 SignatureDoesNotMatch
+			var signature = System.Text.RegularExpressions.Regex.Match(url, "X-Amz-Signature=([0-9a-f]+)").Groups[1].Value;
+			var tampered = signature[..^1] + (signature.EndsWith('0') ? "1" : "0");
+			foreach (var target in new[] { url.Replace(signature, tampered), url.Replace($"/{key}?", "/other?") })
+			{
+				using var response = GetObject(target);
+				var body = ReadString(response);
+				Assert.True(HttpStatusCode.Forbidden == response.StatusCode, body);
+				Assert.Equal(MainData.SIGNATURE_DOES_NOT_MATCH, ErrorCode(body));
+			}
+
+			// 만료된 URL 은 403 AccessDenied
+			var expired = client.GeneratePresignedURL(bucketName, key, DateTime.UtcNow.AddSeconds(1), HttpVerb.GET);
+			Delay(3000);
+			using (var response = GetObject(expired))
+			{
+				var body = ReadString(response);
+				Assert.True(HttpStatusCode.Forbidden == response.StatusCode, body);
+				Assert.Equal(MainData.ACCESS_DENIED, ErrorCode(body));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Versioning")]
+		[Trait(MainData.Explanation, "versionId 와 If-Match/If-None-Match 를 함께 주면 최신 버전이 아니라 그 버전의 ETag 와 비교하는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectConditionalVersionId()
+		{
+			TestId = 65;
+			var key = "TestGetObjectConditionalVersionId";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var old = client.PutObject(bucketName, key, body: "old");
+			var latestETag = client.PutObject(bucketName, key, body: Digits).ETag;
+
+			// versionId 를 주면 그 버전의 ETag 와 비교한다
+			Assert.Equal("old", GetBody(client.GetObject(bucketName, key, versionId: old.VersionId, ifMatch: old.ETag)));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, versionId: old.VersionId, ifMatch: latestETag));
+			AssertS3Error(HttpStatusCode.NotModified, null,
+				() => client.GetObject(bucketName, key, versionId: old.VersionId, ifNoneMatch: old.ETag));
+			Assert.Equal("old", GetBody(client.GetObject(bucketName, key, versionId: old.VersionId, ifNoneMatch: latestETag)));
+
+			// versionId 가 없으면 최신 버전의 ETag 와 비교한다
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, ifMatch: old.ETag));
+			Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: latestETag)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Multipart")]
+		[Trait(MainData.Explanation, "같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 받고, 업로드만 있는 키는 404, 완료한 뒤에야 새 내용을 받는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectMultipartInProgress()
+		{
+			TestId = 66;
+			var key = "TestGetObjectMultipartInProgress";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+			var part = S3Utils.RandomTextToLong(5 * MainData.MB);
+
+			// 같은 키의 멀티파트 업로드가 끝나지 않았으면 기존 오브젝트를 그대로 받는다
+			var uploadId = client.InitiateMultipartUpload(bucketName, key).UploadId;
+			client.UploadPart(bucketName, key, uploadId, part, 1);
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal(eTag, response.ETag);
+			Assert.Equal(Digits, GetBody(response));
+
+			// 업로드만 있고 오브젝트가 없는 키는 404 다
+			var pendingId = client.InitiateMultipartUpload(bucketName, "pending").UploadId;
+			var pendingPart = client.UploadPart(bucketName, "pending", pendingId, part, 1);
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY, () => client.GetObject(bucketName, "pending"));
+			AssertS3Error(HttpStatusCode.NotFound, null, () => client.HeadObject(bucketName, "pending"));
+
+			// 중단하면 기존 오브젝트가 그대로이고, 완료하면 그때부터 새 내용을 받는다
+			client.AbortMultipartUpload(bucketName, key, uploadId);
+			Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key)));
+			client.CompleteMultipartUpload(bucketName, "pending", pendingId, [new PartETag(1, pendingPart.ETag)]);
+			Assert.Equal(part, GetBody(client.GetObject(bucketName, "pending")));
+		}
+
+		private static byte[] ReadBytes(GetObjectResponse response)
+		{
+			using var buffer = new System.IO.MemoryStream();
+			response.ResponseStream.CopyTo(buffer);
+			response.Dispose();
+			return buffer.ToArray();
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Header")]
+		[Trait(MainData.Explanation, "Content-Encoding: gzip 으로 올린 오브젝트는 GET·HEAD 에 헤더가 그대로 오고 본문도 압축된 그대로이며, response-content-encoding 이 헤더만 덮어쓰는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectStoredContentEncoding()
+		{
+			TestId = 67;
+			var key = "TestGetObjectStoredContentEncoding";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			byte[] body;
+			using (var buffer = new System.IO.MemoryStream())
+			{
+				using (var gzip = new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionMode.Compress, true))
+					gzip.Write(System.Text.Encoding.UTF8.GetBytes(Digits));
+				body = buffer.ToArray();
+			}
+			client.PutObject(bucketName, key, byteBody: body, contentEncoding: "gzip", contentType: "text/plain");
+
+			// 저장한 Content-Encoding 이 GET·HEAD 에 그대로 오고, 본문은 압축된 바이트 그대로다
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal("gzip", response.Headers.ContentEncoding);
+			Assert.Equal(body.Length, response.ContentLength);
+			Assert.Equal(body, ReadBytes(response));
+			Assert.Equal("gzip", client.HeadObject(bucketName, key).Headers.ContentEncoding);
+
+			// response-content-encoding 은 헤더만 덮어쓰고 본문은 바꾸지 않는다
+			var overridden = client.GetObject(bucketName, key, responseContentEncoding: "identity");
+			Assert.Equal("identity", overridden.Headers.ContentEncoding);
+			Assert.Equal(body, ReadBytes(overridden));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "metadata")]
+		[Trait(MainData.Explanation, "사용자 메타데이터가 GET·HEAD 에 오고 키가 소문자로 바뀌며, 없으면 비어 있는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectUserMetadata()
+		{
+			TestId = 68;
+			var key = "TestGetObjectUserMetadata";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits,
+				metadataList: [new("x-amz-meta-meta1", "my"), new("x-amz-meta-Mixed-Case", "Value Two")]);
+			client.PutObject(bucketName, "plain", body: Digits);
+
+			// 사용자 메타데이터가 GET·HEAD 에 오고, 키는 소문자로 바뀐다
+			var expected = new List<string> { "x-amz-meta-meta1=my", "x-amz-meta-mixed-case=Value Two" };
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal(expected, response.Metadata.Keys.Order().Select(k => $"{k}={response.Metadata[k]}").ToList());
+			Assert.Equal(Digits, GetBody(response));
+			var head = client.HeadObject(bucketName, key);
+			Assert.Equal(expected, head.Metadata.Keys.Order().Select(k => $"{k}={head.Metadata[k]}").ToList());
+
+			// 메타데이터 없이 올린 오브젝트는 비어 있다
+			var plain = client.GetObject(bucketName, "plain");
+			Assert.Equal(0, plain.Metadata.Count);
+			GetBody(plain);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Tagging")]
+		[Trait(MainData.Explanation, "GET·HEAD 에 x-amz-tagging-count 가 오고 태그를 바꾸면 따라 바뀌며, 태그가 없으면 헤더가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectTagCount()
+		{
+			TestId = 69;
+			var key = "TestGetObjectTagCount";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			client.PutObject(bucketName, key, body: Digits, tagSet: [new() { Key = "a", Value = "1" }, new() { Key = "b", Value = "2" }]);
+			client.PutObject(bucketName, "plain", body: Digits);
+
+			// 태그 수가 GET·HEAD 에 x-amz-tagging-count 로 온다
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal(2, response.TagCount);
+			GetBody(response);
+			// (.NET SDK 의 HeadObject 응답에는 TagCount 가 없어 HEAD 는 확인하지 않는다)
+
+			// 태그를 바꾸면 수가 따라 바뀌고, 지우면 헤더가 없다
+			client.PutObjectTagging(bucketName, key, new Tagging()
+			{
+				TagSet = [new() { Key = "a", Value = "1" }, new() { Key = "b", Value = "2" }, new() { Key = "c", Value = "3" }]
+			});
+			response = client.GetObject(bucketName, key);
+			Assert.Equal(3, response.TagCount);
+			GetBody(response);
+			client.DeleteObjectTagging(bucketName, key);
+			response = client.GetObject(bucketName, key);
+			// (.NET SDK 는 헤더가 없으면 TagCount 를 0 으로 준다)
+			Assert.Equal(0, response.TagCount ?? 0);
+			GetBody(response);
+
+			// 태그 없이 올린 오브젝트도 헤더가 없다
+			var plain = client.GetObject(bucketName, "plain");
+			Assert.Equal(0, plain.TagCount ?? 0);
+			GetBody(plain);
+		}
+
+		/// <summary>파트 ETag 들로 멀티파트 오브젝트의 ETag("파트 MD5 를 이은 값의 MD5-파트수")를 만든다.</summary>
+		private static string MultipartETag(IList<string> partETags)
+		{
+			var joined = partETags.SelectMany(eTag => Convert.FromHexString(eTag.Trim('"'))).ToArray();
+			return $"\"{Convert.ToHexStringLower(System.Security.Cryptography.MD5.HashData(joined))}-{partETags.Count}\"";
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Multipart")]
+		[Trait(MainData.Explanation, "멀티파트 오브젝트를 partNumber 없이 받으면 ETag 가 파트 MD5 로 만든 \"MD5-3\" 이고 x-amz-mp-parts-count 가 없는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectMultipartPartsCount()
+		{
+			TestId = 70;
+			var key = "TestGetObjectMultipartPartsCount";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var uploadData = MultipartUpload(client, bucketName, key, PartTotal, 5 * MainData.MB);
+			var eTag = MultipartETag(uploadData.Parts.Select(part => part.ETag).ToList());
+
+			// partNumber 없이 받으면 전체가 200 으로 오고, ETag 는 "MD5-3" 이며 파트 수 헤더는 없다
+			var response = client.GetObject(bucketName, key);
+			Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
+			Assert.Equal(eTag, response.ETag);
+			Assert.Equal(PartTotal, response.ContentLength);
+			Assert.Null(response.PartsCount);
+			Assert.Equal(uploadData.Body, GetBody(response));
+
+			var head = client.HeadObject(bucketName, key);
+			Assert.Equal(eTag, head.ETag);
+			Assert.Equal(PartTotal, head.ContentLength);
+			Assert.Null(head.PartsCount);
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "IfMatch")]
+		[Trait(MainData.Explanation, "If-Match/If-None-Match 에 ETag 를 쉼표로 여러 개 주면 하나라도 같을 때 통과(If-Match)·304(If-None-Match)인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfMatchETagList()
+		{
+			TestId = 71;
+			var key = "TestGetObjectIfMatchETagList";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+			var hit = "\"wrong\", " + eTag;
+			var miss = "\"wrong1\", \"wrong2\"";
+
+			// If-Match 는 쉼표로 이은 ETag 중 하나라도 같으면(* 포함) 200, 모두 다르면 412 다
+			foreach (var value in new[] { hit, "\"wrong\", *" })
+				Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: value)));
+			AssertS3Error(HttpStatusCode.PreconditionFailed, MainData.PRECONDITION_FAILED,
+				() => client.GetObject(bucketName, key, ifMatch: miss));
+
+			// If-None-Match 는 하나라도 같으면 304, 모두 다르면 200 이다
+			AssertS3Error(HttpStatusCode.NotModified, null, () => client.GetObject(bucketName, key, ifNoneMatch: hit));
+			Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifNoneMatch: miss)));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "IfMatch")]
+		[Trait(MainData.Explanation, "If-Match/If-None-Match 에 따옴표 없는 ETag 나 W/ 를 붙인 weak ETag 를 줘도 같은 ETag 로 보는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfMatchETagFormat()
+		{
+			TestId = 72;
+			var key = "TestGetObjectIfMatchETagFormat";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var eTag = client.HeadObject(bucketName, key).ETag;
+
+			// 따옴표 없는 ETag 와 W/ 를 붙인 weak ETag 도 같은 ETag 로 본다
+			foreach (var value in new[] { eTag.Trim('"'), "W/" + eTag })
+			{
+				Assert.Equal(Digits, GetBody(client.GetObject(bucketName, key, ifMatch: value)));
+				AssertS3Error(HttpStatusCode.NotModified, null, () => client.GetObject(bucketName, key, ifNoneMatch: value));
+			}
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "GetObject")]
+		[Trait(MainData.Minor, "Range")]
+		[Trait(MainData.Explanation, "Range 와 If-Range 를 함께 주면 ETag·Last-Modified 가 같을 때만 206, 다르면 전체 200 인지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestGetObjectIfRange()
+		{
+			TestId = 73;
+			var key = "TestGetObjectIfRange";
+			var client = GetClient();
+			var bucketName = PutDigits(client, key);
+			var head = client.HeadObject(bucketName, key);
+			var eTag = head.ETag;
+			var lastModified = head.LastModified.Value.ToUniversalTime();
+			var range = new ByteRange(0, 4);
+			static string HttpDate(DateTime value) => value.ToUniversalTime().ToString("r");
+
+			// If-Range 가 ETag(W/ 포함)·Last-Modified 와 같으면 Range 대로 206 이다
+			foreach (var value in new[] { eTag, "W/" + eTag, HttpDate(lastModified) })
+			{
+				var response = client.GetObject(bucketName, key, range: range, headerList: [new("If-Range", value)]);
+				Assert.Equal(HttpStatusCode.PartialContent, response.HttpStatusCode);
+				Assert.Equal("bytes 0-4/10", response.ContentRange);
+				Assert.Equal("01234", GetBody(response));
+			}
+
+			// 다르면 Range 를 무시하고 전체를 200 으로 준다(Last-Modified 보다 늦은 날짜여도 같지 않으면 전체다)
+			foreach (var value in new[] { "\"wrong\"", HttpDate(lastModified.AddDays(-1)), HttpDate(lastModified.AddDays(1)) })
+			{
+				var response = client.GetObject(bucketName, key, range: range, headerList: [new("If-Range", value)]);
+				Assert.Equal(HttpStatusCode.OK, response.HttpStatusCode);
+				Assert.Null(response.ContentRange);
+				Assert.Equal(Digits, GetBody(response));
+			}
+
+			// Range 가 없으면 If-Range 와 상관없이 전체다
+			var full = client.GetObject(bucketName, key, headerList: [new("If-Range", eTag)]);
+			Assert.Equal(HttpStatusCode.OK, full.HttpStatusCode);
+			Assert.Equal(Digits, GetBody(full));
 		}
 	}
 }

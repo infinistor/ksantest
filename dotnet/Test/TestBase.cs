@@ -2105,7 +2105,7 @@ namespace s3tests.Test
 		/// 태그(x-amz-tagging)와 수정 시각(x-ksan-lastmodified)이 이 헤더로 함께 넘어간다.
 		/// 원본 복제 상태는 옮기지 않는다(복제본은 REPLICA 로 따로 표시한다). 메타데이터(x-amz-meta-*)는 SDK 인자로 따로 넣으므로 제외.
 		/// </summary>
-		private static List<KeyValuePair<string, string>> CopyBackendHeaders(IEnumerable<KeyValuePair<string, string>> headers)
+		protected static List<KeyValuePair<string, string>> CopyBackendHeaders(IEnumerable<KeyValuePair<string, string>> headers)
 		{
 			var headerList = new List<KeyValuePair<string, string>>();
 			if (headers == null) return headerList;
@@ -2124,7 +2124,7 @@ namespace s3tests.Test
 			return headerList;
 		}
 
-		private static List<KeyValuePair<string, string>> CopyBackendMetadata(MetadataCollection metadata)
+		protected static List<KeyValuePair<string, string>> CopyBackendMetadata(MetadataCollection metadata)
 		{
 			var metadataList = new List<KeyValuePair<string, string>>();
 			if (metadata == null) return metadataList;

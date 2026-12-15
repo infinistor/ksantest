@@ -7,12 +7,12 @@ fi
 
 clear
 export S3TESTS_INI="$1"
-rm -f xunit-to-html-master/Result_java.html
-rm -f xunit-to-html-master/Result_java.xml
+cd "$(dirname "$0")" || exit 1
+PYTHON_BIN="$(command -v python3 || command -v python)"
+REPORT=../reports/Result_java.html
+rm -f "$REPORT"
 mvn clean
 mvn test surefire-report:report -Dtest="$2#$3"
-./junit-merger.exe target/results > xunit-to-html-master/Result_java.xml
-cd xunit-to-html-master
-java -jar saxon9he.jar -o:Result_java.html -s:Result_java.xml -xsl:xunit_to_html.xsl
-xdg-open Result_java.html 2>/dev/null || open Result_java.html 2>/dev/null || echo "Please open Result_java.html manually"
+"$PYTHON_BIN" ../scripts/junit_to_html.py -o "$REPORT" --name java     --known-failures known-failures.txt ./target/results/*.xml
+xdg-open "$REPORT" 2>/dev/null || open "$REPORT" 2>/dev/null || echo "Report: $REPORT"
 

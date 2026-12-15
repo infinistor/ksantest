@@ -921,3 +921,424 @@ func TestObjectLockGetObjLockAccessDenied(t *testing.T) {
 	_, err = s.client.GetObjectLockConfiguration(context.Background(), &s3.GetObjectLockConfigurationInput{Bucket: aws.String(s.bucketNameOnly(46))})
 	assertS3Error(t, err, 404, "NoSuchBucket")
 }
+
+// region 보존 모드/기한 변경 (AWS 실측 기준)
+
+// GOVERNANCE 보존을 bypass 없이 COMPLIANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeGovernanceToCompliance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 37, "TestObjectLockChangeModeGovernanceToCompliance", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, 0, false, false)
+}
+
+// GOVERNANCE 보존을 bypass 로 COMPLIANCE 로 바꿀 수 있다
+func TestObjectLockChangeModeGovernanceToComplianceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 38, "TestObjectLockChangeModeGovernanceToComplianceBypass", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, 0, true, true)
+}
+
+// GOVERNANCE 보존을 기한 연장과 함께 bypass 없이 COMPLIANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeGovernanceToComplianceExtend(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 39, "TestObjectLockChangeModeGovernanceToComplianceExtend", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, lockRetentionDeltaSeconds, false, false)
+}
+
+// GOVERNANCE 보존을 기한 연장과 함께 bypass 로 COMPLIANCE 로 바꿀 수 있다
+func TestObjectLockChangeModeGovernanceToComplianceExtendBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 40, "TestObjectLockChangeModeGovernanceToComplianceExtendBypass", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, lockRetentionDeltaSeconds, true, true)
+}
+
+// GOVERNANCE 보존을 기한 단축과 함께 bypass 없이 COMPLIANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeGovernanceToComplianceShorten(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 41, "TestObjectLockChangeModeGovernanceToComplianceShorten", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, -lockRetentionDeltaSeconds, false, false)
+}
+
+// GOVERNANCE 보존을 기한 단축과 함께 bypass 로 COMPLIANCE 로 바꿀 수 있다
+func TestObjectLockChangeModeGovernanceToComplianceShortenBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 42, "TestObjectLockChangeModeGovernanceToComplianceShortenBypass", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeCompliance, -lockRetentionDeltaSeconds, true, true)
+}
+
+// GOVERNANCE 보존 기한을 bypass 를 주고 연장해도 적용된다
+func TestObjectLockPutObjRetentionIncreasePeriodBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 43, "TestObjectLockPutObjRetentionIncreasePeriodBypass", types.ObjectLockRetentionModeGovernance, types.ObjectLockRetentionModeGovernance, lockRetentionDeltaSeconds, true, true)
+}
+
+// COMPLIANCE 보존은 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 44, "TestObjectLockChangeModeComplianceToGovernance", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, 0, false, false)
+}
+
+// COMPLIANCE 보존은 bypass 를 줘도 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernanceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 45, "TestObjectLockChangeModeComplianceToGovernanceBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, 0, true, false)
+}
+
+// COMPLIANCE 보존은 기한을 연장하면서 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernanceExtend(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 46, "TestObjectLockChangeModeComplianceToGovernanceExtend", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, lockRetentionDeltaSeconds, false, false)
+}
+
+// COMPLIANCE 보존은 bypass 를 주고 기한을 연장해도 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernanceExtendBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 47, "TestObjectLockChangeModeComplianceToGovernanceExtendBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, lockRetentionDeltaSeconds, true, false)
+}
+
+// COMPLIANCE 보존은 기한을 단축하면서 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernanceShorten(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 48, "TestObjectLockChangeModeComplianceToGovernanceShorten", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, -lockRetentionDeltaSeconds, false, false)
+}
+
+// COMPLIANCE 보존은 bypass 를 주고 기한을 단축해도 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeComplianceToGovernanceShortenBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 49, "TestObjectLockChangeModeComplianceToGovernanceShortenBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeGovernance, -lockRetentionDeltaSeconds, true, false)
+}
+
+// COMPLIANCE 보존을 같은 기한으로 다시 설정할 수 있다
+func TestObjectLockComplianceSamePeriod(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 50, "TestObjectLockComplianceSamePeriod", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, 0, false, true)
+}
+
+// COMPLIANCE 보존을 bypass 를 주고 같은 기한으로 다시 설정할 수 있다
+func TestObjectLockComplianceSamePeriodBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 51, "TestObjectLockComplianceSamePeriodBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, 0, true, true)
+}
+
+// COMPLIANCE 보존 기한을 연장할 수 있다
+func TestObjectLockComplianceIncreasePeriod(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 52, "TestObjectLockComplianceIncreasePeriod", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, lockRetentionDeltaSeconds, false, true)
+}
+
+// COMPLIANCE 보존 기한을 bypass 를 주고 연장할 수 있다
+func TestObjectLockComplianceIncreasePeriodBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 53, "TestObjectLockComplianceIncreasePeriodBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, lockRetentionDeltaSeconds, true, true)
+}
+
+// COMPLIANCE 보존 기한은 단축할 수 없다
+func TestObjectLockComplianceShortenPeriod(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 54, "TestObjectLockComplianceShortenPeriod", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, -lockRetentionDeltaSeconds, false, false)
+}
+
+// COMPLIANCE 보존 기한은 bypass 를 줘도 단축할 수 없다
+func TestObjectLockComplianceShortenPeriodBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionChangeTest(t, s, 55, "TestObjectLockComplianceShortenPeriodBypass", types.ObjectLockRetentionModeCompliance, types.ObjectLockRetentionModeCompliance, -lockRetentionDeltaSeconds, true, false)
+}
+
+// GOVERNANCE 보존은 bypass 없이 제거할 수 없다
+func TestObjectLockRemoveRetentionGovernance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionRemoveTest(t, s, 56, "TestObjectLockRemoveRetentionGovernance", types.ObjectLockRetentionModeGovernance, false, false)
+}
+
+// GOVERNANCE 보존은 bypass 로 제거할 수 있다
+func TestObjectLockRemoveRetentionGovernanceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionRemoveTest(t, s, 57, "TestObjectLockRemoveRetentionGovernanceBypass", types.ObjectLockRetentionModeGovernance, true, true)
+}
+
+// COMPLIANCE 보존은 제거할 수 없다
+func TestObjectLockRemoveRetentionCompliance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionRemoveTest(t, s, 58, "TestObjectLockRemoveRetentionCompliance", types.ObjectLockRetentionModeCompliance, false, false)
+}
+
+// COMPLIANCE 보존은 bypass 를 줘도 제거할 수 없다
+func TestObjectLockRemoveRetentionComplianceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	retentionRemoveTest(t, s, 59, "TestObjectLockRemoveRetentionComplianceBypass", types.ObjectLockRetentionModeCompliance, true, false)
+}
+
+// COMPLIANCE 버전은 DeleteObject 로 지울 수 없다
+func TestObjectLockDeleteObjectCompliance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceDeleteTest(t, s, 60, "TestObjectLockDeleteObjectCompliance", false)
+}
+
+// COMPLIANCE 버전은 bypass 를 줘도 DeleteObject 로 지울 수 없다
+func TestObjectLockDeleteObjectComplianceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceDeleteTest(t, s, 61, "TestObjectLockDeleteObjectComplianceBypass", true)
+}
+
+// COMPLIANCE 버전은 DeleteObjects 로 지울 수 없고 키별 AccessDenied 가 돌아온다
+func TestObjectLockDeleteObjectsCompliance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceDeleteObjectsTest(t, s, 62, "TestObjectLockDeleteObjectsCompliance", false)
+}
+
+// COMPLIANCE 버전은 bypass 를 줘도 DeleteObjects 로 지울 수 없고 키별 AccessDenied 가 돌아온다
+func TestObjectLockDeleteObjectsComplianceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceDeleteObjectsTest(t, s, 63, "TestObjectLockDeleteObjectsComplianceBypass", true)
+}
+
+// PutObject 헤더로 지정한 COMPLIANCE 도 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeHeaderComplianceToGovernance(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceHeaderToGovernanceTest(t, s, 64, "TestObjectLockChangeModeHeaderComplianceToGovernance", false)
+}
+
+// PutObject 헤더로 지정한 COMPLIANCE 는 bypass 를 줘도 GOVERNANCE 로 바꿀 수 없다
+func TestObjectLockChangeModeHeaderComplianceToGovernanceBypass(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	complianceHeaderToGovernanceTest(t, s, 65, "TestObjectLockChangeModeHeaderComplianceToGovernanceBypass", true)
+}
+
+const (
+	// lockRetentionSeconds 는 보존 기간이다. COMPLIANCE 는 만료 전에는 지울 수 없으므로 짧게 잡는다.
+	lockRetentionSeconds = 15
+	// lockRetentionDeltaSeconds 는 기한 연장/단축 폭이다. 단축해도 미래여야 한다.
+	lockRetentionDeltaSeconds = 5
+)
+
+// retentionBase 는 지금부터 lockRetentionSeconds 뒤를 초 단위로 자른 보존 기한이다.
+func retentionBase() time.Time {
+	return time.Now().UTC().Add(lockRetentionSeconds * time.Second).Truncate(time.Second)
+}
+
+// bypassHeader 는 false 일 때 nil 을 돌려줘 x-amz-bypass-governance-retention 헤더 자체를 보내지 않는다.
+func bypassHeader(bypass bool) *bool {
+	if bypass {
+		return aws.Bool(true)
+	}
+	return nil
+}
+
+// assertRetention 은 GetObjectRetention 결과의 모드·기한이 기대값과 같은지 확인한다.
+func assertRetention(t *testing.T, want, got *types.ObjectLockRetention) {
+	t.Helper()
+	if got == nil || got.Mode != want.Mode || got.RetainUntilDate == nil || !got.RetainUntilDate.Equal(aws.ToTime(want.RetainUntilDate)) {
+		t.Fatalf("retention=%#v, want mode=%s until=%s", got, want.Mode, aws.ToTime(want.RetainUntilDate))
+	}
+}
+
+// assertComplianceProtected 는 COMPLIANCE 버전이 bypass 를 줘도 지워지지 않는지(WORM) 확인한다.
+func assertComplianceProtected(t *testing.T, s *suite, bucket, key string, versionID *string) {
+	t.Helper()
+	_, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versionID, BypassGovernanceRetention: aws.Bool(true)})
+	assertS3Error(t, err, 403, "AccessDenied")
+}
+
+// retentionChangeTest 는 보존 설정 후 다른 모드/기한으로 PutObjectRetention 을 보낸다. 허용이면 바뀐 값, 거부면 403 과 원래 값을 확인한다.
+// 마지막 모드가 COMPLIANCE 면 bypass 삭제가 막히는지도 확인한다.
+func retentionChangeTest(t *testing.T, s *suite, id int, key string, from, to types.ObjectLockRetentionMode, deltaSeconds int, bypass, allowed bool) {
+	t.Helper()
+	ctx := context.Background()
+	b := lockBucket(t, s, id)
+	versionID := put(t, s, b, key, key, nil).VersionId
+
+	base := retentionBase()
+	initial := retention(from, base)
+	changed := retention(to, base.Add(time.Duration(deltaSeconds)*time.Second))
+	defer deleteAfterRetentionExpires(t, s, b, key, versionID, base.Add(time.Duration(max(deltaSeconds, -deltaSeconds))*time.Second))
+
+	if _, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: initial}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: changed, BypassGovernanceRetention: bypassHeader(bypass)})
+	expected := initial
+	if allowed {
+		if err != nil {
+			t.Fatalf("PutObjectRetention %s→%s: %v", from, to, err)
+		}
+		expected = changed
+	} else {
+		assertS3Error(t, err, 403, "AccessDenied")
+	}
+
+	got, err := s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetention(t, expected, got.Retention)
+
+	if expected.Mode == types.ObjectLockRetentionModeCompliance {
+		assertComplianceProtected(t, s, b, key, versionID)
+	}
+}
+
+// retentionRemoveTest 는 빈 Retention 으로 보존 제거를 시도한다.
+// aws-sdk-go-v2 는 값이 없는 &types.ObjectLockRetention{} 을 빈 <Retention xmlns="..."></Retention> 본문으로 보낸다(Java 의 빈 Retention 과 같음).
+func retentionRemoveTest(t *testing.T, s *suite, id int, key string, mode types.ObjectLockRetentionMode, bypass, allowed bool) {
+	t.Helper()
+	ctx := context.Background()
+	b := lockBucket(t, s, id)
+	versionID := put(t, s, b, key, key, nil).VersionId
+
+	base := retentionBase()
+	initial := retention(mode, base)
+	defer deleteAfterRetentionExpires(t, s, b, key, versionID, base)
+
+	if _, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: initial}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: &types.ObjectLockRetention{}, BypassGovernanceRetention: bypassHeader(bypass)})
+	if allowed {
+		if err != nil {
+			t.Fatalf("PutObjectRetention(empty): %v", err)
+		}
+		_, err = s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+		assertAPIErrorCode(t, err, "NoSuchObjectLockConfiguration")
+		return
+	}
+	assertS3Error(t, err, 403, "AccessDenied")
+	got, err := s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetention(t, initial, got.Retention)
+}
+
+// complianceDeleteTest 는 COMPLIANCE 버전을 DeleteObject 로 지우면 bypass 여부와 상관없이 거부되는지 확인한다.
+func complianceDeleteTest(t *testing.T, s *suite, id int, key string, bypass bool) {
+	t.Helper()
+	ctx := context.Background()
+	b := lockBucket(t, s, id)
+	versionID := put(t, s, b, key, key, nil).VersionId
+
+	base := retentionBase()
+	compliance := retention(types.ObjectLockRetentionModeCompliance, base)
+	defer deleteAfterRetentionExpires(t, s, b, key, versionID, base)
+
+	if _, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: compliance}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, BypassGovernanceRetention: bypassHeader(bypass)})
+	assertS3Error(t, err, 403, "AccessDenied")
+
+	got, err := s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetention(t, compliance, got.Retention)
+}
+
+// complianceDeleteObjectsTest 는 COMPLIANCE 버전을 DeleteObjects 로 지우면 요청은 200 이고 키별로 AccessDenied 가 돌아오는지 확인한다.
+func complianceDeleteObjectsTest(t *testing.T, s *suite, id int, key string, bypass bool) {
+	t.Helper()
+	ctx := context.Background()
+	b := lockBucket(t, s, id)
+	versionID := put(t, s, b, key, key, nil).VersionId
+
+	base := retentionBase()
+	compliance := retention(types.ObjectLockRetentionModeCompliance, base)
+	defer deleteAfterRetentionExpires(t, s, b, key, versionID, base)
+
+	if _, err := s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: compliance}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{Bucket: aws.String(b), BypassGovernanceRetention: bypassHeader(bypass), Delete: &types.Delete{Objects: []types.ObjectIdentifier{{Key: aws.String(key), VersionId: versionID}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Deleted) != 0 || len(out.Errors) != 1 || aws.ToString(out.Errors[0].Key) != key || aws.ToString(out.Errors[0].Code) != "AccessDenied" {
+		t.Fatalf("deleted=%#v errors=%#v, want one AccessDenied error for %s", out.Deleted, out.Errors, key)
+	}
+
+	got, err := s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetention(t, compliance, got.Retention)
+}
+
+// complianceHeaderToGovernanceTest 는 PutObject 헤더로 지정한 COMPLIANCE 도 PutObjectRetention 으로 건 것과 똑같이
+// GOVERNANCE 로 바꿀 수 없는지 확인한다.
+func complianceHeaderToGovernanceTest(t *testing.T, s *suite, id int, key string, bypass bool) {
+	t.Helper()
+	ctx := context.Background()
+	b := lockBucket(t, s, id)
+
+	base := retentionBase()
+	compliance := retention(types.ObjectLockRetentionModeCompliance, base)
+	governance := retention(types.ObjectLockRetentionModeGovernance, base)
+	created, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(b), Key: aws.String(key), Body: bytes.NewReader([]byte(key)), ContentMD5: aws.String(md5Base64(key)), ObjectLockMode: types.ObjectLockModeCompliance, ObjectLockRetainUntilDate: aws.Time(base)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionID := created.VersionId
+	defer deleteAfterRetentionExpires(t, s, b, key, versionID, base)
+
+	head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.ObjectLockMode != types.ObjectLockModeCompliance || head.ObjectLockRetainUntilDate == nil || !head.ObjectLockRetainUntilDate.Equal(base) {
+		t.Fatalf("mode=%q until=%v, want COMPLIANCE %s", head.ObjectLockMode, head.ObjectLockRetainUntilDate, base)
+	}
+
+	_, err = s.client.PutObjectRetention(ctx, &s3.PutObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID, Retention: governance, BypassGovernanceRetention: bypassHeader(bypass)})
+	assertS3Error(t, err, 403, "AccessDenied")
+
+	got, err := s.client.GetObjectRetention(ctx, &s3.GetObjectRetentionInput{Bucket: aws.String(b), Key: aws.String(key), VersionId: versionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRetention(t, compliance, got.Retention)
+	assertComplianceProtected(t, s, b, key, versionID)
+}
+
+// deleteAfterRetentionExpires 는 버전을 bypass 로 지운다. COMPLIANCE 로 잠긴 버전은 만료 전에는 삭제할 수 없어
+// t.Cleanup 의 버킷 정리가 실패하므로, 만료될 때까지 재시도한다. GOVERNANCE 는 bypass 로 바로 지워진다.
+// 서버와 클라이언트의 시계 차이를 고려해 기한 뒤 60초까지 기다린다. 테스트가 이미 실패해 defer 로 불려도 정리는 해야 하므로
+// t.Fatal 대신 t.Errorf 로 남긴다.
+func deleteAfterRetentionExpires(t *testing.T, s *suite, bucket, key string, versionID *string, retainUntil time.Time) {
+	t.Helper()
+	deadline := retainUntil.Add(60 * time.Second)
+	for {
+		_, err := s.client.DeleteObject(context.Background(), &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(key), VersionId: versionID, BypassGovernanceRetention: aws.Bool(true)})
+		if err == nil {
+			return
+		}
+		if errorHTTPStatus(err) != 403 || time.Now().After(deadline) {
+			t.Errorf("DeleteObject %s(%s) after retention: %v", key, aws.ToString(versionID), err)
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// endregion
