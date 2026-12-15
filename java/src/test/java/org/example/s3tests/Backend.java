@@ -629,4 +629,13 @@ public class Backend {
 	void testBackendHeadObjectPartNumber() {
 		testV2.testBackendHeadObjectPartNumber();
 	}
+
+	/**
+	 * 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인
+	 */
+	@Test
+	@Tag("Replication")
+	void testPutObjectReplicationLastModifiedFormat() {
+		testV2.testPutObjectReplicationLastModifiedFormat();
+	}
 }

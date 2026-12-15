@@ -331,10 +331,11 @@ namespace s3tests.Test
 
 		private void CaptureRawResponseHeaders(HttpResponseMessage response)
 		{
+			// 그냥 열거하면 HttpClient 가 값을 다시 써서("1 Nov" → "01 Nov") 원문을 볼 수 없다. NonValidated 는 받은 그대로다.
 			var headers = new List<KeyValuePair<string, string>>();
-			foreach (var header in response.Headers)
+			foreach (var header in response.Headers.NonValidated)
 				headers.Add(new(header.Key, string.Join(",", header.Value)));
-			foreach (var header in response.Content.Headers)
+			foreach (var header in response.Content.Headers.NonValidated)
 				headers.Add(new(header.Key, string.Join(",", header.Value)));
 			lock (RawResponseHeadersLock) RawResponseHeaders = headers;
 		}

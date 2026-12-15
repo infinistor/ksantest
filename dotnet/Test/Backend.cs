@@ -2716,6 +2716,53 @@ namespace s3tests.Test
 			AssertNoFailures(failures, "원본 파트 구성대로 한 Backend 멀티파트 복제본이 원본과 다름");
 		}
 
+		[SkippableFact]
+		[Trait(MainData.Major, "Backend")]
+		[Trait(MainData.Minor, "Replication")]
+		[Trait(MainData.Explanation, "[Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리(\"01 Nov\")로 쓰는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestPutObjectReplicationLastModifiedFormat()
+		{
+			TestId = 65;
+			SkipIfAws();
+			var client = GetClient();
+			var backendClient = GetBackendClient();
+			var bucketName = GetNewBucket();
+			var sourceKey = "source/TestPutObjectReplicationLastModifiedFormat";
+			var targetKey = "target/TestPutObjectReplicationLastModifiedFormat";
+			var lastModified = new DateTimeOffset(2026, 11, 1, 0, 35, 33, TimeSpan.Zero);
+			var expected = "Sun, 01 Nov 2026 00:35:33 GMT";
+
+			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
+			var versionId = client.PutObject(bucketName, sourceKey, body: "test content").VersionId;
+
+			// 수정 시각을 1일로 지정해 복제 (실행 날짜와 상관없이 한 자리 일자를 확인한다)
+			backendClient.PutObject(bucketName, targetKey, body: "test content", headerList: [
+				new(BackendHeaders.IFS_VERSION_ID, versionId),
+				new(BackendHeaders.KSAN_VERSION_ID, versionId),
+				new(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA),
+				new(BackendHeaders.KSAN_LAST_MODIFIED, $"{lastModified.ToUnixTimeSeconds()}000000000"),
+			]);
+
+			// SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 헤더 원문을 비교한다
+			var failures = new List<string>();
+			foreach (var (name, target) in new[] { ("일반", client), ("Backend", backendClient) })
+			{
+				GetBody(target.GetObject(bucketName, targetKey));
+				var get = RawLastModified(target);
+				if (expected != get) failures.Add($"{name} GetObject: 기대 {expected}, 실제 {get}");
+				target.HeadObject(bucketName, targetKey);
+				var head = RawLastModified(target);
+				if (expected != head) failures.Add($"{name} HeadObject: 기대 {expected}, 실제 {head}");
+			}
+
+			AssertNoFailures(failures, "Last-Modified 헤더 원문이 HTTP 날짜 형식과 다름");
+		}
+
+		/// <summary>마지막 응답의 Last-Modified 헤더 원문. 없으면 null</summary>
+		static string RawLastModified(S3Client client) => client.GetRawResponseHeaders()
+			.FirstOrDefault(h => h.Key.Equals("Last-Modified", StringComparison.OrdinalIgnoreCase)).Value;
+
 		/// <summary>
 		/// 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
 		/// Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.

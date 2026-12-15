@@ -2637,6 +2637,49 @@ public class Backend extends TestBase {
 	}
 
 	/**
+	 * [Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리로 쓰는지 확인.
+	 * HTTP 날짜(RFC 7231 IMF-fixdate)는 "Sun, 01 Nov 2026" 처럼 일자가 항상 두 자리다. "1 Nov" 로 보내면
+	 * minio-py·minio-java 등 엄격한 클라이언트가 실패한다. AWS SDK 는 한 자리도 받아들이므로 파싱된 값이 아니라
+	 * 원문을 비교하고, 실행 날짜와 상관없도록 x-ksan-lastmodified 로 수정 시각을 지정한다.
+	 */
+	public void testPutObjectReplicationLastModifiedFormat() {
+		assumeFalse(config.isAWS());
+		var client = getClient();
+		var backendClient = getBackendClient();
+		var bucketName = createBucket(client, 65);
+		var sourceKey = "source/testPutObjectReplicationLastModifiedFormat";
+		var targetKey = "target/testPutObjectReplicationLastModifiedFormat";
+		var lastModified = Instant.parse("2026-11-01T00:35:33Z");
+		var expected = "Sun, 01 Nov 2026 00:35:33 GMT";
+
+		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
+		var versionId = client.putObject(p -> p.bucket(bucketName).key(sourceKey), RequestBody.fromString("test content"))
+				.versionId();
+
+		// 수정 시각을 1일로 지정해 복제
+		backendClient.putObject(p -> p.bucket(bucketName).key(targetKey).overrideConfiguration(o -> o
+				.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
+				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId)
+				.putHeader(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA)
+				.putHeader(BackendHeaders.KSAN_LAST_MODIFIED, lastModified.getEpochSecond() + "000000000")),
+				RequestBody.fromString("test content"));
+
+		var failures = new ArrayList<String>();
+		for (var target : List.of(Map.entry("일반", client), Map.entry("Backend", backendClient))) {
+			var get = target.getValue().getObjectAsBytes(g -> g.bucket(bucketName).key(targetKey)).response()
+					.sdkHttpResponse().firstMatchingHeader("Last-Modified").orElse(null);
+			if (!expected.equals(get))
+				failures.add(String.format("%s GetObject: 기대 %s, 실제 %s", target.getKey(), expected, get));
+			var head = target.getValue().headObject(h -> h.bucket(bucketName).key(targetKey))
+					.sdkHttpResponse().firstMatchingHeader("Last-Modified").orElse(null);
+			if (!expected.equals(head))
+				failures.add(String.format("%s HeadObject: 기대 %s, 실제 %s", target.getKey(), expected, head));
+		}
+
+		assertEquals(List.of(), failures, "Last-Modified 헤더 원문이 HTTP 날짜 형식과 다름");
+	}
+
+	/**
 	 * 원본 파트 구성대로 복제하는 복제기와 같이 Backend 요청만으로 멀티파트 복제한다.
 	 * Backend GetObjectAttributes 가 실패하면 failures 에 적고 일반 클라이언트(client)로 구성을 읽는다.
 	 */
