@@ -2730,18 +2730,20 @@ namespace s3tests.Test
 			var bucketName = GetNewBucket();
 			var sourceKey = "source/TestPutObjectReplicationLastModifiedFormat";
 			var targetKey = "target/TestPutObjectReplicationLastModifiedFormat";
-			var lastModified = new DateTimeOffset(2026, 11, 1, 0, 35, 33, TimeSpan.Zero);
+			var lastModified = new DateTimeOffset(2026, 11, 1, 0, 35, 33, TimeSpan.Zero).ToUnixTimeSeconds() * 1_000_000_000L; // 나노초
 			var expected = "Sun, 01 Nov 2026 00:35:33 GMT";
 
 			CheckConfigureVersioningRetry(bucketName, VersionStatus.Enabled);
 			var versionId = client.PutObject(bucketName, sourceKey, body: "test content").VersionId;
 
-			// 수정 시각을 1일로 지정해 복제 (실행 날짜와 상관없이 한 자리 일자를 확인한다)
+			// 수정 시각을 1일로 지정해 복제 (실행 날짜와 상관없이 한 자리 일자를 확인한다). 헤더는 ksan·ifs 모드가 다르다.
+			// 2026-12-15 227(ifs 모드): FAIL. Ifs32PutObject 가 x-ifs-timestamp 를 Last-Modified 에 반영하지 않는다.
 			backendClient.PutObject(bucketName, targetKey, body: "test content", headerList: [
 				new(BackendHeaders.IFS_VERSION_ID, versionId),
 				new(BackendHeaders.KSAN_VERSION_ID, versionId),
 				new(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA),
-				new(BackendHeaders.KSAN_LAST_MODIFIED, $"{lastModified.ToUnixTimeSeconds()}000000000"),
+				new(BackendHeaders.KSAN_LAST_MODIFIED, lastModified.ToString()),
+				new(BackendHeaders.IFS_TIMESTAMP, (long.MaxValue - lastModified + 1).ToString()),
 			]);
 
 			// SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 헤더 원문을 비교한다

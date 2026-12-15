@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -2242,7 +2243,8 @@ func TestBackendMultipartUploadLayoutReplication(t *testing.T) {
 
 // [Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인.
 // SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 원문을 비교하고, 실행 날짜와 상관없도록
-// x-ksan-lastmodified 로 수정 시각을 지정한다.
+// x-ksan-lastmodified(ksan 모드)·x-ifs-timestamp(ifs 모드)로 수정 시각을 지정한다.
+// 2026-12-15 227(ifs 모드): FAIL. Ifs32PutObject 가 x-ifs-timestamp 를 Last-Modified 에 반영하지 않아 올린 시각이 온다.
 func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
@@ -2253,7 +2255,7 @@ func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
 	ctx := context.Background()
 	bucket := s.bucket(t, 65)
 	sourceKey, targetKey := "source/TestPutObjectReplicationLastModifiedFormat", "target/TestPutObjectReplicationLastModifiedFormat"
-	lastModified := time.Date(2026, 11, 1, 0, 35, 33, 0, time.UTC)
+	lastModified := time.Date(2026, 11, 1, 0, 35, 33, 0, time.UTC).UnixNano()
 	const expected = "Sun, 01 Nov 2026 00:35:33 GMT"
 
 	enableVersioning(t, s, bucket)
@@ -2269,7 +2271,8 @@ func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
 		headersOption("backend-last-modified-headers", map[string]string{
 			backendVersionHeader: versionID, backendKSANVersionHeader: versionID,
 			backendReplicationStatusHeader: string(types.ReplicationStatusReplica),
-			backendKSANLastModified:        fmt.Sprint(lastModified.UnixNano()),
+			backendKSANLastModified:        fmt.Sprint(lastModified),
+			backendIFSTimestamp:            fmt.Sprint(math.MaxInt64 - lastModified + 1),
 		}))
 	if err != nil {
 		t.Fatal(err)
@@ -2521,7 +2524,8 @@ const (
 	backendKSANReplicationHeader = "x-ksan-replication"
 	backendKSANLifecycleHeader   = "x-ksan-lifecycle"
 	backendKSANLoggingHeader     = "x-ksan-logging"
-	backendKSANLastModified      = "x-ksan-lastmodified" // 복제본에 남길 원본 수정 시각 (epoch 나노초)
+	backendKSANLastModified      = "x-ksan-lastmodified" // 복제본에 남길 원본 수정 시각, ksan 모드 (epoch 나노초)
+	backendIFSTimestamp          = "x-ifs-timestamp"     // 같은 값, ifs 모드 (DB 정렬 값: MaxInt64 - epoch 나노초 + 1)
 	backendUserAgent             = "s3tests/1.1.0"
 )
 
