@@ -2261,7 +2261,7 @@ class TestBackend(S3TestBase):
     def test_put_object_replication_last_modified_format(self):
         """[Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인.
         SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 원문을 비교하고, 실행 날짜와 상관없도록
-        x-ksan-lastmodified 로 수정 시각을 지정한다."""
+        x-ksan-lastmodified(ifs32 는 x-ifs-timestamp)로 수정 시각을 지정한다."""
         self.skip_if_aws()
         client = self.get_client()
         backend_client = self.get_backend_client()
@@ -2283,6 +2283,7 @@ class TestBackend(S3TestBase):
                 bh.KSAN_VERSION_ID: version_id,
                 bh.HEADER_REPLICATION_STATUS: bh.HEADER_REPLICATION_STATUS_REPLICA,
                 bh.KSAN_LAST_MODIFIED: f"{int(last_modified.timestamp())}000000000",
+                bh.IFS_TIMESTAMP: str(2**63 - int(last_modified.timestamp()) * 10**9),
             },
             lambda: backend_client.put_object(Bucket=bucket_name, Key=target_key, Body=b"test content"),
         )

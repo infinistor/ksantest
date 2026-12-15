@@ -2742,6 +2742,7 @@ namespace s3tests.Test
 				new(BackendHeaders.KSAN_VERSION_ID, versionId),
 				new(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA),
 				new(BackendHeaders.KSAN_LAST_MODIFIED, $"{lastModified.ToUnixTimeSeconds()}000000000"),
+				new(BackendHeaders.IFS_TIMESTAMP, $"{long.MaxValue - lastModified.ToUnixTimeSeconds() * 1_000_000_000L + 1}"),
 			]);
 
 			// SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 헤더 원문을 비교한다

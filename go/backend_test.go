@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -2242,7 +2243,7 @@ func TestBackendMultipartUploadLayoutReplication(t *testing.T) {
 
 // [Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리("01 Nov")로 쓰는지 확인.
 // SDK 는 한 자리 일자도 받아들이므로 파싱된 값이 아니라 원문을 비교하고, 실행 날짜와 상관없도록
-// x-ksan-lastmodified 로 수정 시각을 지정한다.
+// x-ksan-lastmodified(ifs32 는 x-ifs-timestamp)로 수정 시각을 지정한다.
 func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
 	t.Parallel()
 	s := newSuite(t)
@@ -2270,6 +2271,7 @@ func TestPutObjectReplicationLastModifiedFormat(t *testing.T) {
 			backendVersionHeader: versionID, backendKSANVersionHeader: versionID,
 			backendReplicationStatusHeader: string(types.ReplicationStatusReplica),
 			backendKSANLastModified:        fmt.Sprint(lastModified.UnixNano()),
+			backendIFSTimestamp:            fmt.Sprint(math.MaxInt64 - lastModified.UnixNano() + 1),
 		}))
 	if err != nil {
 		t.Fatal(err)
@@ -2522,6 +2524,7 @@ const (
 	backendKSANLifecycleHeader   = "x-ksan-lifecycle"
 	backendKSANLoggingHeader     = "x-ksan-logging"
 	backendKSANLastModified      = "x-ksan-lastmodified" // 복제본에 남길 원본 수정 시각 (epoch 나노초)
+	backendIFSTimestamp          = "x-ifs-timestamp"     // 복제본에 남길 원본 수정 시각 (ifs32: 2^63 - epoch 나노초)
 	backendUserAgent             = "s3tests/1.1.0"
 )
 

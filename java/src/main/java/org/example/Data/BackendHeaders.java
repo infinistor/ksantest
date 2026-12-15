@@ -53,6 +53,8 @@ public class BackendHeaders {
 	public static final String KSAN_LOGGING = "x-ksan-logging";
 	/** 복제본에 남길 원본 수정 시각 (epoch 나노초) */
 	public static final String KSAN_LAST_MODIFIED = "x-ksan-lastmodified";
+	/** 복제본에 남길 원본 수정 시각 (ifs32: 2^63 - epoch 나노초) */
+	public static final String IFS_TIMESTAMP = "x-ifs-timestamp";
 
 	/** 수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다) */
 	public static final Map<String, String> LIFECYCLE_HEADERS = Map.of(
