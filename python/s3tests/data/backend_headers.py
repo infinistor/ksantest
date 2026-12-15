@@ -38,10 +38,10 @@ KSAN_REPLICATION = "x-ksan-replication"
 KSAN_ADMIN = "x-ksan-admin"
 KSAN_LIFECYCLE = "x-ksan-lifecycle"
 KSAN_LOGGING = "x-ksan-logging"
-# 복제본에 남길 원본 수정 시각, ifs 모드 (DB 정렬 값: 2^63-1 - epoch 나노초 + 1)
-IFS_TIMESTAMP = "x-ifs-timestamp"
-# 복제본에 남길 원본 수정 시각, ksan 모드 (epoch 나노초)
+# 복제본에 남길 원본 수정 시각 (epoch 나노초)
 KSAN_LAST_MODIFIED = "x-ksan-lastmodified"
+# 복제본에 남길 원본 수정 시각 (ifs32: 2^63 - epoch 나노초)
+IFS_TIMESTAMP = "x-ifs-timestamp"
 
 BACKEND_HEADERS = {
     IFS_ADMIN: HEADER_DATA,

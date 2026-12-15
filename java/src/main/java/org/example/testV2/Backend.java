@@ -2640,8 +2640,8 @@ public class Backend extends TestBase {
 	 * [Replication] 1~9일에 수정된 객체의 Last-Modified 헤더 원문이 일자를 두 자리로 쓰는지 확인.
 	 * HTTP 날짜(RFC 7231 IMF-fixdate)는 "Sun, 01 Nov 2026" 처럼 일자가 항상 두 자리다. "1 Nov" 로 보내면
 	 * minio-py·minio-java 등 엄격한 클라이언트가 실패한다. AWS SDK 는 한 자리도 받아들이므로 파싱된 값이 아니라
-	 * 원문을 비교하고, 실행 날짜와 상관없도록 x-ksan-lastmodified(ksan 모드)·x-ifs-timestamp(ifs 모드)로 수정 시각을 지정한다.
-	 * 2026-12-15 227(ifs 모드): FAIL. Ifs32PutObject 가 x-ifs-timestamp 를 Last-Modified 에 반영하지 않아 올린 시각이 온다.
+	 * 원문을 비교하고, 실행 날짜와 상관없도록 x-ksan-lastmodified(ifs32 는 x-ifs-timestamp)로 수정 시각을 지정한다.
+	 * 2026-12-15 227(ifs 모드): FAIL. 올린 시각이 온다. GW 는 ksan 4f1459ed6 에서 고쳤고, 227 은 반영 뒤 다시 확인한다.
 	 */
 	public void testPutObjectReplicationLastModifiedFormat() {
 		assumeFalse(config.isAWS());
@@ -2650,7 +2650,7 @@ public class Backend extends TestBase {
 		var bucketName = createBucket(client, 65);
 		var sourceKey = "source/testPutObjectReplicationLastModifiedFormat";
 		var targetKey = "target/testPutObjectReplicationLastModifiedFormat";
-		var lastModified = Instant.parse("2026-11-01T00:35:33Z").getEpochSecond() * 1_000_000_000L; // 나노초
+		var lastModified = Instant.parse("2026-11-01T00:35:33Z");
 		var expected = "Sun, 01 Nov 2026 00:35:33 GMT";
 
 		checkConfigureVersioningRetry(bucketName, BucketVersioningStatus.ENABLED);
@@ -2662,8 +2662,9 @@ public class Backend extends TestBase {
 				.putHeader(BackendHeaders.IFS_VERSION_ID, versionId)
 				.putHeader(BackendHeaders.KSAN_VERSION_ID, versionId)
 				.putHeader(BackendHeaders.HEADER_REPLICATION_STATUS, BackendHeaders.HEADER_REPLICATION_STATUS_REPLICA)
-				.putHeader(BackendHeaders.KSAN_LAST_MODIFIED, String.valueOf(lastModified))
-				.putHeader(BackendHeaders.IFS_TIMESTAMP, String.valueOf(Long.MAX_VALUE - lastModified + 1))),
+				.putHeader(BackendHeaders.KSAN_LAST_MODIFIED, lastModified.getEpochSecond() + "000000000")
+				.putHeader(BackendHeaders.IFS_TIMESTAMP,
+						String.valueOf(Long.MAX_VALUE - lastModified.getEpochSecond() * 1_000_000_000L + 1))),
 				RequestBody.fromString("test content"));
 
 		var failures = new ArrayList<String>();

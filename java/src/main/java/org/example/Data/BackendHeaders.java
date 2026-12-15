@@ -51,10 +51,10 @@ public class BackendHeaders {
 	public static final String KSAN_ADMIN = "x-ksan-admin";
 	public static final String KSAN_LIFECYCLE = "x-ksan-lifecycle";
 	public static final String KSAN_LOGGING = "x-ksan-logging";
-	/** 복제본에 남길 원본 수정 시각, ifs 모드 (DB 정렬 값: Long.MAX_VALUE - epoch 나노초 + 1) */
-	public static final String IFS_TIMESTAMP = "x-ifs-timestamp";
-	/** 복제본에 남길 원본 수정 시각, ksan 모드 (epoch 나노초) */
+	/** 복제본에 남길 원본 수정 시각 (epoch 나노초) */
 	public static final String KSAN_LAST_MODIFIED = "x-ksan-lastmodified";
+	/** 복제본에 남길 원본 수정 시각 (ifs32: 2^63 - epoch 나노초) */
+	public static final String IFS_TIMESTAMP = "x-ifs-timestamp";
 
 	/** 수명주기 송신기가 붙이는 헤더 (복제 헤더가 없다) */
 	public static final Map<String, String> LIFECYCLE_HEADERS = Map.of(

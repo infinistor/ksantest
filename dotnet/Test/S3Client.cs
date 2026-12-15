@@ -38,6 +38,8 @@ namespace s3tests.Test
 		private readonly ConditionalWeakTable<AmazonWebServiceRequest, Dictionary<string, string>> RequestHeaders = [];
 		private readonly object RawResponseHeadersLock = new();
 		private List<KeyValuePair<string, string>> RawResponseHeaders = [];
+		/// <summary>HttpClient 가 파싱·재포맷하기 전의 응답 헤더 문자열(HttpHeaders.NonValidated)</summary>
+		private List<KeyValuePair<string, string>> WireResponseHeaders = [];
 
 		/// <summary>이 클라이언트의 요청 체크섬 계산 모드.</summary>
 		private readonly RequestChecksumCalculation RequestChecksum;
@@ -337,7 +339,26 @@ namespace s3tests.Test
 				headers.Add(new(header.Key, string.Join(",", header.Value)));
 			foreach (var header in response.Content.Headers.NonValidated)
 				headers.Add(new(header.Key, string.Join(",", header.Value)));
-			lock (RawResponseHeadersLock) RawResponseHeaders = headers;
+			// Last-Modified·Date 는 HttpClient 가 날짜로 파싱해 다시 쓰므로 일반 열거로는 서버가 보낸 문자열을 알 수 없다
+			var wire = new List<KeyValuePair<string, string>>();
+			foreach (var header in response.Headers.NonValidated)
+				wire.Add(new(header.Key, string.Join(",", header.Value)));
+			foreach (var header in response.Content.Headers.NonValidated)
+				wire.Add(new(header.Key, string.Join(",", header.Value)));
+			lock (RawResponseHeadersLock)
+			{
+				RawResponseHeaders = headers;
+				WireResponseHeaders = wire;
+			}
+		}
+
+		/// <summary>마지막 응답에서 서버가 보낸 헤더 문자열 그대로. 없으면 null</summary>
+		public string GetWireResponseHeader(string name)
+		{
+			lock (RawResponseHeadersLock)
+				foreach (var header in WireResponseHeaders)
+					if (header.Key.Equals(name, StringComparison.OrdinalIgnoreCase)) return header.Value;
+			return null;
 		}
 
 		public List<KeyValuePair<string, string>> GetRawResponseHeaders()
@@ -1475,7 +1496,8 @@ namespace s3tests.Test
 			string versionId = null, SSECustomerKey sseCustomerKey = null, ChecksumMode checksumMode = null,
 			string range = null, int? partNumber = null, string responseContentType = null,
 			string responseContentLanguage = null, string responseCacheControl = null,
-			string responseContentDisposition = null, string responseContentEncoding = null, string expectedBucketOwner = null)
+			string responseContentDisposition = null, string responseContentEncoding = null, string expectedBucketOwner = null,
+			List<KeyValuePair<string, string>> headerList = null)
 		{
 			var request = new GetObjectMetadataRequest()
 			{
@@ -1508,6 +1530,7 @@ namespace s3tests.Test
 			}
 
 			if (expectedBucketOwner != null) request.ExpectedBucketOwner = expectedBucketOwner;
+			ApplyRequestHeaders(request, null, headerList);
 			return GetObjectMetadata(request);
 		}
 
