@@ -1355,3 +1355,44 @@ func TestPutObjectAccessDenied(t *testing.T) {
 	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
 	assertS3Error(t, err, 404, "NoSuchKey")
 }
+
+// 키의 대괄호를 인코딩하지 않고 보내도 올리고 읽고 지울 수 있다
+// AWS SDK for .NET 3.x 는 '[' 와 ']' 를 그대로 보내고, 서명은 %5B, %5D 로 계산한다.
+// 최신 SDK 는 인코딩해서 보내므로 직접 서명해 그대로 보낸다.
+func TestPutObjectUnescapedBrackets(t *testing.T) {
+	t.Parallel()
+	s := newSuite(t)
+	ctx := context.Background()
+	b, key, content := s.bucket(t, 64), "Transient/[NSCM]TestPutObjectUnescapedBrackets.xlsx", "content"
+	credential := aws.Credentials{AccessKeyID: s.cfg.Main.AccessKey, SecretAccessKey: s.cfg.Main.SecretKey}
+	send := func(method, body string) (int, []byte) {
+		request, err := http.NewRequest(method, policyObjectURL(s, b, key), strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw := request.URL.RequestURI(); !strings.Contains(raw, "[NSCM]") {
+			t.Fatalf("request target is encoded: %s", raw)
+		}
+		request.Header.Set("User-Agent", dotnetV3UserAgent)
+		request.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+		if err := v4.NewSigner().SignHTTP(ctx, credential, request, "UNSIGNED-PAYLOAD", "s3", policyRegion(s), time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		return sendPolicyRequest(t, request)
+	}
+
+	if status, body := send(http.MethodPut, content); status != 200 {
+		t.Fatalf("PUT status=%d body=%s", status, body)
+	}
+	assertObjectBody(t, s, b, key, content)
+	if status, body := send(http.MethodGet, ""); status != 200 || string(body) != content {
+		t.Fatalf("GET status=%d body=%s", status, body)
+	}
+	if status, body := send(http.MethodDelete, ""); status != 204 {
+		t.Fatalf("DELETE status=%d body=%s", status, body)
+	}
+	_, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b), Key: aws.String(key)})
+	assertS3Error(t, err, 404, "NoSuchKey")
+}
+
+const dotnetV3UserAgent = "aws-sdk-dotnet-coreclr/3.7.7.14 aws-sdk-dotnet-core/3.7.100.14 .NET_Core/8.0.10"
