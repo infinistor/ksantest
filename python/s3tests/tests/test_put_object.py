@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 import pytest
 from botocore.exceptions import ClientError
 
+from s3tests.auth import aws4_signer_base as aws4
+from s3tests.auth.aws4_signer_auth_header import AWS4SignerForAuthorizationHeader
 from s3tests.data import main_data as md
 from s3tests.test_base import S3TestBase
-from s3tests.utils import checksum, utils
+from s3tests.utils import checksum, net_utils, utils
 
 RETENTION_DATE = datetime(2030, 2, 1, tzinfo=timezone.utc)
 
@@ -1123,4 +1125,36 @@ class TestPutObject(S3TestBase):
                 403,
                 md.ACCESS_DENIED,
             )
+        self.assert_client_error(lambda: client.get_object(Bucket=bucket_name, Key=key), 404, md.NO_SUCH_KEY)
+
+    @pytest.mark.tag("SpecialCharacters")
+    def test_put_object_unescaped_brackets(self):
+        # AWS SDK for .NET 3.x 는 키의 '[' 와 ']' 를 인코딩하지 않고 보내고, 서명은 %5B, %5D 로 계산한다.
+        # 최신 SDK 는 인코딩해서 보내므로 직접 서명해 그대로 보낸다.
+        key = "Transient/[NSCM]test_put_object_unescaped_brackets.xlsx"
+        content = "content"
+        client = self.get_client()
+        bucket_name = self.create_bucket(client, 64)
+        endpoint = self.create_url(bucket_name, key)
+
+        def send(method: str, body: str | None = None):
+            headers = {"x-amz-content-sha256": aws4.UNSIGNED_PAYLOAD}
+            signer = AWS4SignerForAuthorizationHeader(endpoint, method, "s3", self.config.region_name)
+            headers["Authorization"] = signer.compute_signature(
+                headers, None, aws4.UNSIGNED_PAYLOAD, self.config.main_user.access_key, self.config.main_user.secret_key
+            )
+            headers["User-Agent"] = "aws-sdk-dotnet-coreclr/3.7.7.14 aws-sdk-dotnet-core/3.7.100.14 .NET_Core/8.0.10"
+            return net_utils.put_upload(endpoint, method, headers, body)
+
+        result = send("PUT", content)
+        assert result.status_code == 200, result.message
+        assert self.get_keys(client.list_objects(Bucket=bucket_name)["Contents"]) == [key]
+        assert self.get_body(client.get_object(Bucket=bucket_name, Key=key)) == content
+
+        result = send("GET")
+        assert result.status_code == 200, result.message
+        assert result.message == content
+
+        result = send("DELETE")
+        assert result.status_code == 204, result.message
         self.assert_client_error(lambda: client.get_object(Bucket=bucket_name, Key=key), 404, md.NO_SUCH_KEY)

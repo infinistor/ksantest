@@ -11,10 +11,12 @@
 using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
+using s3tests.Signers;
 using s3tests.Utils;
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using Xunit;
 
@@ -1401,6 +1403,48 @@ namespace s3tests.Test
 			foreach (var otherClient in new[] { GetAltClient(), GetPublicClient() })
 				AssertS3Error(HttpStatusCode.Forbidden, MainData.ACCESS_DENIED,
 					() => otherClient.PutObject(bucketName, key, body: "content"));
+			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY, () => client.GetObject(bucketName, key));
+		}
+
+		[Fact]
+		[Trait(MainData.Major, "PutObject")]
+		[Trait(MainData.Minor, "Special Characters")]
+		[Trait(MainData.Explanation, "키의 대괄호를 인코딩하지 않고 보내도 업로드, 조회, 삭제가 되는지 확인")]
+		[Trait(MainData.Result, MainData.ResultSuccess)]
+		public void TestPutObjectUnescapedBrackets()
+		{
+			// AWS SDK for .NET 3.x 는 키의 '[' 와 ']' 를 그대로 보내고, 서명은 %5B, %5D 로 계산한다.
+			// SDK 4.x 는 인코딩해서 보내므로 직접 서명해 그대로 보낸다.
+			TestId = 64;
+			const string payloadHash = "UNSIGNED-PAYLOAD";
+			var key = "Transient/[NSCM]TestPutObjectUnescapedBrackets.xlsx";
+			var content = "content";
+			var client = GetClient();
+			var bucketName = GetNewBucket(client);
+			var uri = new Uri(GetURL(bucketName, key));
+			Assert.Contains("[NSCM]", uri.PathAndQuery);
+
+			using var http = new HttpClient();
+			(HttpStatusCode Status, string Body) Send(HttpMethod method, string body = null)
+			{
+				var region = string.IsNullOrWhiteSpace(Config.S3.RegionName) ? "us-east-1" : Config.S3.RegionName;
+				var signer = new AWS4SignerForAuthorizationHeader { EndpointUri = uri, HttpMethod = method.Method, Service = "s3", Region = region };
+				var headers = new Dictionary<string, string>() { { AWS4SignerBase.X_Amz_Content_SHA256, payloadHash } };
+				headers["Authorization"] = signer.ComputeSignature(headers, "", payloadHash, Config.MainUser.AccessKey, Config.MainUser.SecretKey);
+				headers["User-Agent"] = "aws-sdk-dotnet-coreclr/3.7.7.14 aws-sdk-dotnet-core/3.7.100.14 .NET_Core/8.0.10";
+				using var request = new HttpRequestMessage(method, uri);
+				foreach (var header in headers) request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+				if (body != null) request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
+				using var response = http.Send(request);
+				return (response.StatusCode, response.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+			}
+
+			Assert.Equal(HttpStatusCode.OK, Send(HttpMethod.Put, content).Status);
+			Assert.Equal([key], GetKeys(client.ListObjects(bucketName)));
+
+			Assert.Equal((HttpStatusCode.OK, content), Send(HttpMethod.Get));
+
+			Assert.Equal(HttpStatusCode.NoContent, Send(HttpMethod.Delete).Status);
 			AssertS3Error(HttpStatusCode.NotFound, MainData.NO_SUCH_KEY, () => client.GetObject(bucketName, key));
 		}
 	}

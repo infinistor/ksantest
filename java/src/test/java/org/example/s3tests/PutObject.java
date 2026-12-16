@@ -10,6 +10,7 @@
 */
 package org.example.s3tests;
 
+import java.io.IOException;
 import java.net.MalformedURLException;
 
 import org.junit.jupiter.api.AfterEach;
@@ -584,5 +585,13 @@ class PutObject {
 	void testPutObjectAccessDenied() {
 		test.testPutObjectAccessDenied();
 		testV2.testPutObjectAccessDenied();
+	}
+
+	@Test
+	@Tag("SpecialCharacters")
+	// 키의 대괄호를 인코딩하지 않고 보내도 업로드, 조회, 삭제가 되는지 확인
+	// SDK를 거치지 않고 직접 서명해 보내므로 V2만 테스트한다.
+	void testPutObjectUnescapedBrackets() throws IOException {
+		testV2.testPutObjectUnescapedBrackets();
 	}
 }

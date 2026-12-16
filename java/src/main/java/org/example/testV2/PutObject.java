@@ -16,7 +16,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+import java.io.IOException;
 import java.net.MalformedURLException;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -26,7 +28,10 @@ import java.util.List;
 import org.apache.hc.core5.http.HttpStatus;
 import org.example.Data.MainData;
 import org.example.Utility.CheckSum;
+import org.example.Utility.NetUtils;
 import org.example.Utility.Utils;
+import org.example.auth.AWS4SignerBase;
+import org.example.auth.AWS4SignerForAuthorizationHeader;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -1236,5 +1241,44 @@ public class PutObject extends TestBase {
 		}
 		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY,
 				() -> client.getObject(g -> g.bucket(bucketName).key(key)));
+	}
+
+	@Test
+	@Tag("SpecialCharacters")
+	public void testPutObjectUnescapedBrackets() throws IOException {
+		// AWS SDK for .NET 3.x 는 키의 '[' 와 ']' 를 그대로 보내고, 서명은 %5B, %5D 로 계산한다.
+		// Java SDK 는 인코딩해서 보내므로 직접 서명해 그대로 보낸다.
+		var key = "Transient/[NSCM]testPutObjectUnescapedBrackets.xlsx";
+		var content = "content";
+		var client = getClient();
+		var bucketName = createBucket(client, 64);
+		// createURL(bucket, key) 는 URI 를 거치므로 대괄호를 받지 않는다
+		var endpoint = new URL(createURL(bucketName) + "/" + key);
+
+		var put = NetUtils.putUpload(endpoint, "PUT", signUnescaped(endpoint, "PUT"), content);
+		assertEquals(HttpStatus.SC_OK, put.statusCode, put.message);
+		assertEquals(List.of(key), getKeys(client.listObjects(l -> l.bucket(bucketName)).contents()));
+
+		var get = NetUtils.createHttpConnection(endpoint, "GET", signUnescaped(endpoint, "GET"));
+		assertEquals(HttpStatus.SC_OK, get.getResponseCode());
+		try (var body = get.getInputStream()) {
+			assertEquals(content, new String(body.readAllBytes(), StandardCharsets.UTF_8));
+		}
+
+		var delete = NetUtils.createHttpConnection(endpoint, "DELETE", signUnescaped(endpoint, "DELETE"));
+		assertEquals(HttpStatus.SC_NO_CONTENT, delete.getResponseCode());
+		assertS3Error(HttpStatus.SC_NOT_FOUND, MainData.NO_SUCH_KEY,
+				() -> client.getObject(g -> g.bucket(bucketName).key(key)));
+	}
+
+	/** .NET SDK 3.x 처럼 보낼 헤더를 만든다. 서명은 인코딩한 경로로 계산한다. */
+	private Map<String, String> signUnescaped(URL endpoint, String method) {
+		var headers = new HashMap<String, String>();
+		headers.put("x-amz-content-sha256", AWS4SignerBase.UNSIGNED_PAYLOAD);
+		var signer = new AWS4SignerForAuthorizationHeader(endpoint, method, "s3", config.regionName);
+		headers.put("Authorization", signer.computeSignature(headers, null, AWS4SignerBase.UNSIGNED_PAYLOAD,
+				config.mainUser.accessKey, config.mainUser.secretKey));
+		headers.put("User-Agent", "aws-sdk-dotnet-coreclr/3.7.7.14 aws-sdk-dotnet-core/3.7.100.14 .NET_Core/8.0.10");
+		return headers;
 	}
 }
